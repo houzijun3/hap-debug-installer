@@ -35,6 +35,21 @@
             "actions": [
               "action.system.home"
             ]
+          },
+          {
+            "entities": [
+              "entity.system.browsable",
+              "entity.system.default"
+            ],
+            "actions": [
+              "ohos.want.action.viewData"
+            ],
+            "uris": [
+              {
+                "scheme": "hapdebuginstaller",
+                "host": "fileopen"
+              }
+            ]
           }
         ]
       },

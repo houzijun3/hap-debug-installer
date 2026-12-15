@@ -31,20 +31,28 @@
 
 ## 其他应用调用
 
+从 0.1.5 起，调用方可在 `module.json5` 的 `module.querySchemes` 数组中加入 `"hapdebuginstaller"`，用 `bundleManager.canOpenLink` 检测 `hapdebuginstaller://fileopen`。该链接只用于检测，不传递安装包。检测结果仅说明有应用能处理该链接，因此打开文件时仍需指定安装器包名。
+
 用文件选择器取得可授权的单个 HAP 文件 URI，调用方须具备对应的读取和授权能力。安装页始终需要用户确认。
 
 ```ts
-import { common, wantConstant } from '@kit.AbilityKit';
+import { bundleManager, common, wantConstant } from '@kit.AbilityKit';
 
 async function openInstaller(context: common.UIAbilityContext, uri: string) {
-  return context.startAbilityForResult({
-    bundleName: 'io.github.houzijun3.hapdebuginstaller',
-    abilityName: 'InstallAbility',
-    action: 'ohos.want.action.viewData',
-    uri,
-    flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION,
-    parameters: { requestId: 'install-1' }
-  });
+  try {
+    if (!bundleManager.canOpenLink('hapdebuginstaller://fileopen')) return undefined;
+    return context.startAbilityForResult({
+      bundleName: 'io.github.houzijun3.hapdebuginstaller',
+      action: 'ohos.want.action.viewData',
+      entities: ['entity.system.default'],
+      type: 'openharmony.hap',
+      uri,
+      flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION,
+      parameters: { requestId: 'install-1' }
+    });
+  } catch (error) {
+    return undefined;
+  }
 }
 ```
 

@@ -1,7 +1,6 @@
-import { InstallJob, InstallStage } from './InstallJob';
+import { InstallJob } from './InstallJob';
 import { DeviceInstallTarget } from './DeviceInstallTarget';
 import { InstalledSigningIdentity } from './InstalledAppRegistry';
-import { ReleaseUpdate } from './ReleaseUpdate';
 import { I18n } from '../data/I18n';
 
 /** Pure per-device decisions. A release label alone is never proof of identical bytes. */
@@ -20,32 +19,17 @@ export class InstallPreflight {
       job.approvedInstalledVersion===state.versionCode&&(job.approvedInstalledUpdateTime||0)===(state.updateTime||0)&&
       job.approvedInstalledFingerprint===state.fingerprint&&job.approvedInstalledAppIdentifier===state.appIdentifier;
   }
-  static samePackage(job:InstallJob,state:InstalledSigningIdentity,jobs:InstallJob[]):boolean{
-    if(!(state.updateTime>0))return false;
-    const records=jobs.filter((row)=>InstallPreflight.device(row)===InstallPreflight.device(job));
-    const receipt=ReleaseUpdate.record(records,job.bundleName,state.versionCode,state.updateTime);
-    if(!receipt)return false;
-    // An unknown old timestamp is insufficient to identify same-version installs.
-    if(receipt.installedUpdateTime>0?receipt.installedUpdateTime!==state.updateTime:
-      Math.abs(ReleaseUpdate.completedAt(receipt)-state.updateTime)>2000)return false;
-    if(receipt.installedFingerprint&&state.fingerprint&&receipt.installedFingerprint!==state.fingerprint)return false;
-    const current=[job.expectedSha256,job.catalogSha256,job.packageSourceSha256].filter((v)=>/^[a-f0-9]{64}$/i.test(v||'')).map((v)=>v.toLowerCase());
-    const previous=[receipt.expectedSha256,receipt.catalogSha256,receipt.packageSourceSha256,receipt.editedSourceSha256]
-      .filter((v)=>/^[a-f0-9]{64}$/i.test(v||'')).map((v)=>v.toLowerCase());
-    return current.some((digest)=>previous.includes(digest));
+  /** Zero is reserved for a confirmed absence. Unknown device state must never permit an install. */
+  static knownVersion(code: number): boolean {
+    return Number.isSafeInteger(code) && code >= 0;
   }
-  /** install/update/skip-current/skip-newer/confirm-source. */
-  static decide(job:InstallJob,state:InstalledSigningIdentity,jobs:InstallJob[],verified:boolean=true):string{
-    if(job.renewalRequestedAt>0)return 'install';
-    if(state.versionCode===0)return 'install';
-    if(state.versionCode<job.versionCode)return 'update';
-    if(state.versionCode>job.versionCode)return verified?'skip-newer':'inspect';
-    if(job.forceInstall||job.sourceUrl==='local')return 'update';
-    if(InstallPreflight.samePackage(job,state,jobs))return 'skip-current';
-    if(!verified)return 'inspect';
-    const records=jobs.filter((row)=>InstallPreflight.device(row)===InstallPreflight.device(job));
-    if(ReleaseUpdate.available(ReleaseUpdate.forJob(job),state.versionCode,state.versionName,records,state.updateTime))return 'update';
-    return 'confirm-source';
+  static versionError(installed: number, incoming: number): string {
+    if (!InstallPreflight.knownVersion(installed)) return '无法核对本机已安装版本，请重新检查。';
+    if (!Number.isSafeInteger(incoming) || incoming <= 0) return '安装包缺少有效的内部版本编号。';
+    if (installed < incoming) return '';
+    const reason = installed === incoming ? '已安装相同版本的应用，请选择更高版本的安装包。' :
+      '已安装更高版本的应用，不支持降级安装。';
+    return reason + '\n已安装 ' + installed + '，待安装 ' + incoming;
   }
   static wait(job:InstallJob,kind:string,state:InstalledSigningIdentity):void{
     job.conflictKind=kind;

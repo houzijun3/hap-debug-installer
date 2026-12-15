@@ -29,12 +29,6 @@ export class JobFailure extends Error {
   }
 }
 
-/** A changed device can make queued work unnecessary; this is not an install failure. */
-export class JobSkip extends Error {
-  reason:string;
-  constructor(reason:string,message:string){super(message);this.reason=reason;}
-}
-
 /// Platform implementations must verify each result before resolving. The
 /// runner never treats a return from the signer or HDC as installation proof.
 export interface JobRuntime {
@@ -52,7 +46,7 @@ export interface JobRuntime {
   confirmRenewal(job: InstallJob): Promise<boolean>;
   confirmReplacement?(job: InstallJob): Promise<boolean>;
   rememberInstalledAuthorization?(job: InstallJob): Promise<void>;
-  preflight?(job:InstallJob,verified:boolean):Promise<string>;
+  preflight(job: InstallJob): Promise<string>;
 }
 
 export type InstallPhase = 'prepare' | 'confirm' | 'renew';
@@ -89,8 +83,6 @@ export class JobRunner {
         return job;
       }
       if(job.stage===InstallStage.SKIPPED||job.stage===InstallStage.TERMINAL_ERROR)return job;
-      // Only a confirmed same-package receipt can skip before bytes are inspected.
-      if(job.stage===InstallStage.QUEUED&&await this.skipIfUnneeded(job,false))return job;
       if (job.cachePath.length === 0 || job.signedPath.length === 0) {
         const paths = await this.runtime.planPaths(job);
         if (paths.cachePath.length === 0 || paths.signedPath.length === 0 ||
@@ -136,14 +128,19 @@ export class JobRunner {
         job.mainAbility = identity.mainAbility;
         await this.advance(job, InstallStage.PACKAGE_INSPECTED);
       }
-      if(job.bundleName&&job.versionCode>0&&await this.skipIfUnneeded(job,true))return job;
+      if (await this.skipIfUnneeded(job)) return job;
       if (job.stage === InstallStage.PACKAGE_INSPECTED) {
         await JobScheduler.resource(job, 'authorization:' + (this.runtime.authorizationLane?.() ?? 'default'), 1,
           () => this.runtime.ensureProfile(job), I18n.t('等待账号授权'));
         await this.advance(job, InstallStage.PROFILE_READY);
       }
       if (job.stage === InstallStage.PROFILE_READY) {
-        await JobScheduler.resource(job, 'signing', 1, () => this.runtime.sign(job), I18n.t('等待签名'));
+        const signed = await JobScheduler.resource(job, 'signing', 1, async (): Promise<boolean> => {
+          if (await this.skipIfUnneeded(job)) return false;
+          await this.runtime.sign(job);
+          return true;
+        }, I18n.t('等待签名'));
+        if (!signed) return job;
         await this.advance(job, InstallStage.SIGNED);
       }
       if (job.stage === InstallStage.SIGNED) {
@@ -154,9 +151,6 @@ export class JobRunner {
       if (phase === 'prepare') {
         if (job.stage === InstallStage.SIGNATURE_VERIFIED) {
           if (!await this.runtime.ensureDevice()) await this.advance(job, InstallStage.WAITING_DEVICE);
-          else if (await this.runtime.installedVersion(job.bundleName) > job.versionCode) {
-            throw new JobFailure(FailureKind.INVALID_PACKAGE, '已安装更高版本，无法降级安装');
-          }
         }
         return job;
       }
@@ -166,10 +160,6 @@ export class JobRunner {
       return job;
     } catch (error) {
       if (JobCancellation.isCancelled(id)) throw new Error('安装任务已取消');
-      if(error instanceof JobSkip){
-        job.skipReason=error.reason;this.clearDataLossApproval(job);
-        await this.advance(job,InstallStage.SKIPPED);return job;
-      }
       const failure = error instanceof JobFailure ? error :
         new JobFailure((error as ClassifiedFailure).failureKind ?? FailureKind.TRANSIENT, String(error));
       await this.store.recordFailure(job, failure.kind, failure.message);
@@ -196,7 +186,7 @@ export class JobRunner {
       }
     }
     // The device can have changed while another origin used the install slot.
-    if (await this.skipIfUnneeded(job, true)) return;
+    if (await this.skipIfUnneeded(job)) return;
     if (job.stage === InstallStage.SIGNATURE_VERIFIED ||
       job.stage === InstallStage.WAITING_DEVICE) {
       if (!valid && !await this.runtime.ensureDevice()) {
@@ -206,24 +196,10 @@ export class JobRunner {
       await this.advance(job, InstallStage.INSTALLING);
     }
     if (job.stage === InstallStage.INSTALLING) {
-      // After a timeout, inspect the real installed version before retrying.
-      let needsInstall = job.reinstallRequired;
-      if (!needsInstall) {
-        const current = await this.runtime.installedVersion(job.bundleName);
-        needsInstall = current !== job.versionCode;
-        if (!needsInstall && job.appId > 0 && !(job.catalogVersionCode > 0)) {
-          // 未预处理的在线包到这里才知道内部编号，用户提交的安装仍必须执行。
-          job.reinstallRequired = true;
-          await this.store.save(job);
-          needsInstall = true;
-        }
-      }
-      if (needsInstall) {
-        if(await this.skipIfUnneeded(job,true))return;
-        JobCancellation.assertActive(job.id);
-        if (valid && !valid()) throw new JobFailure(FailureKind.TRANSIENT, '准备状态已变化，请重新检查');
-        await this.runtime.install(job);
-      }
+      // A matching version before submission is never a receipt for this request.
+      JobCancellation.assertActive(job.id);
+      if (valid && !valid()) throw new JobFailure(FailureKind.TRANSIENT, '准备状态已变化，请重新检查');
+      await this.runtime.install(job);
       // **等设备把新版本反映出来，而不是立刻重装。**
       // `hdc install` 返回后，设备的包管理器还要一点时间才更新版本信息；
       // 自己更新自己时（安装器更新安装器）旧进程还在跑，窗口更长。立刻查一次
@@ -245,8 +221,8 @@ export class JobRunner {
     }
   }
 
-  private async skipIfUnneeded(job:InstallJob,verified:boolean):Promise<boolean>{
-    const reason=await this.runtime.preflight?.(job,verified)??'';
+  private async skipIfUnneeded(job: InstallJob): Promise<boolean>{
+    const reason = await this.runtime.preflight(job);
     if(!reason)return false;
     job.skipReason=reason;this.clearDataLossApproval(job);
     await this.advance(job,InstallStage.SKIPPED);

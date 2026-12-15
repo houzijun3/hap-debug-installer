@@ -6,7 +6,8 @@ export function recoveryStage(job: InstallJob, evidence: RecoveryEvidence): Inst
   if (job.stage === InstallStage.TERMINAL_ERROR || job.stage === InstallStage.SKIPPED) {
     return job.stage;
   }
-  if ((!job.reinstallRequired || evidence.replacementConfirmed) && job.bundleName.length > 0 && job.versionCode > 0 &&
+  const canReuseVersion = !job.reinstallRequired && (job.sourceUrl !== 'local' || job.stage === InstallStage.INSTALLED);
+  if ((canReuseVersion || evidence.replacementConfirmed) && job.bundleName.length > 0 && job.versionCode > 0 &&
     evidence.installedVersionCode === job.versionCode) {
     return InstallStage.INSTALLED;
   }

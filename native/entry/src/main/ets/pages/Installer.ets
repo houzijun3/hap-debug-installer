@@ -16,6 +16,7 @@ import { JobStore } from '../jobs/JobStore';
 import { JobScheduler } from '../jobs/JobScheduler';
 import { InstallApproval, InstallCoordinator } from '../jobs/InstallCoordinator';
 import { InstallTaskState, InstallTaskSnapshot } from '../jobs/InstallTaskState';
+import { InstallPreflight } from '../jobs/InstallPreflight';
 import { HdcDeviceBridge } from '../jobs/HdcDeviceBridge';
 import { AccountService } from '../data/AccountService';
 import { InstallDeviceCompatibility } from '../jobs/InstallDeviceCompatibility';
@@ -177,6 +178,22 @@ struct Installer {
     this.detail = row.waitingFor || (row.phase === 'transfer' && row.total > 0 ?
       '正在传输 ' + Math.round(100 * row.received / row.total) + '%' : '');
   }
+  private async checkVersion(job: InstallJob, token: number): Promise<boolean> {
+    let current = -1;
+    try { current = await new HdcDeviceBridge(this.context(), undefined, false).installedVersion(job.bundleName); }
+    catch (_) { /* Only an explicit zero means the package is absent. */ }
+    if (token !== this.generation || this.closing || this.disposed) return false;
+    const reason = InstallPreflight.versionError(current, job.versionCode);
+    if (reason) {
+      const known = InstallPreflight.knownVersion(current);
+      this.stage = known ? 'blocked' : 'retry';
+      this.message = known ? '无法安装' : '安装已暂停';
+      this.detail = reason;
+      return false;
+    }
+    this.updating = current > 0;
+    return true;
+  }
   private async execute(confirm: boolean): Promise<void> {
     if (this.submitting || this.closing || this.disposed || !this.request) return;
     const approval = this.approval;
@@ -191,10 +208,11 @@ struct Installer {
     const context = this.context();
     this.submitting = true; this.canCancel = !confirm;
     this.stage = confirm ? 'installing' : 'preparing';
-    this.message = confirm ? (this.updating ? '正在更新' : '正在安装') : '正在签名'; this.detail = '';
+    this.message = confirm ? (this.updating ? '正在更新' : '正在安装') : '正在检查'; this.detail = '';
     try {
       await RenewalService.waitForCurrent();
       if (token !== this.generation || this.closing || this.disposed) return;
+      if (!confirm && this.selected && !await this.checkVersion(this.selected, token)) return;
       const store = await JobStore.open(context);
       if (token !== this.generation || this.closing || this.disposed) return;
       if (!confirm && this.selected) {
@@ -212,10 +230,7 @@ struct Installer {
       if (token !== this.generation || this.closing || this.disposed) return;
       this.installed = result;
       if (!confirm && result.stage === InstallStage.SIGNATURE_VERIFIED) {
-        const current = await new HdcDeviceBridge(context, undefined, false).installedVersion(result.bundleName);
-        if (token !== this.generation || this.closing || this.disposed) return;
-        if (current > result.versionCode) throw new Error('已安装更高版本，无法降级安装');
-        this.updating = current > 0 && current < result.versionCode;
+        if (!await this.checkVersion(result, token)) return;
         const prepared = new InstallApproval(result, revision);
         if (!prepared.current() || !HdcDeviceBridge.deviceLinked()) {
           this.stage = 'retry'; this.message = '安装环境已变化'; this.detail = '请重新检查'; return;
@@ -276,13 +291,14 @@ struct Installer {
     this.closing = true; this.generation++;
     this.approval?.cancel(); this.approval = undefined;
     try {
+      const bundleName = this.installed?.bundleName || this.selected?.bundleName || '';
       if (this.selected) { LocalImport.discardPreview(this.context(), this.selected); this.selected = undefined; }
       if (this.installed && this.installed.stage !== InstallStage.INSTALLED) {
         const store = await JobStore.open(this.context());
         await JobScheduler.cancel(this.context(), store, this.installed);
       }
       const result = new InstallResponse(); result.status = this.stage === 'blocked' || this.stage === 'retry' ? 'failed' : 'cancelled';
-      result.bundleName = this.installed?.bundleName || ''; result.message = result.status === 'failed' ? this.detail : '';
+      result.bundleName = bundleName; result.message = result.status === 'failed' ? this.detail : '';
       await this.returnResult(result);
     } catch (error) { this.detail = String(error).replace(/^(Error: )+/, ''); this.closing = false; this.submitting = false; this.stage = 'blocked'; this.message = '取消未完成'; }
   }

@@ -30,7 +30,7 @@ function fixture(t, globals = {}) {
     './InstallConfirmation': { InstallConfirmation: { clear() {} } },
     './BackgroundInstallTask': { BackgroundInstallTask: { acquire: async id => held.add(id), release: async id => held.delete(id) } }
   }, { setTimeout, clearTimeout, ...globals });
-  const { JobRunner: Runner } = loadEts('jobs/JobRunner', {
+  const runnerModule = loadEts('jobs/JobRunner', {
     './InstallJob': jobs, './RecoveryPlanner': recovery, './JobScheduler': { JobScheduler: S },
     './InstallScheduling': scheduling, './JobCancellation': { JobCancellation: cancellation }
   }, { setTimeout, clearTimeout });
@@ -53,13 +53,13 @@ function fixture(t, globals = {}) {
       ensureDevice: async () => true, installedVersion: async () => installed.get(key) || 0,
       install: async job => { await phase('install'); installed.set(key, version); },
       confirmRenewal: async () => true, confirmReplacement: async () => true,
-      preflight: async (job, verified) => verified && (installed.get(key) || 0) > job.versionCode ? 'newer_installed' : '' };
-    const runner = new Runner(store, runtime);
+      preflight: async job => (installed.get(key) || 0) > job.versionCode ? 'newer_installed' : '' };
+    const runner = new runnerModule.JobRunner(store, runtime);
     return { job, runtime, run(phase, valid) { const promise = runner.run(id, phase, valid); work.push(promise); promise.catch(() => {}); return promise; } };
   }
   function gate() { const value = deferred(); gates.push(value); return value; }
   t.after(async () => { gates.forEach(g => g.resolve()); await Promise.allSettled(work); await tick(); });
-  return { S, store, hooks, events, waiting, held, make, gate, installed, rows };
+  return { S, store, hooks, events, waiting, held, make, gate, installed, rows, runnerModule };
 }
 
 test('same-device local install completes while the store download remains blocked; both sources retain FIFO', async t => {
@@ -261,5 +261,30 @@ for (const change of ['deviceConnected', 'validProfile', 'verifiedCache', 'verif
     await item.run('confirm', () => valid);
     assert.equal(item.job.stage, change === 'deviceConnected' ? jobs.InstallStage.WAITING_DEVICE : jobs.InstallStage.RETRYABLE_ERROR);
     assert.ok(!f.events.includes('install:interactive'));
+  });
+}
+
+for (const moment of ['before-profile', 'before-signing', 'after-confirm']) {
+  test(`another installer reaches the same version ${moment}`, async t => {
+    const f = fixture(t), item = f.make('race', true);
+    const {NativeJobRuntime} = loadEts('jobs/NativeJobRuntime', {'./InstallJob':jobs,
+      './JobRunner':f.runnerModule});
+    const native = new NativeJobRuntime({}, f.store, undefined, item.runtime);
+    item.runtime.preflight = job => native.preflight(job);
+    const upgrade = () => f.installed.set('local:test.race', 1);
+    if (moment === 'before-profile') upgrade();
+    if (moment === 'before-signing') f.hooks.profile = upgrade;
+    await item.run('prepare');
+    if (moment === 'after-confirm') {
+      assert.equal(item.job.stage, jobs.InstallStage.SIGNATURE_VERIFIED);
+      item.runtime.inspectEvidence = async () => { upgrade(); return preparedEvidence(); };
+      await item.run('confirm', () => true);
+    } else {
+      assert.ok(!f.events.includes('sign:race'));
+      if (moment === 'before-profile') assert.ok(!f.events.includes('profile:race'));
+    }
+    assert.equal(item.job.stage, jobs.InstallStage.TERMINAL_ERROR);
+    assert.match(item.job.lastError, /相同版本/);
+    assert.ok(!f.events.includes('install:race'));
   });
 }

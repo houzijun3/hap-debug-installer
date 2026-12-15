@@ -119,12 +119,13 @@ test('external version or timestamp change cannot authorize old-package renewal'
 test('corrupt retained originals pause automation without install calls',async()=>{const f=renewalFixture();f.rows=[f.make('com.a.app')];f.corrupt=true;await f.R.run({});assert.equal(f.calls.length,0);assert.equal(f.rows[0].autoRenew,false);});
 test('completed pending submission reconciles without resubmitting',async()=>{const f=renewalFixture();const r=f.make('com.a.app');r.pendingJobId='pending';f.rows=[r];f.actual={versionCode:7,updateTime:200,fingerprint:r.fingerprint};f.pending.set('pending',{bundleName:r.bundleName,versionCode:7,expectedSha256:r.sha256,renewalRequestedAt:1,installedUpdateTime:200,installedFingerprint:r.fingerprint,stage:jobs.InstallStage.INSTALLED});await f.R.run({});assert.deepEqual(f.calls,['saved:com.a.app']);});
 function nativeRuntime() {
- const {JobFailure,JobSkip}=loadEts('jobs/JobRunner',{'./InstallJob':jobs});
+ const {JobFailure}=loadEts('jobs/JobRunner',{'./InstallJob':jobs});
  const f={installs:0,uninstalls:0,state:{versionCode:7,updateTime:100,fingerprint:'A'.repeat(64),appIdentifier:'same'}};
- const bridge={connected:async()=>true,installedVersion:async()=>7,installedSigningIdentity:async()=>f.state,install:async()=>{f.installs++;throw Error('signature rejected: code: 9568264');},uninstall:async()=>{f.uninstalls++;throw Error('forbidden');}};
+ const bridge={connected:async()=>true,installedVersion:async()=>f.state.versionCode,installedSigningIdentity:async()=>f.state,install:async()=>{f.installs++;throw Error('signature rejected: code: 9568264');},uninstall:async()=>{f.uninstalls++;throw Error('forbidden');}};
  const {NativeJobRuntime:N}=loadEts('jobs/NativeJobRuntime',{
   '../data/AccountService':{AccountService:{current:async()=>({userId:'u'})}},
-  './InstallJob':jobs,'./JobRunner':{JobFailure,JobSkip},'./JobCancellation':{JobCancellation:{assertActive(){}}},
+  '../installer/InstallationHistory':{InstallationHistory:{list:async()=>[f.row]}},
+  './InstallJob':jobs,'./JobRunner':{JobFailure},'./JobCancellation':{JobCancellation:{assertActive(){}}},
   './InstalledAppRegistry':{InstalledSigningIdentity:class{}},'./InstallTaskState':{InstallTaskState:{installProgress(){}}},
   './LocalBundles':{LocalBundles:{isSelfBundle:()=>false,liveInstalledVersion:()=>7,isKnown:()=>true}},
   '../data/AgcProfile':{AgcProfile:{signingFingerprint:async()=>f.candidate||'B'.repeat(64),appIdentifier:()=>f.identifier||'other'}}
@@ -137,7 +138,7 @@ test('signature incompatibility remains blocked even with a legacy data-loss app
 });
 test('same-app identity or matching certificate permits only compatible overwrite',async()=>{for(const mode of ['certificate','app']){const f=nativeRuntime();if(mode==='certificate')f.candidate='A'.repeat(64);else f.identifier='same';await f.runtime.assertCompatibleUpdate(f.job);assert.equal(f.uninstalls,0);}});
 test('system signature rejection is never retried or converted into uninstall',async()=>{
- const f=nativeRuntime();await assert.rejects(f.runtime.installWithRecovery(f.job,f.job.signedPath,()=>{}),/signature/);assert.equal(f.installs,1);assert.equal(f.uninstalls,0);
+ const f=nativeRuntime();f.job.versionCode=8;await assert.rejects(f.runtime.installWithRecovery(f.job,f.job.signedPath,()=>{}),/signature/);assert.equal(f.installs,1);assert.equal(f.uninstalls,0);
 });
 
 test('an interrupted renewal cannot replace a subsequent external installation', async () => {
@@ -286,4 +287,45 @@ test('the default applies to new installs without losing existing automatic rene
   await f.H.setDefaultRetention(f.context, false);
   f.job.versionCode++; f.files.set(f.job.cachePath, 'original');
   assert.ok((await f.H.installed(f.context, f.job)).autoRenew);
+});
+
+test('normal submission rechecks the live version even with legacy overwrite flags', async () => {
+  for (const code of [7, 8]) {
+    const f = nativeRuntime();
+    Object.assign(f.job, {forceInstall:true, versionName:'99.0', expectedSha256:'f'.repeat(64)});
+    f.state.versionCode = 6;
+    assert.equal(await f.runtime.preflight(f.job), '');
+    f.state.versionCode = code;
+    const blocked = e => e.kind === jobs.FailureKind.INVALID_PACKAGE && e.message.includes(`已安装 ${code}，待安装 7`);
+    await assert.rejects(f.runtime.preflight(f.job), blocked);
+    await assert.rejects(f.runtime.installWithRecovery(f.job, f.job.signedPath, () => {}), blocked);
+    assert.equal(f.installs, 0);
+    assert.equal(f.uninstalls, 0);
+  }
+});
+test('unavailable device version pauses before transfer and permits a fresh check', async () => {
+  const f = nativeRuntime();
+  for (const state of [undefined, {versionCode:-1}]) {
+    f.state = state;
+    await assert.rejects(f.runtime.installWithRecovery(f.job, f.job.signedPath, () => {}),
+      e => e.kind === jobs.FailureKind.TRANSIENT && /重新检查/.test(e.message));
+  }
+  f.state = {versionCode:0};
+  assert.equal(await f.runtime.preflight(f.job), '');
+  assert.equal(f.installs, 0);
+});
+test('same-code renewal requires a matching pending job, original and live identity', async () => {
+  const f = nativeRuntime();
+  Object.assign(f.job, {id:'pending', renewalRequestedAt:1, expectedSha256:'a'.repeat(64)});
+  f.row = {bundleName:f.job.bundleName, pendingJobId:f.job.id, account:JSON.stringify(['u', null]),
+    versionCode:7, sha256:f.job.expectedSha256, installedAt:100, fingerprint:f.state.fingerprint};
+  f.runtime.device.install = async () => { f.installs++; };
+  const submit = () => f.runtime.installWithRecovery(f.job, f.job.signedPath, () => {});
+  await submit();
+  f.job.versionCode = 6;
+  await assert.rejects(submit(), /记录已变化/);
+  f.job.versionCode = 7;
+  f.row.sha256 = 'b'.repeat(64);
+  await assert.rejects(submit(), /记录已变化/);
+  assert.equal(f.installs, 1);
 });

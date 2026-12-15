@@ -16,14 +16,13 @@ import { LocalSigningIdentity, SigningIdentityRecovery } from '../data/SigningId
 import { PrivacyConsent } from '../data/PrivacyConsent';
 import { AssetDownload } from './AssetDownload';
 import { FailureKind, InstallJob, InstallStage, RecoveryEvidence } from './InstallJob';
-import { JobFailure, JobSkip, JobPaths, JobRuntime, PackageIdentity } from './JobRunner';
+import { JobFailure, JobPaths, JobRuntime, PackageIdentity } from './JobRunner';
 import { JobStore } from './JobStore';
 import { InstalledAppRegistry, InstalledSigningIdentity } from './InstalledAppRegistry';
 import { checkCatalogIdentity, inspectPackage, PackageInspectError, PackageIdentity as InspectedIdentity, requestedPermissions } from './PackageInspector';
 import { JobCancellation } from './JobCancellation';
 import { InstallTaskState } from './InstallTaskState';
 import { InstalledSigningExpiry } from './InstalledSigningExpiry';
-import { ReleaseUpdate } from './ReleaseUpdate';
 import { InstallDeviceCompatibility } from './InstallDeviceCompatibility';
 import { InstallPreflight } from './InstallPreflight';
 import { UpdatePolicy } from '../data/UpdatePolicy';
@@ -109,31 +108,24 @@ export class NativeJobRuntime implements JobRuntime {
     return paths;
   }
 
-  async preflight(job:InstallJob,verified:boolean):Promise<string>{
-    if(job.renewalRequestedAt>0)return '';
-    const bundle=job.bundleName||job.catalogBundleName,version=job.versionCode||job.catalogVersionCode;
-    if(!bundle||!(version>0)||(!verified&&!/^[a-f0-9]{64}$/i.test(job.catalogSha256||'')))return '';
-    if(!this.device.installedState)return '';
-    let state:InstalledSigningIdentity;
-    try{state=await this.device.installedState(bundle);}
-    catch(error){throw new JobFailure(FailureKind.DEVICE,String(error));}
-    const view=InstallJob.displayCopy(job);view.bundleName=bundle;view.versionCode=version;
-    if(job.approvedInstallProof&&job.approvedInstallProof!==InstallPreflight.packageProof(job)){
-      job.forceInstall=false;job.allowDataLoss=false;view.forceInstall=false;
-    }
-    if(state.versionCode>0&&job.appId>0&&!job.forceInstall){
+  private async checkVersion(job: InstallJob): Promise<number> {
+    let current: number;
+    try { current = await this.device.installedVersion(job.bundleName); }
+    catch (_) { throw new JobFailure(FailureKind.TRANSIENT, InstallPreflight.versionError(-1, job.versionCode)); }
+    const reason = InstallPreflight.versionError(current, job.versionCode);
+    if (reason) throw new JobFailure(InstallPreflight.knownVersion(current) ?
+      FailureKind.INVALID_PACKAGE : FailureKind.TRANSIENT, reason);
+    return current;
+  }
+
+  async preflight(job: InstallJob): Promise<string> {
+    // Catalog metadata cannot establish the version of the selected bytes.
+    if (job.renewalRequestedAt > 0) return '';
+    const current = await this.checkVersion(job);
+    if (current > 0 && job.appId > 0 && !job.forceInstall) {
       await UpdatePolicy.restore(this.context);
-      if(UpdatePolicy.disabled(bundle,InstallPreflight.device(job)))return 'skip-paused';
+      if (UpdatePolicy.disabled(job.bundleName, InstallPreflight.device(job))) return 'skip-paused';
     }
-    const records=[...await this.store.listAll(true),...await this.store.deviceReceipts(job)];
-    const decision=InstallPreflight.decide(view,state,records,verified);
-    if(decision.startsWith('skip-')){job.bundleName=bundle;job.versionCode=version;return decision;}
-    if(decision==='confirm-source'){
-      job.reinstallRequired=true;
-      InstallPreflight.wait(job,'source',state);
-      throw new JobFailure(FailureKind.CONFIRMATION,I18n.t('已安装相同内部编号，需确认是否替换现有应用'));
-    }
-    if(verified&&decision==='update'&&state.versionCode===version)job.reinstallRequired=true;
     return '';
   }
 
@@ -152,25 +144,9 @@ export class NativeJobRuntime implements JobRuntime {
     if (job.bundleName.length > 0 && job.versionCode > 0) {
       const local = this.device.isLocalDevice === false ? -1 : LocalBundles.liveInstalledVersion(job.bundleName);
       if (local > 0) evidence.installedVersionCode = local;
-      if (job.appId > 0 && !job.reinstallRequired && job.stage !== InstallStage.INSTALLED && local === job.versionCode &&
-        ReleaseUpdate.available(ReleaseUpdate.forJob(job), local,
-          LocalBundles.installedVersionName(job.bundleName, local), await this.store.listAll())) {
-        // 旧客户端留下的同编号暂停任务也要实际覆盖，不能仅凭版本号补记成功。
-        job.reinstallRequired = true;
-        await this.store.save(job);
-      }
-      if (local === job.versionCode && job.bundleName === 'com.tonghongxiang.quietstart' &&
-        job.signedPath.length > 0 && fileIo.accessSync(job.signedPath)) {
-        try { await verifyHap(job.signedPath); }
-        catch (_) { job.reinstallRequired = true; }
-      }
-      if (local === job.versionCode && job.appId > 0 && job.reinstallRequired &&
-        !(job.renewalRequestedAt > 0) && job.replacementInstallBaseline > 0) {
-        try { evidence.replacementConfirmed = await this.confirmReplacement(job); } catch (_) {}
-        if (evidence.replacementConfirmed) return evidence;
-      }
-      if (local === job.versionCode && !job.reinstallRequired &&
-        job.stage !== InstallStage.WAITING_COMPATIBILITY) return evidence;
+      // Only a completed task may reuse the installed version alone. Pending local
+      // imports must verify their own package even if another source just installed it.
+      if (local === job.versionCode && job.stage === InstallStage.INSTALLED && !job.reinstallRequired) return evidence;
     }
     evidence.verifiedCache = await new AssetDownload(this.context, this.store)
       .verifiedFileExists(job);
@@ -707,7 +683,7 @@ export class NativeJobRuntime implements JobRuntime {
     if(this.device.isLocalDevice!==false&&!job.installTarget&&LocalBundles.isSelfBundle(job.bundleName)&&
       !(job.renewalRequestedAt>0)&&!(job.replacementInstallBaseline>0)){
       // Persist before the platform can kill this process, including appId=0
-      // imports. The next process can prove a same-code replacement locally.
+      // imports. The next process can verify the update locally.
       const own=LocalBundles.selfInstalledIdentity(job.bundleName);
       if(own&&own.updateTime>0){job.replacementInstallBaseline=own.updateTime;await this.store.save(job);}
     }
@@ -724,24 +700,6 @@ export class NativeJobRuntime implements JobRuntime {
       await this.assertCompatibleUpdate(job);
       if (job.renewalInstallBaseline <= 0) job.renewalInstallBaseline = installed?.updateTime ?? 0;
       await this.store.save(job);
-    }
-    // 排队期间本机可能已通过其他来源升级。用解析出的内部编号复核，
-    // 在线更新不能因签名不兼容而误走卸载后降级的路线。
-    if (!(job.renewalRequestedAt>0) && await this.installedVersion(job.bundleName) > job.versionCode) {
-      throw new JobSkip('skip-newer', I18n.t('所选版本低于已安装版本，无法降级安装，已跳过此设备'));
-    }
-    if (job.appId > 0 && job.reinstallRequired && !(job.renewalRequestedAt > 0)) {
-      if (job.replacementInstallBaseline > 0 && await this.confirmReplacement(job)) return;
-      if (!(job.replacementInstallBaseline > 0)) {
-        let before: InstalledSigningIdentity | undefined;
-        try {
-          before = await this.device.installedSigningIdentity(job.bundleName);
-        } catch (_) { /* 安装成功回执仍可核对；没有基线时重启不能假定已完成。 */ }
-        if (before?.versionCode === job.versionCode && before.updateTime > 0) {
-          job.replacementInstallBaseline = before.updateTime;
-          await this.store.save(job);
-        }
-      }
     }
     if ((job.stagedTicket ?? '').length > 0) {
       throw new JobFailure(FailureKind.CONFIRMATION, '旧版重装任务不再执行，原应用已保留');
@@ -760,6 +718,7 @@ export class NativeJobRuntime implements JobRuntime {
     }
     catch (error) {
       PrivacyConsent.assertBusinessAllowed();
+      if (error instanceof JobFailure) throw error;
       const reason = String(error);
       if (!job.allowDataLoss && /9568264/.test(reason)) {
         const installed=await this.device.installedSigningIdentity(job.bundleName);
@@ -801,10 +760,13 @@ export class NativeJobRuntime implements JobRuntime {
           const row = (await InstallationHistory.list(this.context)).find(item => item.bundleName === job.bundleName);
           const actual = await this.device.installedSigningIdentity(job.bundleName);
           if (!row || row.pendingJobId !== job.id || row.account !== JSON.stringify([account.userId, account.teamId]) ||
-            row.sha256 !== job.expectedSha256 || !actual || actual.versionCode !== row.versionCode ||
+            row.versionCode !== job.versionCode || row.sha256 !== job.expectedSha256 || !actual || actual.versionCode !== row.versionCode ||
             !row.fingerprint || actual.fingerprint !== row.fingerprint || actual.updateTime !== row.installedAt) {
             throw new JobFailure(FailureKind.CONFIRMATION, '安装记录已变化，原应用已保留');
           }
+        } else {
+          // Read the device again after all asynchronous account and queue checks.
+          await this.checkVersion(job);
         }
         JobCancellation.assertActive(job.id);
         await this.device.install(path, progress);

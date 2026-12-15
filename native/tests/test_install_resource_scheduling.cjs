@@ -55,7 +55,7 @@ function fixture(t, globals = {}) {
       confirmRenewal: async () => true, confirmReplacement: async () => true,
       preflight: async (job, verified) => verified && (installed.get(key) || 0) > job.versionCode ? 'newer_installed' : '' };
     const runner = new Runner(store, runtime);
-    return { job, runtime, run() { const promise = runner.run(id); work.push(promise); promise.catch(() => {}); return promise; } };
+    return { job, runtime, run(phase, valid) { const promise = runner.run(id, phase, valid); work.push(promise); promise.catch(() => {}); return promise; } };
   }
   function gate() { const value = deferred(); gates.push(value); return value; }
   t.after(async () => { gates.forEach(g => g.resolve()); await Promise.allSettled(work); await tick(); });
@@ -228,3 +228,38 @@ test('resource wait labels are shared, retain progress and stop the indeterminat
   state.setWaiting(job.id, ''); assert.equal(clock, 1);
   state.setRunning(job.id, false); state.unsubscribe(subscription); assert.equal(clock, 0);
 });
+
+function preparedEvidence() {
+  return Object.assign(new jobs.RecoveryEvidence(), {
+    verifiedCache: true, validProfile: true, verifiedSignature: true, deviceConnected: true
+  });
+}
+test('local import and recovery stop after verification until explicit confirmation', async t => {
+  const f = fixture(t), item = f.make('interactive', true);
+  item.job.reinstallRequired = true;
+  await item.run('prepare');
+  assert.equal(item.job.stage, jobs.InstallStage.SIGNATURE_VERIFIED);
+  assert.deepEqual(f.events, ['download:interactive', 'profile:interactive', 'sign:interactive', 'verify:interactive']);
+  item.runtime.inspectEvidence = async () => preparedEvidence();
+  await item.run('prepare');
+  assert.equal(item.job.stage, jobs.InstallStage.SIGNATURE_VERIFIED);
+  assert.equal(f.events.length, 4);
+  item.runtime.ensureDevice = async () => assert.fail('must not reconnect');
+  await item.run('confirm', () => true);
+  assert.equal(item.job.stage, jobs.InstallStage.INSTALLED);
+  assert.deepEqual(f.events.slice(4), ['install:interactive']);
+});
+for (const change of ['deviceConnected', 'validProfile', 'verifiedCache', 'verifiedSignature', 'revoked']) {
+  test('confirmation refuses changed evidence: ' + change, async t => {
+    const f = fixture(t), item = f.make('interactive', true);
+    await item.run('prepare');
+    let valid = true;
+    item.runtime.inspectEvidence = async () => {
+      if (change === 'revoked') valid = false;
+      return { ...preparedEvidence(), [change]: false };
+    };
+    await item.run('confirm', () => valid);
+    assert.equal(item.job.stage, change === 'deviceConnected' ? jobs.InstallStage.WAITING_DEVICE : jobs.InstallStage.RETRYABLE_ERROR);
+    assert.ok(!f.events.includes('install:interactive'));
+  });
+}

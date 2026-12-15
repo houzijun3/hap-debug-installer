@@ -33,12 +33,14 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
   static releasePending:boolean=false;
   private context: common.UIAbilityContext;
   private connectFailure: string = '';
+  private readonly restoreLink: boolean;
   private verifiedUdid: string = '';
 
   readonly isLocalDevice: boolean;
   private target: DeviceInstallTarget | undefined;
 
-  constructor(context: common.UIAbilityContext, target?: DeviceInstallTarget) {
+  constructor(context: common.UIAbilityContext, target?: DeviceInstallTarget, restoreLink: boolean = true) {
+    this.restoreLink = restoreLink;
     this.context = context;
     if (target && target.key !== 'local') throw new Error('仅支持本机无线调试');
     this.target = undefined;
@@ -308,6 +310,11 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
 
   private async connectedUdid(allowed:()=>boolean=()=>true): Promise<string> {
     if(!allowed())return '';
+    // A confirmation is bound to the live local connection. Reconnecting belongs to preparation.
+    if (!this.restoreLink) {
+      if (!HdcDeviceBridge.linked) return '';
+      try { return await this.liveUdid(); } catch (_) { return ''; }
+    }
     if (!HdcDeviceBridge.probe) {
       HdcDeviceBridge.probeGuard=allowed;
       HdcDeviceBridge.probe = this.probeOrReconnect(allowed).finally(() => {

@@ -46,10 +46,17 @@ export class InstallationHistory {
     const store = await preferences.getPreferences(context, 'hap-install-history');
     const rows = JSON.parse(await store.get('records', '[]') as string) as InstallationRecord[];
     if (!Array.isArray(rows)) throw new Error('安装历史格式无效');
+    for (const row of rows) {
+      if (LocalBundles.isSelfBundle(row.bundleName)) row.name = 'HAP调测安装器';
+      row.events = row.events.filter((event: InstallationEvent) => event.versionName === row.versionName);
+    }
     return rows.filter((row: InstallationRecord) => /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z0-9_]+)+$/.test(row.bundleName));
   }
   private static async save(context: common.UIAbilityContext, rows: InstallationRecord[]): Promise<void> {
     const store = await preferences.getPreferences(context, 'hap-install-history');
+    if (rows.some((row: InstallationRecord) => LocalBundles.isSelfBundle(row.bundleName))) {
+      await store.put('selfRemoved', false);
+    }
     await store.put('records', JSON.stringify(rows));
     await store.flush();
     AppStorage.setOrCreate<number>('installationHistoryRevision', (AppStorage.get<number>('installationHistoryRevision') ?? 0) + 1);
@@ -58,8 +65,45 @@ export class InstallationHistory {
     await InstallationHistory.serial(async () => {
       const rows = await InstallationHistory.list(context);
       const index = rows.findIndex((item: InstallationRecord) => item.bundleName === row.bundleName);
+      const previous = rows[index];
+      if (previous && previous.versionCode !== row.versionCode) row.events = [];
       if (index >= 0) rows[index] = row; else rows.unshift(row);
       await InstallationHistory.save(context, rows);
+      if (previous?.originalPath && previous.originalPath !== row.originalPath) {
+        await InstallationHistory.removeUnused(context, previous, rows);
+      }
+    });
+  }
+  static defaultRetention(context: common.UIAbilityContext): boolean {
+    return preferences.getPreferencesSync(context, { name: 'installer-display' }).getSync('retainAndRenew', false) === true;
+  }
+  static async setDefaultRetention(context: common.UIAbilityContext, enabled: boolean): Promise<void> {
+    const store = preferences.getPreferencesSync(context, { name: 'installer-display' });
+    store.putSync('retainAndRenew', enabled);
+    await store.flush();
+  }
+  static async selfRemoved(context: common.UIAbilityContext): Promise<boolean> {
+    const store = await preferences.getPreferences(context, 'hap-install-history');
+    return await store.get('selfRemoved', false) === true;
+  }
+  static async remove(context: common.UIAbilityContext, expected: InstallationRecord, manual: boolean = false): Promise<void> {
+    await InstallationHistory.serial(async () => {
+      const rows = await InstallationHistory.list(context);
+      const row = rows.find((item: InstallationRecord) => item.bundleName === expected.bundleName);
+      if (!row || row.installedAt !== expected.installedAt || row.sha256 !== expected.sha256 ||
+        row.fingerprint !== expected.fingerprint || row.account !== expected.account || row.versionCode !== expected.versionCode ||
+        row.pendingJobId !== expected.pendingJobId || row.autoRenew !== expected.autoRenew || row.originalPath !== expected.originalPath) {
+        if (manual) throw new Error('安装记录已更新，请重新确认');
+        return;
+      }
+      if (LocalBundles.isSelfBundle(row.bundleName)) {
+        if (!manual) return;
+        const store = await preferences.getPreferences(context, 'hap-install-history');
+        await store.put('selfRemoved', true);
+      }
+      const remaining = rows.filter((item: InstallationRecord) => item.bundleName !== row.bundleName);
+      await InstallationHistory.removeUnused(context, row, remaining);
+      await InstallationHistory.save(context, remaining);
     });
   }
   static async setAutoRenew(context: common.UIAbilityContext, expected: InstallationRecord, enabled: boolean): Promise<void> {
@@ -99,17 +143,18 @@ export class InstallationHistory {
     try { return (await hash.hash(row.originalPath, 'sha256')).toLowerCase() === row.sha256; }
     catch (_) { return false; }
   }
-  static async installed(context: common.UIAbilityContext, job: InstallJob, keep: boolean): Promise<InstallationRecord> {
+  static async installed(context: common.UIAbilityContext, job: InstallJob, keep?: boolean): Promise<InstallationRecord> {
     if (job.stage !== InstallStage.INSTALLED) throw new Error('安装结果尚未确认');
     const own = LocalBundles.isSelfBundle(job.bundleName);
-    const retained = keep || own;
-    const archive = retained ? await InstallationHistory.archive(context, job.cachePath, job.expectedSha256) : '';
     const account = await AccountService.current(context);
     let result = new InstallationRecord();
     await InstallationHistory.serial(async () => {
       const rows = await InstallationHistory.list(context);
       const old = rows.find((item: InstallationRecord) => item.bundleName === job.bundleName);
-      result.bundleName = job.bundleName; result.name = job.assetName.replace(/\.(hap|app)$/i, '');
+      const retained = own || (keep ?? (old?.autoRenew || InstallationHistory.defaultRetention(context)));
+      const archive = retained ? await InstallationHistory.archive(context, job.cachePath, job.expectedSha256) : '';
+      result.bundleName = job.bundleName;
+      result.name = own ? 'HAP调测安装器' : job.renewalRequestedAt > 0 && old ? old.name : job.assetName.replace(/\.(hap|app)$/i, '');
       result.mainAbility = job.mainAbility || old?.mainAbility || '';
       result.versionCode = job.versionCode; result.versionName = job.versionName;
       result.account = account ? JSON.stringify([account.userId, account.teamId]) : '';
@@ -120,7 +165,7 @@ export class InstallationHistory {
       result.installedAt = job.installedUpdateTime; result.fingerprint = job.installedFingerprint;
       const event = new InstallationEvent(); event.at = job.installedUpdateTime || Date.now();
       event.versionName = job.versionName; event.renewal = job.renewalRequestedAt > 0;
-      result.events = old?.events ?? [];
+      result.events = old && old.versionCode === job.versionCode ? old.events : [];
       if (!result.events.some((item: InstallationEvent) => item.at === event.at)) result.events.push(event);
       const next = rows.filter((item: InstallationRecord) => item.bundleName !== job.bundleName);
       next.unshift(result);
@@ -134,7 +179,10 @@ export class InstallationHistory {
   private static async removeUnused(context: common.UIAbilityContext, row: InstallationRecord,
     rows: InstallationRecord[]): Promise<void> {
     if (rows.some((item: InstallationRecord) => item.originalPath === row.originalPath)) return;
-    if (await InstallationHistory.validOriginal(context, row)) fileIo.unlinkSync(row.originalPath);
+    const path = context.filesDir + '/retained-haps/' + row.sha256;
+    if (!/^[a-f0-9]{64}$/.test(row.sha256) ||
+      (row.originalPath !== path + '.hap' && row.originalPath !== path + '.app')) return;
+    if (fileIo.accessSync(row.originalPath)) fileIo.unlinkSync(row.originalPath);
   }
   static async forgetOriginal(context: common.UIAbilityContext, bundleName: string): Promise<void> {
     await InstallationHistory.serial(async () => {

@@ -57,6 +57,10 @@ export class InstallRequests {
     InstallRequests.publish();
   }
   static current(): InstallRequest | undefined { return InstallRequests.queue[0]; }
+  static superseded(id: number, stage: string): boolean {
+    return InstallRequests.current()?.id === id && InstallRequests.queue.length > 1 &&
+      (stage === 'blocked' || stage === 'retry' || stage === 'connect' || stage === 'login');
+  }
   static pending(): boolean { return InstallRequests.queue.length > 0; }
   private static publish(): void {
     AppStorage.setOrCreate<number>('installerRequestRevision', (AppStorage.get<number>('installerRequestRevision') ?? 0) + 1);

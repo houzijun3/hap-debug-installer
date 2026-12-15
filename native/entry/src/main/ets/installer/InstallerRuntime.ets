@@ -27,6 +27,13 @@ export class InstallerRuntime {
     InstallerRuntime.foregroundOwners.add(context.abilityInfo.name);
     ForegroundIdle.onForeground(); BackgroundInstallTask.onForeground(); WirelessDebugLifecycle.onForeground();
   }
+  static async closeIdleEntry(): Promise<void> {
+    const entry = InstallerRuntime.owners.get('EntryAbility');
+    if (entry && !InstallerRuntime.visible(entry)) await entry.terminateSelf().catch(() => {});
+  }
+  static visible(context: common.UIAbilityContext): boolean {
+    return InstallerRuntime.foregroundOwners.has(context.abilityInfo.name);
+  }
   static background(context: common.UIAbilityContext): void {
     InstallerRuntime.foregroundOwners.delete(context.abilityInfo.name);
     if (InstallerRuntime.foregroundOwners.size) return;

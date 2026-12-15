@@ -34,7 +34,7 @@ export class RenewalService {
     await InstallCoordinator.recovered(context);
     const account = await AccountService.current(context);
     if (!account && forcedBundle) throw new Error('请先登录华为开发者账号');
-    if (!account) return;
+    if (!account && !HdcDeviceBridge.deviceLinked()) return;
     const store = await JobStore.open(context);
     const records = await InstallationHistory.list(context);
     records.sort((a: InstallationRecord, b: InstallationRecord) =>
@@ -43,16 +43,32 @@ export class RenewalService {
       if (RenewalService.paused()) break;
       if (forcedBundle && snapshot.bundleName !== forcedBundle) continue;
       const liveAccount = await AccountService.current(context);
-      if (!liveAccount || liveAccount.userId !== account.userId || liveAccount.teamId !== account.teamId) break;
+      if (liveAccount?.userId !== account?.userId || liveAccount?.teamId !== account?.teamId) break;
       // Never revive a deleted source or an opt-out while awaiting an earlier job.
       const row = (await InstallationHistory.list(context)).find((item: InstallationRecord) => item.bundleName === snapshot.bundleName);
-      if (!row || (!row.autoRenew && row.bundleName !== forcedBundle) || row.sha256 !== snapshot.sha256) continue;
+      if (!row || row.sha256 !== snapshot.sha256) continue;
       const bridge = new HdcDeviceBridge(context);
       if (!await bridge.connected()) {
         if (forcedBundle) throw new Error('请先连接本机无线调试');
         break;
       }
-      const current = await bridge.installedSigningIdentity(row.bundleName);
+      // A missing certificate or failed query is not proof of removal. installedState
+      // only returns zero after checking a complete, successful bundle list.
+      const current = account ? await bridge.installedSigningIdentity(row.bundleName).catch(() => undefined) : undefined;
+      if (row.bundleName !== SelfRenewal.BUNDLE) {
+        const state = current ?? await bridge.installedState(row.bundleName).catch(() => undefined);
+        if (RenewalService.paused()) break;
+        if (state && (state.versionCode === 0 || state.versionCode > row.versionCode)) {
+          await InstallationHistory.remove(context, row);
+          if (forcedBundle) throw new Error('应用已卸载或升级，已清理旧版本记录');
+          continue;
+        }
+        if (!current) {
+          if (forcedBundle) throw new Error('无法核实本机安装身份，请稍后重试');
+          continue;
+        }
+      }
+      if (!account || (!row.autoRenew && row.bundleName !== forcedBundle)) continue;
       const proof = new RenewalProof(); proof.enabled = row.autoRenew;
       proof.account = row.account; proof.currentAccount = JSON.stringify([account.userId, account.teamId]);
       proof.version = row.versionCode; proof.installedVersion = current?.versionCode ?? 0;

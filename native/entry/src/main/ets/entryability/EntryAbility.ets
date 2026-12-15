@@ -1,3 +1,4 @@
+import { InstallerWindow } from '../theme/InstallerWindow';
 import { UIAbility, Want, AbilityConstant, Configuration, ConfigurationConstant } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { InstallerRuntime } from '../installer/InstallerRuntime';
@@ -8,11 +9,7 @@ import { InstallerSetup } from '../installer/InstallerSetup';
 export default class EntryAbility extends UIAbility {
   onCreate(_want: Want, _param: AbilityConstant.LaunchParam): void { InstallerRuntime.configure(this.context); }
   onWindowStageCreate(stage: window.WindowStage): void {
-    const main = stage.getMainWindowSync();
-    this.onConfigurationUpdate(this.context.config);
-    main.setWindowSystemBarProperties({ statusBarColor: '#F4F5F7', statusBarContentColor: '#18212F',
-      navigationBarColor: '#F4F5F7', navigationBarContentColor: '#18212F' }).catch(() => {});
-    stage.loadContent('pages/Index');
+    InstallerWindow.load(stage, this.context, false).catch(() => console.error('Window load failed'));
   }
   onConfigurationUpdate(config: Configuration): void {
     AppStorage.setOrCreate<boolean>('installerSystemDark', config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK);

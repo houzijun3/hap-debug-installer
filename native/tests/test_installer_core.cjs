@@ -29,7 +29,7 @@ function historyFixture() {
   copyFile:async(a,b)=>{if(f.full)throw Error('no space');f.copied.push([a,b]);f.files.set(b,f.badCopy?'corrupt':f.files.get(a));},
   renameSync:(a,b)=>{f.files.set(b,f.files.get(a));f.files.delete(a);},unlinkSync:p=>f.files.delete(p)};
  const {InstallationHistory:H,InstallationRecord}=loadEts('installer/InstallationHistory',{
-  '@kit.ArkData':{preferences:{getPreferences:async()=>({get:async(k,v)=>f.prefs.get(k)??v,put:async(k,v)=>f.prefs.set(k,v),flush:async()=>{}})}},
+  '@kit.ArkData':{preferences:{getPreferencesSync:()=>({getSync:(k,v)=>f.prefs.get(k)??v,putSync:(k,v)=>f.prefs.set(k,v),flush:async()=>{}}),getPreferences:async()=>({get:async(k,v)=>f.prefs.get(k)??v,put:async(k,v)=>f.prefs.set(k,v),flush:async()=>{}})}},
   '@kit.CoreFileKit':{fileIo:io,hash:{hash:async p=>{if(!f.files.has(p))throw Error('missing');return digest(f.files.get(p));}}},
   '../jobs/InstallJob':jobs,'../jobs/JobStore':{JobStore:{open:async()=>({pruneCompleted:async(_c,id)=>{f.pruned.push(id);f.files.delete(f.job.cachePath);}})}},
   '../jobs/InstalledSigningExpiry':{InstalledSigningExpiry:{read:async()=>1900000000}},
@@ -66,11 +66,13 @@ function renewalFixture() {
  const f={account:{userId:'u',teamId:'t'},rows:[],calls:[],pending:new Map(),interactive:false};
  const account=JSON.stringify(['u','t']);const self='io.github.houzijun3.hapdebuginstaller';
  f.make=(bundle)=>({bundleName:bundle,account,autoRenew:true,sha256:'a'.repeat(64),originalPath:'/sandbox/'+bundle+'.hap',versionCode:7,installedAt:100,fingerprint:'A'.repeat(64),expiresAt:Date.now()/1000+86400,retryAfter:0,pendingJobId:''});
- class Bridge{async connected(){return true;}async installedSigningIdentity(b){if(f.preflight)await f.preflight();return f.actual||{versionCode:7,updateTime:100,fingerprint:'A'.repeat(64)};}}
+ class Bridge{static deviceLinked(){return !f.offline;}async connected(){return !f.offline;}
+  async installedState(){if (!f.state) throw Error('incomplete list');return f.state;}
+  async installedSigningIdentity(b){if(f.missing)return undefined;if(f.preflight)await f.preflight();return f.actual||{versionCode:7,updateTime:100,fingerprint:'A'.repeat(64)};}}
  const store={get:async id=>f.pending.get(id),save:async job=>{f.pending.set(job.id,job);}};
  const {RenewalService:R}=loadEts('installer/RenewalService',{
   '@kit.CoreFileKit':{fileUri:{getUriFromPath:x=>x}},'./RenewalPolicy':{RenewalPolicy,RenewalProof},
-  './InstallationHistory':{InstallationHistory:{list:async()=>f.rows,update:async(_c,r)=>{const i=f.rows.findIndex(x=>x.bundleName===r.bundleName);f.rows[i]=r;},validOriginal:async()=>!f.corrupt,installed:async(_c,j)=>{f.calls.push('saved:'+j.bundleName);}}},
+  './InstallationHistory':{InstallationHistory:{remove:async(_c,r)=>{r.autoRenew=false;r.uninstalled=true;},list:async()=>f.rows,update:async(_c,r)=>{const i=f.rows.findIndex(x=>x.bundleName===r.bundleName);f.rows[i]=r;},validOriginal:async()=>!f.corrupt,installed:async(_c,j)=>{f.calls.push('saved:'+j.bundleName);}}},
   './InstallRequests':{InstallRequests:{pending:()=>f.interactive,localPending:()=>!!f.local}},'./SelfRenewal':{SelfRenewal:{BUNDLE:self}},
   '../data/AccountService':{AccountService:{current:async()=>f.account}},
   '../jobs/JobStore':{JobStore:{open:async()=>store}},'../jobs/SelfInstallRecovery':{SelfInstallRecovery:{reconcile:async()=>{}}},
@@ -87,7 +89,7 @@ test('account change and user invocation stop subsequent automatic renewals',asy
  for(const mode of ['account','interactive']){const f=renewalFixture();f.rows=[f.make('com.a.app'),f.make('com.b.app')];f.onInstall=async()=>{if(mode==='account')f.account={userId:'other',teamId:'t'};else f.interactive=true;};await f.R.run({});assert.deepEqual(f.calls.filter(x=>!x.startsWith('saved:')),['com.a.app']);}
 });
 test('external version or timestamp change cannot authorize old-package renewal',async()=>{
- for(const state of [{versionCode:8,updateTime:100,fingerprint:'A'.repeat(64)},{versionCode:7,updateTime:200,fingerprint:'A'.repeat(64)}]){const f=renewalFixture();f.rows=[f.make('com.a.app')];f.actual=state;await f.R.run({});assert.equal(f.calls.length,0);await assert.rejects(f.R.run({},'com.a.app'),/已保留/);}
+ for(const state of [{versionCode:8,updateTime:100,fingerprint:'A'.repeat(64)},{versionCode:7,updateTime:200,fingerprint:'A'.repeat(64)}]){const f=renewalFixture();f.rows=[f.make('com.a.app')];f.actual=state;await f.R.run({});assert.equal(f.calls.length,0);await assert.rejects(f.R.run({},'com.a.app'),/已保留|升级/);}
 });
 test('corrupt retained originals pause automation without install calls',async()=>{const f=renewalFixture();f.rows=[f.make('com.a.app')];f.corrupt=true;await f.R.run({});assert.equal(f.calls.length,0);assert.equal(f.rows[0].autoRenew,false);});
 test('completed pending submission reconciles without resubmitting',async()=>{const f=renewalFixture();const r=f.make('com.a.app');r.pendingJobId='pending';f.rows=[r];f.actual={versionCode:7,updateTime:200,fingerprint:r.fingerprint};f.pending.set('pending',{bundleName:r.bundleName,versionCode:7,expectedSha256:r.sha256,renewalRequestedAt:1,installedUpdateTime:200,installedFingerprint:r.fingerprint,stage:jobs.InstallStage.INSTALLED});await f.R.run({});assert.deepEqual(f.calls,['saved:com.a.app']);});
@@ -170,4 +172,93 @@ test('invalid local file is shown once and never consumes an external request', 
   assert.equal(requests.takeLocalFailure(), 'invalid');
   assert.equal(requests.localPending(), false);
   assert.equal(requests.current().uri, 'file://another.hap');
+});
+
+test('only confirmed local removal clears renewal, even before the renewal window', async () => {
+  for (const scenario of ['offline', 'unknown', 'unsigned', 'removed', 'loggedOut']) {
+    const f = renewalFixture(), row = f.make('com.example.installed');
+    f.rows = [row]; row.expiresAt += 86400 * 100;
+    f.missing = true; f.offline = scenario === 'offline';
+    if (scenario === 'loggedOut') f.account = undefined;
+    if (scenario !== 'unknown') f.state = {versionCode: scenario === 'unsigned' ? 7 : 0};
+    await f.R.run({});
+    assert.equal(row.autoRenew, !['removed', 'loggedOut'].includes(scenario));
+    assert.deepEqual(f.calls, []);
+  }
+});
+test('removal clears the retained file and history, stale observations cannot disable a new install', async () => {
+  const f = historyFixture();
+  const saved = await f.H.installed(f.context, f.job, true);
+  await f.H.remove(f.context, {...saved, installedAt: saved.installedAt - 1});
+  assert.equal((await f.H.list(f.context))[0].autoRenew, true);
+  await f.H.remove(f.context, saved);
+  assert.equal((await f.H.list(f.context)).length, 0);
+  assert.equal(f.files.has(saved.originalPath), false);
+  await assert.rejects(f.H.setAutoRenew(f.context, saved, true));
+});
+
+test('a new file retires a stale failure with its own result and keeps active installs intact', async () => {
+  const {InstallRequests:R,InstallResponse} = loadEts('installer/InstallRequests', {}, {AppStorage:storage()});
+  const responses = [];
+  R.configure(async (req,res) => responses.push([req.uri,res.status]));
+  R.receive({uri:'file://broken.hap'});
+  const first = R.current().id;
+  assert.equal(R.superseded(first,'blocked'),false);
+  R.receive({uri:'file://new.hap'});
+  for (const phase of ['checking','preparing','ready','installing','success']) assert.equal(R.superseded(first,phase),false);
+  for (const phase of ['blocked','retry','connect','login']) assert.ok(R.superseded(first,phase));
+  await R.finish(first,Object.assign(new InstallResponse(),{status:'failed'}));
+  assert.equal(R.current().uri,'file://new.hap');
+  assert.deepEqual(responses,[['file://broken.hap','failed']]);
+  await assert.rejects(R.finish(first,new InstallResponse()),/已变化/);
+  assert.equal(R.current().uri,'file://new.hap');
+});
+
+test('uninstall scans cover retained packages even with automatic renewal disabled', async () => {
+  const f = renewalFixture(), row = f.make('com.disabled.app');
+  row.autoRenew = false; f.rows = [row]; await f.R.run({});
+  assert.deepEqual(f.calls, []); assert.ok(!row.uninstalled);
+  f.missing = true; f.state = {versionCode:0}; await f.R.run({});
+  assert.equal(row.uninstalled, true); assert.deepEqual(f.calls, []);
+});
+test('removal never deletes a shared archive or a file outside the private archive directory', async () => {
+  const f = historyFixture(), row = await f.H.installed(f.context, f.job, true);
+  const shared = {...row, bundleName:'com.another.app'};
+  await f.H.update(f.context, shared);
+  await f.H.remove(f.context, row);
+  assert.equal(f.files.has(row.originalPath), true);
+  shared.originalPath = '/downloads/app.hap'; f.files.set(shared.originalPath,'original');
+  await f.H.update(f.context, shared); await f.H.remove(f.context, shared);
+  assert.equal(f.files.get(shared.originalPath), 'original');
+});
+
+test('a confirmed upgrade replaces the file and all old events even when version names match', async () => {
+  const f = historyFixture(), old = await f.H.installed(f.context, f.job, true);
+  f.files.set(f.job.cachePath, 'updated');
+  f.job.expectedSha256 = crypto.createHash('sha256').update('updated').digest('hex');
+  f.job.versionCode++; f.job.installedUpdateTime++;
+  const current = await f.H.installed(f.context, f.job, true);
+  assert.equal(f.files.has(old.originalPath), false); assert.equal(f.files.get(current.originalPath), 'updated');
+  assert.equal(current.events.length, 1); assert.equal(current.events[0].at, 101);
+});
+test('manual deletion of installer itself persists the opt out until explicitly imported again', async () => {
+  const f = historyFixture(); f.job.bundleName = 'io.github.houzijun3.hapdebuginstaller';
+  const row = await f.H.installed(f.context, f.job, true);
+  await f.H.remove(f.context, row); assert.equal((await f.H.list(f.context)).length, 1);
+  assert.equal((await f.H.list(f.context))[0].name, 'HAP调测安装器');
+  await f.H.remove(f.context, row, true); assert.equal((await f.H.list(f.context)).length, 0);
+  assert.equal(await f.H.selfRemoved(f.context), true);
+  await f.H.update(f.context, row); assert.equal(await f.H.selfRemoved(f.context), false);
+});
+
+test('the default applies to new installs without losing existing automatic renewal during updates', async () => {
+  const f = historyFixture();
+  assert.equal(f.H.defaultRetention(f.context), false);
+  assert.equal((await f.H.installed(f.context, f.job)).autoRenew, false);
+  await f.H.setDefaultRetention(f.context, true);
+  f.files.set(f.job.cachePath, 'original');
+  assert.ok((await f.H.installed(f.context, f.job)).autoRenew);
+  await f.H.setDefaultRetention(f.context, false);
+  f.job.versionCode++; f.files.set(f.job.cachePath, 'original');
+  assert.ok((await f.H.installed(f.context, f.job)).autoRenew);
 });

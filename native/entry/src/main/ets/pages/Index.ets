@@ -13,7 +13,11 @@ import { InstallerSetup } from '../installer/InstallerSetup';
 import { SigningIdentityRecovery } from '../data/SigningIdentity';
 import { LocalBundles } from '../jobs/LocalBundles';
 import { image } from '@kit.ImageKit';
-import { window } from '@kit.ArkUI';
+import { window, SymbolGlyphModifier, LengthMetrics } from '@kit.ArkUI';
+import { deviceInfo } from '@kit.BasicServicesKit';
+import { HdsTabs } from '@kit.UIDesignKit';
+import { StoreLayout, StoreMaterial, MaterialPreferences, StoreNavigationSurface } from '../theme/InstallerDock';
+import { InstallerWindow } from '../theme/InstallerWindow';
 import { Palette } from '../theme/Palette';
 import { preferences } from '@kit.ArkData';
 
@@ -48,6 +52,7 @@ struct Index {
   @State @Watch('resetScroll') private tab: number = 0;
   @State private filter: number = 0;
   @State private expanded: string = '';
+  @State private retainAndRenew: boolean = false;
   @State private advanced: boolean = false;
   @State private records: InstallationRecord[] = [];
   @State private accountLabel: string = '';
@@ -57,9 +62,14 @@ struct Index {
   @State private notice: string = '';
   @State private busy: boolean = false;
   @State private mode: number = 0;
+  @State private viewportWidth: number = 360;
+  @State private viewportHeight: number = 780;
   @State private top: number = 32;
   @State private bottom: number = 20;
-  @State private side: number = 16;
+  @State private leftInset: number = 0;
+  @State private rightInset: number = 0;
+  private usableWidth(): number { return Math.max(1, this.viewportWidth - this.leftInset - this.rightInset); }
+  private narrow(): boolean { return this.usableWidth() < 320; }
   @StorageProp('installerSystemDark') @Watch('bars') private systemDark: boolean = false;
   @StorageProp('accountRevision') @Watch('readAccount') private accountRevision: number = 0;
   @StorageProp('accountReauthRequired') private reauth: boolean = false;
@@ -67,6 +77,7 @@ struct Index {
   @StorageProp('selfStatus') private selfStatus: string = '等待登录';
   @StorageProp('installationHistoryRevision') @Watch('historyChanged') private historyRevision: number = 0;
   @StorageProp('wirelessLinkRevision') @Watch('connectionChanged') private connectionRevision: number = 0;
+  private frame: InstallerWindow = new InstallerWindow();
   private scroller: Scroller = new Scroller();
   private visible: boolean = false;
   private accountRead: number = 0;
@@ -81,18 +92,15 @@ struct Index {
   private applyBars(): void {
     if (!this.visible) return;
     const win = window.findWindow(this.getUIContext().getWindowName() ?? '');
-    const ink = this.dark() ? '#FFFFFF' : '#171F31';
-    win.setWindowSystemBarProperties({ statusBarColor: '#00000000', statusBarContentColor: ink,
-      navigationBarColor: '#00000000', navigationBarContentColor: ink }).catch(() => {});
-    const system = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
-    const nav = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
-    this.top = this.getUIContext().px2vp(system.topRect.height);
-    this.bottom = this.getUIContext().px2vp(Math.max(system.bottomRect.height, nav.bottomRect.height));
-    this.side = Math.max(16, this.getUIContext().px2vp(Math.max(system.leftRect.width, system.rightRect.width)));
+    InstallerWindow.paint(win, this.palette().bg, this.dark());
+    const safe = InstallerWindow.insets(this.getUIContext());
+    this.top = safe.top; this.bottom = safe.bottom;
+    this.leftInset = safe.left; this.rightInset = safe.right;
   }
   private appearance(value?: number): void {
     const store = preferences.getPreferencesSync(this.context(), { name: 'installer-display' });
     this.mode = value ?? Number(store.getSync('appearance', 0));
+    AppStorage.setOrCreate<number>('installerAppearance', this.mode);
     if (value !== undefined) {
       store.putSync('appearance', value);
       store.flush().catch(() => { this.notice = '外观偏好未保存'; });
@@ -101,10 +109,11 @@ struct Index {
   }
   onPageShow(): void {
     this.visible = true;
-    try { this.appearance(); } catch (_) { this.notice = '暂时无法读取外观偏好'; }
+    this.frame.watch(this.getUIContext(), () => this.bars());
+    try { this.appearance(); this.retainAndRenew = InstallationHistory.defaultRetention(this.context()); } catch (_) { this.notice = '暂时无法读取外观偏好'; }
     this.reload();
   }
-  onPageHide(): void { this.visible = false; AppStorage.setOrCreate<boolean>('deviceAddressEditing', false); }
+  onPageHide(): void { this.frame.stop(); this.visible = false; AppStorage.setOrCreate<boolean>('deviceAddressEditing', false); }
   aboutToDisappear(): void { this.onPageHide(); }
   private historyChanged(): void {
     if (!this.visible) return;
@@ -261,6 +270,27 @@ struct Index {
       if (result.index === 1) await InstallationHistory.forgetOriginal(this.context(), row.bundleName);
     });
   }
+  private removeRecord(row: InstallationRecord): void {
+    this.action(async () => {
+      const context = this.context();
+      const result = await this.getUIContext().getPromptAction().showDialog({
+        title: '删除这条安装记录？',
+        message: '删除“' + row.name + '”的历史和保留的安装包，停止自动续签。已安装应用及其数据会保留。',
+        buttons: [{ text: '取消', color: this.palette().textSecondary }, { text: '删除', color: this.palette().danger }] });
+      if (result.index !== 1) return;
+      RenewalService.hold('remove-record');
+      try {
+        await InstallerSetup.waitForPreparation();
+        await RenewalService.waitForCurrent();
+        if (InstallRequests.pending() || JobScheduler.runningJobIds().length) throw new Error('请先完成当前安装');
+        await InstallationHistory.remove(context, row, true);
+        this.expanded = '';
+        if (row.bundleName === SelfRenewal.BUNDLE) {
+          AppStorage.setOrCreate<string>('selfStatus', '已移除，可在高级设置导入原包恢复');
+        }
+      } finally { RenewalService.release('remove-record'); }
+    });
+  }
   private openProject(): void {
     this.context().startAbility({ action: 'ohos.want.action.viewData', uri: 'https://github.com/houzijun3/hap-debug-installer' })
       .catch((error: Error) => { this.notice = String(error); });
@@ -278,11 +308,15 @@ struct Index {
     Text(label).fontSize(17).fontWeight(FontWeight.Medium).fontColor(this.palette().text).width('100%')
   }
   @Builder private note(label: string) {
-    Text(label).fontSize(13).lineHeight(20).fontColor(this.palette().textSecondary).width('100%')
+    Text(label).fontSize(13).lineHeight('20fp').fontColor(this.palette().textSecondary).width('100%')
   }
   @Builder private command(label: string, handler: () => void) {
-    Button(label).height(40).fontSize(14).fontColor(this.palette().accent).backgroundColor(this.palette().accentSoft)
+    Button(label).labelStyle({ maxLines: 1, minFontSize: 11, maxFontSize: 14 }).height(40).fontSize(14).fontColor(this.palette().accent).backgroundColor(this.palette().accentSoft)
       .borderRadius(20).enabled(!this.busy).onClick(handler)
+  }
+  @Builder private expiry(row: InstallationRecord) {
+    Text(this.remaining(row)).fontSize(12).fontColor(!row.expiresAt ? this.palette().textSecondary :
+          row.expiresAt <= Date.now() / 1000 + 604800 ? this.palette().danger : this.palette().success).constraintSize({ maxWidth: this.narrow() ? '100%' : '38%' })
   }
   @Builder private item(row: InstallationRecord) {
     Column({ space: 14 }) {
@@ -294,9 +328,9 @@ struct Index {
           Text((row.versionName || String(row.versionCode)) + '  ·  ' + (row.pendingJobId ? '待核对' :
             row.autoRenew ? (row.lastError ? '续签待处理' : '自动续签') : row.originalPath ? '已保留' : '仅记录'))
             .fontSize(12).fontColor(this.palette().textSecondary)
+          if (this.narrow()) { this.expiry(row) }
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        Text(this.remaining(row)).fontSize(12).fontColor(!row.expiresAt ? this.palette().textSecondary :
-          row.expiresAt <= Date.now() / 1000 + 604800 ? this.palette().danger : this.palette().success)
+        if (!this.narrow()) { this.expiry(row) }
       }.width('100%').onClick(() => {
         if (this.tab === 0) { this.filter = 0; this.tab = 1; }
         this.expanded = this.expanded === row.bundleName ? '' : row.bundleName;
@@ -312,16 +346,19 @@ struct Index {
             Toggle({ type: ToggleType.Switch, isOn: row.autoRenew }).selectedColor(this.palette().accent)
               .enabled(!this.busy && !row.pendingJobId).onChange((enabled: boolean) => { this.toggle(row, enabled); })
           }.width('100%')
-          Row({ space: 10 }) {
+          Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(10), cross: LengthMetrics.vp(8) } }) {
             this.command('立即续签', () => { this.renew(row.bundleName); })
             if (row.bundleName !== SelfRenewal.BUNDLE && !row.pendingJobId) {
               this.command('删除原包', () => { this.removeOriginal(row); })
             }
           }.width('100%')
-        } else { this.note('下次安装完成时选择保留安装包，即可开启自动续签。') }
+        } else { this.note('可在“我的”开启默认保存安装包并自动续签，下次安装时生效。') }
         ForEach(row.events.slice().reverse(), (event: InstallationEvent) => {
           this.note((event.renewal ? '续签  ' : '安装  ') + event.versionName + '  ·  ' + new Date(event.at).toLocaleString())
         }, (event: InstallationEvent) => String(event.at))
+        Button(row.originalPath ? '删除记录和安装包' : '删除记录').width('100%').height(40).fontSize(14)
+          .backgroundColor(Color.Transparent).fontColor(this.palette().danger).enabled(!this.busy)
+          .onClick(() => this.removeRecord(row))
       }
     }.width('100%').padding(16).borderRadius(20).backgroundColor(this.palette().surface)
   }
@@ -353,7 +390,7 @@ struct Index {
   @Builder private options(labels: string[], active: number, select: (index: number) => void) {
     Row({ space: 4 }) {
       ForEach(labels, (label: string, index: number) => {
-        Button(label).layoutWeight(1).height(36).padding(0).fontSize(14)
+        Button(label).labelStyle({ minFontSize: 10, maxFontSize: 14, maxLines: 1 }).layoutWeight(1).height(36).padding(0).fontSize(14)
           .backgroundColor(active === index ? this.palette().accentSoft : Color.Transparent)
           .fontColor(active === index ? this.palette().accent : this.palette().textSecondary).onClick(() => select(index))
       }, (label: string) => label)
@@ -396,7 +433,7 @@ struct Index {
         Divider().color(this.palette().border)
         this.note('签名身份  ·  ' + this.identityStatus)
         this.note('自身续签  ·  ' + this.selfStatus)
-        Row({ space: 10 }) {
+        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(10), cross: LengthMetrics.vp(8) } }) {
           this.command('重新检查', () => { this.action(async () => { InstallerSetup.reset(); await InstallerSetup.resume(this.context()); }); })
           this.command('退出登录', () => { this.logout(); })
         }.width('100%')
@@ -405,14 +442,24 @@ struct Index {
     Column({ space: 14 }) {
       this.heading(this.linked ? '无线调试 · 本机已连接' : '无线调试 · 未连接')
       this.note('在本机开发者选项中开启无线调试。首次连接请按系统提示授权，之后自动恢复。')
-      Row({ space: 10 }) {
+      Flex({ direction: this.narrow() ? FlexDirection.Column : FlexDirection.Row, space: { main: LengthMetrics.vp(10) } }) {
         TextInput({ text: this.port, placeholder: '本机端口' }).type(InputType.Number).maxLength(5).height(42)
-          .fontColor(this.palette().text).backgroundColor(this.palette().fill).layoutWeight(1)
+          .fontColor(this.palette().text).backgroundColor(this.palette().fill).width(this.narrow() ? '100%' : '52%')
           .onChange((value: string) => { this.port = value; })
           .onFocus(() => { AppStorage.setOrCreate<boolean>('deviceAddressEditing', true); })
           .onBlur(() => { AppStorage.setOrCreate<boolean>('deviceAddressEditing', false); })
         this.command(this.linked ? '重新连接' : '连接本机', () => { this.connect(); })
       }.width('100%')
+    }.padding(18).width('100%').borderRadius(22).backgroundColor(this.palette().surface)
+    Row({ space: 10 }) {
+      Text('是否默认保存安装包并自动续签').fontSize(16).fontColor(this.palette().text).layoutWeight(1)
+      Toggle({ type: ToggleType.Switch, isOn: this.retainAndRenew }).selectedColor(this.palette().accent)
+        .enabled(!this.busy).onChange((enabled: boolean) => {
+          this.action(async () => {
+            await InstallationHistory.setDefaultRetention(this.context(), enabled);
+            this.retainAndRenew = enabled;
+          });
+        })
     }.padding(18).width('100%').borderRadius(22).backgroundColor(this.palette().surface)
     this.heading('外观')
     this.options(['跟随系统', '浅色', '深色'], this.mode, (index: number) => { this.appearance(index); })
@@ -434,49 +481,121 @@ struct Index {
       this.command('项目源码与反馈', () => { this.openProject(); })
     }.width('100%').padding(18).alignItems(HorizontalAlign.Start).borderRadius(22).backgroundColor(this.palette().surface)
   }
-  @Builder private destination(index: number, title: string, normal: Resource, active: Resource) {
-    Column({ space: 3 }) {
-      SymbolGlyph(this.tab === index ? active : normal).fontSize(24)
-        .fontColor([this.tab === index ? this.palette().accent : this.palette().tabIdle])
-      Text(title).fontSize(11).maxFontScale(1.3).fontWeight(FontWeight.Medium)
-        .fontColor(this.tab === index ? this.palette().accent : this.palette().tabIdle)
-    }.layoutWeight(1).height(50).justifyContent(FlexAlign.Center).borderRadius(25)
-      .backgroundColor(this.tab === index ? this.palette().accentSoft : Color.Transparent)
-      .accessibilityGroup(true).accessibilityText(title).onClick(() => {
-        if (this.tab === index) return;
-        this.notice = ''; this.tab = index; this.expanded = ''; this.reload();
-      })
+  private navigationColor(selected: boolean, icon: boolean = false): ResourceColor {
+    if (!StoreMaterial.supported()) return this.dark() ? '#FFFFFF' : '#000000';
+    return StoreMaterial.navigationColor(selected, icon);
+  }
+  private dockWidth(): number {
+    return StoreLayout.navigationBarWidth(this.usableWidth(), this.viewportHeight);
+  }
+  private dockBottom(): number {
+    return Math.max(StoreLayout.navigationBottomMargin, this.bottom);
+  }
+  private onTabChanged(index: number): void {
+    if (this.tab === index) return;
+    this.notice = ''; this.tab = index; this.expanded = ''; this.reload();
+  }
+  @Builder
+  private navigationItems() {
+    TabContent() {}
+      .tabBar(BottomTabBarStyle.of({
+        normal: new SymbolGlyphModifier($r('sys.symbol.folder'))
+          .fontColor([this.navigationColor(false, true)]).fontSize(24).renderingStrategy(SymbolRenderingStrategy.SINGLE),
+        selected: new SymbolGlyphModifier($r('sys.symbol.folder_fill'))
+          .fontColor([this.navigationColor(true, true)]).fontSize(24).renderingStrategy(SymbolRenderingStrategy.SINGLE)
+      }, '本地').iconStyle({ selectedColor: this.navigationColor(true, true), unselectedColor: this.navigationColor(false, true) })
+        .id('bottom-tab-0').labelStyle({ selectedColor: this.navigationColor(true), unselectedColor: this.navigationColor(false) }))
+    TabContent() {}
+      .tabBar(BottomTabBarStyle.of({
+        normal: new SymbolGlyphModifier($r('sys.symbol.square_stack_3d'))
+          .fontColor([this.navigationColor(false, true)]).fontSize(24).renderingStrategy(SymbolRenderingStrategy.SINGLE),
+        selected: new SymbolGlyphModifier($r('sys.symbol.square_stack_3d_fill'))
+          .fontColor([this.navigationColor(true, true)]).fontSize(24).renderingStrategy(SymbolRenderingStrategy.SINGLE)
+      }, '管理').iconStyle({ selectedColor: this.navigationColor(true, true), unselectedColor: this.navigationColor(false, true) })
+        .id('bottom-tab-1').labelStyle({ selectedColor: this.navigationColor(true), unselectedColor: this.navigationColor(false) }))
+    TabContent() {}
+      .tabBar(BottomTabBarStyle.of({
+        normal: new SymbolGlyphModifier($r('sys.symbol.person'))
+          .fontColor([this.navigationColor(false, true)]).fontSize(24).renderingStrategy(SymbolRenderingStrategy.SINGLE),
+        selected: new SymbolGlyphModifier($r('sys.symbol.person_fill'))
+          .fontColor([this.navigationColor(true, true)]).fontSize(24).renderingStrategy(SymbolRenderingStrategy.SINGLE)
+      }, '我的').iconStyle({ selectedColor: this.navigationColor(true, true), unselectedColor: this.navigationColor(false, true) })
+        .id('bottom-tab-2').labelStyle({ selectedColor: this.navigationColor(true), unselectedColor: this.navigationColor(false) }))
+  }
+
+  @Builder
+  private navigationTabs() {
+    Stack() {
+      if (deviceInfo.sdkApiVersion >= 26 && StoreMaterial.supported('adaptive')) {
+        Tabs({ barPosition: BarPosition.End, index: this.tab }) {
+          this.navigationItems()
+        }.width('100%').height('100%').barHeight(StoreLayout.navigationHeight)
+          .borderRadius(StoreLayout.navigationHeight / 2).clip(true)
+          .barMode(BarMode.Fixed).vertical(false).scrollable(false).animationDuration(0).barOverlap(true)
+          .barFloatingStyle({
+            maskColor: '#00000000',
+            barWidth: { smallBarWidth: this.dockWidth(), mediumBarWidth: this.dockWidth(),
+              largeBarWidth: this.dockWidth() },
+            barSideMargin: 0, barBottomMargin: 0,
+            systemMaterial: StoreMaterial.dock('adaptive', this.dark())
+          })
+          .onChange((index: number) => this.onTabChanged(index))
+      } else {
+        StoreNavigationSurface({ darkMode: this.dark() }).width('100%').height('100%')
+          .id('bottom-navigation-backdrop')
+        HdsTabs({ barPosition: BarPosition.End, index: this.tab }) {
+          this.navigationItems()
+        }.width('100%').height('100%').barHeight(StoreLayout.navigationHeight)
+          .borderRadius(StoreLayout.navigationHeight / 2).clip(true)
+          .barMode(BarMode.Fixed).vertical(false).scrollable(false).animationDuration(0).barOverlap(true)
+          .barFloatingStyle({
+            gradientMask: { maskColor: '#00000000' },
+            barWidth: { smallWidth: this.dockWidth(), mediumWidth: this.dockWidth(),
+              largeWidth: this.dockWidth() },
+            barSideMargin: 0, barBottomMargin: 0, barOpacity: 1,
+            systemMaterialEffect: {
+              materialType: MaterialPreferences.type('adaptive'),
+              materialLevel: MaterialPreferences.level('adaptive')
+            }
+          })
+          .onChange((index: number) => this.onTabChanged(index))
+      }
+    }.width(this.dockWidth()).height(StoreLayout.navigationHeight)
+      .borderRadius(StoreLayout.navigationHeight / 2)
+      .shadow({ radius: 12, color: this.dark() ? '#70000000' : '#38344769', offsetX: 0, offsetY: 4 })
+      .position({ left: this.leftInset + (this.usableWidth() - this.dockWidth()) / 2, bottom: this.dockBottom() })
+      .id('bottom-navigation-root')
   }
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
-      Column() {
-        Row() {
-          Text(this.tab === 0 ? '本地' : this.tab === 1 ? '管理' : '我的').fontSize(30).fontWeight(FontWeight.Bold)
-            .fontColor(this.palette().text).layoutWeight(1)
-          if (this.busy) { LoadingProgress().width(24).height(24).color(this.palette().accent) }
-        }.width('100%').padding({ top: this.top + 14, bottom: 16, left: 6, right: 6 })
-        if (this.notice) {
-          Text(this.notice).fontSize(14).fontColor(this.palette().textBody).width('100%').maxLines(4)
-            .padding(12).backgroundColor(this.palette().accentSoft).borderRadius(16).margin({ bottom: 10 })
-            .onClick(() => { this.notice = ''; })
-        }
-        Scroll(this.scroller) {
+      Scroll(this.scroller) {
+        Column() {
+          Row() {
+            Text(this.tab === 0 ? '本地' : this.tab === 1 ? '管理' : '我的').fontSize(22).fontWeight(FontWeight.Bold)
+              .fontColor(this.palette().text).layoutWeight(1)
+            if (this.busy) { LoadingProgress().width(24).height(24).color(this.palette().accent) }
+          }.width('100%').padding({ top: this.top + 10, bottom: 16, left: 8, right: 8 })
+          if (this.notice) {
+            Text(this.notice).fontSize(14).fontColor(this.palette().textBody).width('100%')
+              .padding(12).backgroundColor(this.palette().accentSoft).borderRadius(16).margin({ bottom: 10 })
+              .onClick(() => { this.notice = ''; })
+          }
           Column({ space: 14 }) {
             if (this.tab === 0) { this.localPanel() }
             else if (this.tab === 1) { this.managementPanel() }
             else { this.minePanel() }
-          }.width('100%').padding({ bottom: 92 + this.bottom })
-        }.layoutWeight(1).width('100%').scrollBar(BarState.Off).align(Alignment.Top)
-      }.width('100%').constraintSize({ maxWidth: 680 }).height('100%').padding({ left: this.side, right: this.side })
-      Row({ space: 4 }) {
-        this.destination(0, '本地', $r('sys.symbol.folder'), $r('sys.symbol.folder_fill'))
-        this.destination(1, '管理', $r('sys.symbol.square_stack_3d'), $r('sys.symbol.square_stack_3d_fill'))
-        this.destination(2, '我的', $r('sys.symbol.person'), $r('sys.symbol.person_fill'))
-      }.padding(5).height(60).width('88%').constraintSize({ maxWidth: 428 }).borderRadius(30)
-        .backgroundColor(this.palette().surface).shadow({ radius: 22, color: '#20152442', offsetY: 6 })
-        .margin({ bottom: this.bottom + 10 })
+          }.width('100%').padding({ bottom: StoreLayout.navigationHeight + this.dockBottom() + 16 })
+        }.width('100%').padding({ left: this.narrow() ? 8 : 16, right: this.narrow() ? 8 : 16 })
+      }.width(Math.min(680, this.usableWidth())).height('100%').scrollBar(BarState.Off).align(Alignment.Top)
+        .linearGradientBlur(this.top > 0 ? 34 : 0, InstallerWindow.statusBlur(this.top, this.viewportHeight))
+        .position({ left: this.leftInset + Math.max(0, (this.usableWidth() - 680) / 2), top: 0 })
+      this.navigationTabs()
     }.width('100%').height('100%').backgroundColor(this.palette().bg)
-      .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM])
-      .onAreaChange(() => { if (this.visible) this.bars(); })
+      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
+      .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM, LayoutSafeAreaEdge.START, LayoutSafeAreaEdge.END])
+      .onAreaChange((_old: Area, area: Area) => {
+        this.viewportWidth = Number(area.width); this.viewportHeight = Number(area.height);
+        if (this.visible) this.bars();
+      })
   }
 }

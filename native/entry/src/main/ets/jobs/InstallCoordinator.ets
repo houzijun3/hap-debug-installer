@@ -1,5 +1,4 @@
 import { SelfInstallRecovery } from './SelfInstallRecovery';
-import { DeviceInstallTarget } from './DeviceInstallTarget';
 import { InstallReconnect } from './InstallReconnect';
 import { InstallConfirmation } from './InstallConfirmation';
 import { InstallCertificateSlots } from './InstallCertificateSlots';
@@ -9,7 +8,7 @@ import { LocalImport } from './LocalImport';
 import { AccountService } from '../data/AccountService';
 import { InstallJob, InstallStage } from './InstallJob';
 import { JobStore } from './JobStore';
-import { JobRunner } from './JobRunner';
+import { JobRunner, InstallPhase } from './JobRunner';
 import { NativeJobRuntime } from './NativeJobRuntime';
 import { HdcDeviceBridge } from './HdcDeviceBridge';
 import { JobScheduler } from './JobScheduler';
@@ -41,10 +40,21 @@ export class InstallCoordinator {
   }
 
   static run(context: common.UIAbilityContext, id: string): Promise<InstallJob> {
+    return InstallCoordinator.execute(context, id, 'renew');
+  }
+  static prepare(context: common.UIAbilityContext, id: string): Promise<InstallJob> {
+    return InstallCoordinator.execute(context, id, 'prepare');
+  }
+  static confirm(context: common.UIAbilityContext, approval: InstallApproval): Promise<InstallJob> {
+    if (!approval.consume()) return Promise.reject(new Error('本次安装已提交或已取消'));
+    return InstallCoordinator.execute(context, approval.id, 'confirm', approval);
+  }
+  private static execute(context: common.UIAbilityContext, id: string, phase: InstallPhase,
+    approval?: InstallApproval): Promise<InstallJob> {
     if (!PrivacyConsent.isBusinessAllowed()) return Promise.reject(new Error(I18n.t('请先阅读并同意隐私声明')));
     InstallCoordinator.configure(context);
     const pending = InstallCoordinator.requests.get(id);
-    if (pending !== undefined) return pending;
+    if (pending !== undefined) return phase === 'renew' ? pending : Promise.reject(new Error('当前安装包正在处理'));
     const task = Promise.resolve().then(async () => {
       PrivacyConsent.assertBusinessAllowed();
       const store = await JobStore.open(context);
@@ -53,6 +63,8 @@ export class InstallCoordinator {
       if (!saved || saved.sourceUrl !== 'local' || saved.installTarget || saved.allowDataLoss || saved.stagedTicket) {
         throw new Error('仅接受本机确认的安装任务');
       }
+      if ((phase === 'renew') !== (saved.renewalRequestedAt > 0)) throw new Error('任务类型不一致');
+      if (approval && !approval.matches(saved)) throw new Error('安装包已变化，请重新检查');
       if (saved.stage === InstallStage.WAITING_CERTIFICATE) {
         InstallCertificateSlots.request(id);
         return saved;
@@ -60,11 +72,12 @@ export class InstallCoordinator {
       const account = await AccountService.current(context);
       PrivacyConsent.assertBusinessAllowed();
       const result = await new JobRunner(store, new NativeJobRuntime(context, store, account,
-        new HdcDeviceBridge(context, saved?.installTarget?DeviceInstallTarget.parse(saved.installTarget):undefined))).run(id);
+        new HdcDeviceBridge(context, undefined, phase !== 'confirm'))).run(id, phase,
+          approval ? () => approval.current() && !!account : undefined);
       if (result.stage === InstallStage.INSTALLED || result.stage === InstallStage.SKIPPED) {
         try {
           if ((result.stagedTicket ?? '').length > 0 &&
-            await new HdcDeviceBridge(context,result.installTarget?DeviceInstallTarget.parse(result.installTarget):undefined).discardStaged(result.stagedTicket)) {
+            await new HdcDeviceBridge(context).discardStaged(result.stagedTicket)) {
             result.stagedTicket = ''; await store.save(result);
           }
           if (result.sourceUrl !== 'local') await store.pruneCompleted(context);
@@ -93,5 +106,37 @@ export class InstallCoordinator {
       const store = await JobStore.open(context);
       await store.cleanupCancelled(context);
     }
+  }
+}
+
+/** One-use permission owned by the visible installer. Never written to the job journal. */
+export class InstallApproval {
+  readonly id: string;
+  private readonly binding: string;
+  private readonly revision: number;
+  private readonly linkRevision: number = AppStorage.get<number>('wirelessLinkRevision') ?? 0;
+  private used: boolean = false;
+  private cancelled: boolean = false;
+  constructor(job: InstallJob, revision: number) {
+    if (job.stage !== InstallStage.SIGNATURE_VERIFIED || job.renewalRequestedAt > 0) throw new Error('签名尚未核实');
+    this.id = job.id;
+    this.binding = InstallApproval.key(job);
+    this.revision = revision;
+  }
+  private static key(job: InstallJob): string {
+    return JSON.stringify([job.id, job.expectedSha256, job.bundleName, job.versionCode, job.deviceUdid,
+      job.profileSha256, job.signedProfileSha256, job.signingCertId, job.cachePath, job.signedPath]);
+  }
+  matches(job: InstallJob): boolean { return this.binding === InstallApproval.key(job); }
+  current(): boolean {
+    return !this.cancelled && this.linkRevision === (AppStorage.get<number>('wirelessLinkRevision') ?? 0) &&
+      this.revision === (AppStorage.get<number>('accountRevision') ?? 0) &&
+      !AppStorage.get<boolean>('accountReauthRequired');
+  }
+  cancel(): void { this.cancelled = true; }
+  consume(): boolean {
+    if (this.used || !this.current()) return false;
+    this.used = true;
+    return true;
   }
 }

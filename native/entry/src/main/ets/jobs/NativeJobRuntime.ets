@@ -186,6 +186,7 @@ export class NativeJobRuntime implements JobRuntime {
       // 兼容旧版已签名制品。未签名制品以及已选本机证书的任务都必须走
       // 下方的 Profile、签名和恢复校验，不能把原包当成已签名。
       try {
+        await verifyHap(job.cachePath);
         const original = await this.packageIdentity(await this.packagePath(job));
         evidence.verifiedSignature = original.bundleName === job.bundleName &&
           original.versionCode === job.versionCode;
@@ -590,6 +591,7 @@ export class NativeJobRuntime implements JobRuntime {
   async verifySignature(job: InstallJob): Promise<void> {
     if (this.usesOriginalInstaller(job)) {
       await this.verifyOriginalInstaller(job);
+      await verifyHap(job.cachePath);
       return;
     }
     if (this.freshlySignedPath !== job.signedPath ||
@@ -831,7 +833,7 @@ export class NativeJobRuntime implements JobRuntime {
         // A native command already has a five-minute budget. Do not start
         // another long command after that budget was spent; only early
         // failures get a repeat within the runner's existing six-minute window.
-        if (attempt === 1 || Date.now() - startedAt > 30000) throw error as Error;
+        if (!(job.renewalRequestedAt > 0) || attempt === 1 || Date.now() - startedAt > 30000) throw error as Error;
         JobCancellation.assertActive(job.id);
         if (!await this.device.connected()) throw error as Error;
         console.warn('Install submission recovering once: ' + String(error));

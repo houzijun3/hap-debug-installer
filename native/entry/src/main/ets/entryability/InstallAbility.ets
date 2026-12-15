@@ -1,4 +1,5 @@
-import { UIAbility, Want, AbilityConstant, common } from '@kit.AbilityKit';
+import { InstallerWindow } from '../theme/InstallerWindow';
+import { UIAbility, Want, AbilityConstant, Configuration, ConfigurationConstant, common } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { InstallRequests, InstallRequest, InstallResponse } from '../installer/InstallRequests';
 import { InstallerRuntime } from '../installer/InstallerRuntime';
@@ -13,12 +14,12 @@ export default class InstallAbility extends UIAbility {
     InstallRequests.configure((request: InstallRequest, response: InstallResponse) => this.complete(request, response));
     InstallRequests.receive(want);
   }
+  onConfigurationUpdate(config: Configuration): void {
+    AppStorage.setOrCreate<boolean>('installerSystemDark', config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK);
+  }
   onNewWant(want: Want, _param: AbilityConstant.LaunchParam): void { InstallRequests.receive(want); }
   onWindowStageCreate(stage: window.WindowStage): void {
-    const main = stage.getMainWindowSync();
-    main.setWindowSystemBarProperties({ statusBarColor: '#F1F3F5', statusBarContentColor: '#111111',
-      navigationBarColor: '#F1F3F5', navigationBarContentColor: '#111111' }).catch(() => {});
-    stage.loadContent('pages/Installer');
+    InstallerWindow.load(stage, this.context, true).catch(() => console.error('Window load failed'));
   }
   private async complete(request: InstallRequest, response: InstallResponse): Promise<void> {
     if (this.completion) return;
@@ -26,6 +27,9 @@ export default class InstallAbility extends UIAbility {
     const result: common.AbilityResult = { resultCode: response.status === 'installed' ? 0 : response.status === 'cancelled' ? 1 : 2,
       want: { parameters: { requestId: request.requestId, status: response.status,
         bundleName: response.bundleName, retained: response.retained, message: response.message } } };
+    // FileOpen can deliver another Want while the previous failure is still visible.
+    // Leave this window in front for the queued request and skip the background round trip.
+    if (InstallRequests.pending() && !request.callerCode) { this.completion = false; return; }
     // Acquire while the window is foreground, before returning to the caller.
     await BackgroundInstallTask.acquire('installer-return');
     try {
@@ -41,6 +45,9 @@ export default class InstallAbility extends UIAbility {
     try { await InstallerSetup.resume(this.context); }
     finally {
       await BackgroundInstallTask.release('installer-return');
+      if (response.status === 'installed' && !InstallRequests.pending() && !RenewalService.paused() && !RenewalService.busy()) {
+        await InstallerRuntime.closeIdleEntry();
+      }
       if (!InstallRequests.pending()) await this.context.terminateSelf().catch(() => {});
     }
   }

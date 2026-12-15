@@ -93,6 +93,10 @@ export class InstallerSetup {
       if (!active() || RenewalService.paused()) return;
       const previous = (await InstallationHistory.list(context)).find(row => row.bundleName === SelfRenewal.BUNDLE);
       if (!active() || RenewalService.paused()) return;
+      if (!previous && await InstallationHistory.selfRemoved(context)) {
+        AppStorage.setOrCreate<string>('selfStatus', '已移除，可在高级设置导入原包恢复');
+        return;
+      }
       if (previous && (previous.pendingJobId || !previous.autoRenew || previous.account !== key)) {
         AppStorage.setOrCreate<string>('selfStatus', previous.pendingJobId ? '等待核对上次续签' :
           previous.account !== key ? '签名账号已变化，已暂停自身续签' : previous.lastError || '自动续签已关闭');

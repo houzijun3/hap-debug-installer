@@ -22,6 +22,7 @@
         "startWindowBackground": "$color:start_window_background",
         "exported": true,
         "launchType": "singleton",
+        "removeMissionAfterTerminate": true,
         "orientation": "auto_rotation_unspecified",
         "backgroundModes": [
           "dataTransfer"
@@ -40,6 +41,7 @@
       {
         "srcEntry": "./ets/entryability/InstallAbility.ets",
         "name": "InstallAbility",
+        "excludeFromMissions": true,
         "description": "$string:EntryAbility_desc",
         "icon": "$media:app_icon",
         "label": "$string:EntryAbility_label",
@@ -47,6 +49,7 @@
         "startWindowBackground": "$color:start_window_background",
         "exported": true,
         "launchType": "singleton",
+        "removeMissionAfterTerminate": true,
         "orientation": "auto_rotation_unspecified",
         "backgroundModes": [
           "dataTransfer"

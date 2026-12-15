@@ -85,7 +85,7 @@ function setupFixture() {
       if (f.signingError) throw new Error('证书不可用'); return {};
     } } },
     './SelfRenewal': { SelfRenewal: { BUNDLE: 'self', prepare: async () => { f.own++; return {}; } } },
-    './InstallationHistory': { InstallationHistory: { list: async () => f.rows } },
+    './InstallationHistory': { InstallationHistory: { list: async () => f.rows, selfRemoved: async () => false } },
     './RenewalService': { RenewalService: { paused: () => holds.size > 0, busy: () => false,
       run: async () => { f.checks++; }, waitForCurrent: async () => {}, hold: key => holds.add(key), release: key => holds.delete(key) } }
   }, { AppStorage: { get: k => state.get(k), setOrCreate: (k, v) => state.set(k, v) } });
@@ -114,4 +114,55 @@ test('self preparation respects opt-out, pending receipt and account changes', a
     f.rows = [{bundleName: 'self', autoRenew: true, account: JSON.stringify(['user', 'team']), ...row}];
     await f.setup.resume({}); assert.equal(f.own, 0);
   }
+});
+
+test('installer fits phone, foldable, tablet, short split window and asymmetric cutouts', () => {
+  const { InstallerLayout } = loadEts('installer/InstallerLayout');
+  for (const width of [200, 240, 320, 390, 443.5, 600, 840, 1024, 1440]) {
+    for (const height of [160, 280, 390, 560, 844, 960, 1280, 1920]) {
+      for (const [top, bottom, left, right] of [[0, 0, 0, 0], [32, 20, 0, 0], [12, 24, 48, 0], [40, 54, 4, 40]]) {
+        const v = new InstallerLayout(width, height, top, bottom, left, right);
+        assert.ok(v.width > 0 && v.width <= v.contentWidth && v.contentWidth + left + right <= width);
+        assert.ok(v.iconTop > top && v.icon <= v.contentWidth && v.bottom > bottom);
+        assert.ok(v.nameY > v.iconTop + v.icon && v.loadingY > v.nameY && v.statusY > v.nameY);
+        assert.ok(v.button >= 42 && v.gap >= 10);
+      }
+    }
+  }
+});
+test('approval only works for the verified job and current account and connection, once', () => {
+  const jobs = loadEts('jobs/InstallJob');
+  const state = new Map([['accountRevision', 4]]);
+  const { InstallApproval } = loadEts('jobs/InstallCoordinator', { './InstallJob': jobs }, { AppStorage: state });
+  const job = Object.assign(new jobs.InstallJob(), { id: 'local', stage: jobs.InstallStage.SIGNATURE_VERIFIED });
+  const make = () => new InstallApproval(job, 4);
+  const approval = make();
+  assert.equal(approval.matches({ ...job, signedProfileSha256: 'other' }), false);
+  assert.ok(approval.consume()); assert.ok(!approval.consume());
+  const cancelled = make(); cancelled.cancel(); assert.ok(!cancelled.consume());
+  const disconnected = make(); state.set('wirelessLinkRevision', 2); assert.ok(!disconnected.consume());
+  const changed = make(); state.set('accountRevision', 5); assert.ok(!changed.consume());
+  job.renewalRequestedAt = 1;
+  assert.throws(make, /签名/);
+});
+
+test('unsigned installer updates are inspected before signing and only the signed output is verified', async () => {
+  const calls = [];
+  const jobs = loadEts('jobs/InstallJob');
+  const { NativeJobRuntime } = loadEts('jobs/NativeJobRuntime', {
+    './InstallJob': jobs, './JobRunner': loadEts('jobs/JobRunner', { './InstallJob': jobs }),
+    './LocalBundles': { LocalBundles: { isSelfBundle: () => true } },
+    './PackageArchive': { PackageArchive: { release() {} } },
+    'libhap_core.so': { hasSigningBlock: () => false, verifyHap: async path => calls.push(path) }
+  });
+  const runtime = new NativeJobRuntime({}, {}, {}, {});
+  const job = Object.assign(new jobs.InstallJob(), { bundleName: 'installer', versionCode: 10002,
+    cachePath: 'unsigned.hap', signedPath: 'signed.hap', profileSha256: 'hash', signedProfileSha256: 'hash' });
+  runtime.cacheVerifiedInThisRun = () => true;
+  runtime.packagePath = async () => job.cachePath;
+  runtime.packageIdentity = async () => ({ bundleName: job.bundleName, versionCode: job.versionCode });
+  await runtime.verifyOriginalInstaller(job);
+  assert.deepEqual(calls, []);
+  await runtime.verifySignature(job);
+  assert.deepEqual(calls, ['signed.hap']);
 });

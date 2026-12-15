@@ -310,22 +310,27 @@ test('detected exact version finishes an old paused task without starting an ins
   await ui.reconcileDetectedJobs(new Map([[bundle, 110003]]));
   assert.equal(saved.length, 0); assert.equal(row.stage, InstallStage.WAITING_DEVICE);
 });
-test('opening an external app resolves its real module and ability instead of using bundle only', async () => {
-  const f = fixture(); const wants = [];
-  f.detail = JSON.stringify({ name: bundle, versionCode: 110003, entryModuleName: 'entry',
-    hapModuleInfos: [{ moduleName: 'entry', mainAbility: 'EntryAbility' }] });
-  f.bridge.context = { startAbility: async want => wants.push(want) };
+test('opening an external app uses the live local desktop entry, even after module renames', async () => {
+  const f = fixture();
+  f.detail = 'start ability successfully.\r\n';
+  await f.bridge.openApp(bundle, 'old', 'OldAbility');
+  assert.deepEqual(f.calls, [[28, bundle]]);
+  await assert.rejects(f.bridge.openApp(bundle + ' -a Other'));
+  assert.equal(f.calls.length, 1);
+});
+test('failed or incomplete launch output leaves the installer able to retry', async () => {
+  const f = fixture();
+  for (const output of ['', '[Fail] disconnected', 'error: failed to start ability.', 'start ability successfully.\n[Fail]']) {
+    f.detail = output;
+    await assert.rejects(f.bridge.openApp(bundle));
+  }
+  f.detail = 'start ability successfully.';
   await f.bridge.openApp(bundle);
-  assert.equal(wants.length, 1);
-  assert.deepEqual(JSON.parse(JSON.stringify(wants[0])), {
-    bundleName: bundle, moduleName: 'entry', abilityName: 'EntryAbility'
-  });
-  const queries = f.calls.length;
-  await f.bridge.openApp(bundle); assert.equal(f.calls.length, queries);
 });
 test('known launch information works without wireless debugging; unknown entry is not guessed', async () => {
   const f = fixture(); const wants = [];
   f.bridge.context = { startAbility: async want => wants.push(want) };
+  f.bridge.connected = async () => false;
   await f.bridge.openApp(bundle, 'entry', 'ActualMainAbility');
   assert.equal(wants[0].abilityName, 'ActualMainAbility'); assert.equal(f.calls.length, 0);
   await assert.rejects(f.bridge.openApp(bundle), /启动入口/);

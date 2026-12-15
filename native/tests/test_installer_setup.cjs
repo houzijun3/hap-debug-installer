@@ -6,8 +6,8 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 test('installer geometry matches the reference and respects navigation insets in landscape', () => {
   const { InstallerLayout } = loadEts('installer/InstallerLayout');
   const view = new InstallerLayout(443.5, 960, 32, 20);
-  assert.deepEqual([view.iconTop, view.icon, view.nameY, view.loadingY, view.statusY, view.width,
-    view.button, view.gap, view.bottom].map(v => Math.round(2 * v)), [239, 170, 473, 677, 720, 775, 94, 38, 94]);
+  assert.deepEqual([view.iconTop, view.icon, view.nameY, view.statusY, view.width,
+    view.button, view.gap, view.bottom].map(v => Math.round(2 * v)), [239, 170, 473, 720, 775, 94, 38, 94]);
   const landscape = new InstallerLayout(844, 390, 35, 26);
   assert.ok(landscape.iconTop > 35 && landscape.bottom > 26);
   assert.ok(landscape.statusY + 16 < 390 - landscape.bottom - landscape.button * 2 - landscape.gap);
@@ -124,7 +124,7 @@ test('installer fits phone, foldable, tablet, short split window and asymmetric 
         const v = new InstallerLayout(width, height, top, bottom, left, right);
         assert.ok(v.width > 0 && v.width <= v.contentWidth && v.contentWidth + left + right <= width);
         assert.ok(v.iconTop > top && v.icon <= v.contentWidth && v.bottom > bottom);
-        assert.ok(v.nameY > v.iconTop + v.icon && v.loadingY > v.nameY && v.statusY > v.nameY);
+        assert.ok(v.nameY > v.iconTop + v.icon && v.statusY >= v.nameY + 42);
         assert.ok(v.button >= 42 && v.gap >= 10);
       }
     }

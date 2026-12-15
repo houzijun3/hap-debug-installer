@@ -12,6 +12,7 @@ export class InstallResponse {
   status: InstallOutcome = 'cancelled';
   bundleName: string = '';
   retained: boolean = false;
+  opened: boolean = false;
   message: string = '';
 }
 export class InstallRequests {

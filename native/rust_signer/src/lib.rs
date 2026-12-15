@@ -1117,6 +1117,36 @@ pub extern "C" fn qingqi_hdc_install_progress(
     0
 }
 
+// Resolve the public desktop skill from the installed bundle, never a caller-supplied ability.
+fn desktop_command(bundle: &str, dump: &str) -> Result<Vec<String>, String> {
+    validate_bundle_name(bundle)?;
+    let start = dump.find('{').ok_or("missing installed bundle")?;
+    let end = dump.rfind('}').ok_or("incomplete installed bundle")?;
+    let row: serde_json::Value = serde_json::from_str(dump.get(start..=end).ok_or("invalid bundle")?)
+        .map_err(|_| "invalid installed bundle")?;
+    if row["name"] != bundle { return Err("installed bundle changed".into()); }
+    let modules = row["hapModuleInfos"].as_array().ok_or("missing modules")?;
+    for module in modules {
+        let Some(abilities) = module["abilityInfos"].as_array() else { continue };
+        for ability in abilities {
+            if ability["visible"] != true || ability["enabled"] == false { continue; }
+            let Some(skills) = ability["skills"].as_array() else { continue };
+            for skill in skills {
+                let has = |key: &str, value: &str| skill[key].as_array()
+                    .is_some_and(|items| items.iter().any(|item| item == value));
+                if !has("entities", "entity.system.home") { continue; }
+                for action in ["ohos.want.action.home", "action.system.home"] {
+                    if has("actions", action) {
+                        return Ok(vec!["shell".into(), "aa".into(), "start".into(), "-b".into(),
+                            bundle.into(), "-A".into(), action.into(), "-e".into(), "entity.system.home".into()]);
+                    }
+                }
+            }
+        }
+    }
+    Err("no enabled desktop entry".into())
+}
+
 fn bundle_list_command(sideloaded: bool) -> Vec<String> {
     let flag = if sideloaded { "-g" } else { "-a" };
     vec!["shell".into(), "sh".into(), "-c".into(),
@@ -1231,6 +1261,10 @@ pub extern "C" fn qingqi_hdc_command(
                 let quoted = script.replace('\'', "'\\''");
                 vec!["shell".into(), "sh".into(), "-c".into(), format!("'{}'", quoted)]
             }
+            28 => {
+                validate_bundle_name(&argument)?;
+                vec!["shell".into(), "bm".into(), "dump".into(), "-n".into(), argument]
+            }
             _ => return Err("unsupported HDC operation".into()),
         };
         // start() 返回实际监听端口：首选端口被别的程序占用时它会换一个空闲的
@@ -1238,6 +1272,11 @@ pub extern "C" fn qingqi_hdc_command(
             .map_err(|error| format!("HDC server: {error}"))?;
         if operation == 4 && args[2].ends_with(".app") {
             return install_app_remote(actual_port, Path::new(&args[2]));
+        }
+        if operation == 28 {
+            let dump = remote_command(actual_port, &args, 8)?;
+            let launch = desktop_command(&args[4], &dump)?;
+            return remote_command(actual_port, &launch, 8);
         }
         target_command(actual_port, &args,
             Duration::from_secs(if operation == 4 { 300 }
@@ -1305,6 +1344,28 @@ mod tests {
         for invalid in ["9999", "65536", "01234", "12345;id", "12345\n", "-1000"] {
             assert!(super::fixed_debug_port(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn desktop_launch_requires_the_installed_public_home_skill() {
+        let bundle = "io.example.probe";
+        for action in ["action.system.home", "ohos.want.action.home"] {
+            let mut row = serde_json::json!({"name":bundle,"hapModuleInfos":[{}, {"abilityInfos":[
+                {"visible":true,"skills":[{"actions":["view"],"entities":["entity.system.home"]}]},
+                {"visible":true,"skills":[{"actions":[action],"entities":["entity.system.home"]}]}
+            ]}]});
+            let dump = format!("bundle:\n{row}\n");
+            assert_eq!(super::desktop_command(bundle, &dump).unwrap(),
+                ["shell", "aa", "start", "-b", bundle, "-A", action, "-e", "entity.system.home"]);
+            assert!(super::desktop_command("io.example.other", &dump).is_err());
+            row["hapModuleInfos"][1]["abilityInfos"][1]["enabled"] = false.into();
+            assert!(super::desktop_command(bundle, &row.to_string()).is_err());
+            row["hapModuleInfos"][1]["abilityInfos"][1]["enabled"] = true.into();
+            row["hapModuleInfos"][1]["abilityInfos"][1]["visible"] = false.into();
+            assert!(super::desktop_command(bundle, &row.to_string()).is_err());
+        }
+        assert!(super::desktop_command(bundle, "incomplete").is_err());
+        assert!(super::desktop_command("io.example.probe -a Other", "{}").is_err());
     }
 
     #[test]

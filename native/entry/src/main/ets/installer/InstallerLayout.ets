@@ -4,7 +4,6 @@ export class InstallerLayout {
   iconTop: number;
   nameY: number;
   statusY: number;
-  loadingY: number;
   bottom: number;
   width: number;
   button: number;
@@ -29,6 +28,5 @@ export class InstallerLayout {
     this.iconTop = Math.max(top + 6, h * (h < 560 ? 0.065 : 239 / 1920));
     this.nameY = Math.max(this.iconTop + this.icon + 18, h * 473 / 1920);
     this.statusY = Math.max(this.nameY + 42, h * 720 / 1920);
-    this.loadingY = Math.max(this.nameY + 40, h * 677 / 1920);
   }
 }

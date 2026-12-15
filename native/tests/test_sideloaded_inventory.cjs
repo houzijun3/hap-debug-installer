@@ -1,9 +1,3 @@
-const { ManagementSort } = require('./load_ets.cjs').loadEts('data/ManagementSort');
-const { loadEts } = require('./load_ets.cjs');
-const lookupRelease = loadEts('data/ReleaseInfo');
-const { CatalogLookup } = loadEts('data/CatalogLookup', { './ReleaseInfo': lookupRelease,
-  './CatalogApp': loadEts('data/CatalogApp', { './ReleaseInfo': lookupRelease }) });
-const { InstallJob } = loadEts('jobs/InstallJob');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -97,6 +91,12 @@ function method(name) {
   assert(start >= 0, name); return source.slice(start, source.indexOf('\n  }', start) + 4);
 }
 function pageFixture(registry) {
+  const { ManagementSort } = require('./load_ets.cjs').loadEts('data/ManagementSort');
+  const { loadEts } = require('./load_ets.cjs');
+  const lookupRelease = loadEts('data/ReleaseInfo');
+  const { CatalogLookup } = loadEts('data/CatalogLookup', { './ReleaseInfo': lookupRelease,
+    './CatalogApp': loadEts('data/CatalogApp', { './ReleaseInfo': lookupRelease }) });
+  const { InstallJob } = loadEts('jobs/InstallJob');
   const box = { ManagementSort, CatalogLookup, InstallJob, ReleaseUpdate: require('./release_update_fixture.cjs').releaseUpdate(), InstallStage: { INSTALLED: 'installed' }, ReleaseChannelRegistry: { apply: app => app },
     InstalledSigningExpiry: load('jobs/InstalledSigningExpiry', {}).InstalledSigningExpiry,
     InstalledAppRegistry: registry ?? { isAppGallery: () => false, version: () => -1, observedAt: () => 0, versionName: () => '', displayName: () => '', installationTime: () => 0 } };

@@ -22,6 +22,31 @@ test('file requests preserve each caller and drain all holds on ability destruct
  await R.finish(R.current().id,new InstallResponse());assert.deepEqual(out,[['17','one','installed'],['18','two','cancelled']]);
  R.receive({uri:'file://three'});assert.equal(R.dispose().length,1);assert.equal(R.pending(),false);
 });
+test('opening the installed app preserves foreground and returns the caller result on termination', async () => {
+  const calls = [];
+  const { default: Ability } = loadEts('entryability/InstallAbility', {
+    '@kit.AbilityKit': { UIAbility: class {} },
+    '../installer/InstallRequests': { InstallRequests: { pending: () => false } },
+    '../installer/InstallerRuntime': { InstallerRuntime: { closeIdleEntry: async () => {} } },
+    '../installer/InstallerSetup': { InstallerSetup: { resume: async () => calls.push('resume') } },
+    '../installer/RenewalService': { RenewalService: { paused: () => false, busy: () => false } },
+    '../jobs/BackgroundInstallTask': { BackgroundInstallTask: { acquire: async () => {}, release: async () => {} } }
+  });
+  const ability = new Ability();
+  ability.context = {
+    moveAbilityToBackground: async () => calls.push('move'),
+    backToCallerAbilityWithResult: async (_, code) => calls.push('caller:' + code),
+    terminateSelf: async () => calls.push('close'),
+    terminateSelfWithResult: async result => calls.push('result:' + result.want.parameters.requestId)
+  };
+  const request = { callerCode: '17', requestId: 'original' };
+  await ability.complete(request, { status: 'installed', opened: true });
+  assert.deepEqual(calls.splice(0), ['resume', 'result:original']);
+  await ability.complete(request, { status: 'installed', opened: false });
+  assert.deepEqual(calls.splice(0), ['caller:17', 'resume', 'close']);
+  await ability.complete({ callerCode: '' }, { status: 'installed', opened: true });
+  assert.deepEqual(calls, ['resume', 'close']);
+});
 function historyFixture() {
  const f={files:new Map(),prefs:new Map(),pruned:[],copied:[],badCopy:false,full:false};const context={filesDir:'/sandbox'};
  const digest=b=>crypto.createHash('sha256').update(b).digest('hex');

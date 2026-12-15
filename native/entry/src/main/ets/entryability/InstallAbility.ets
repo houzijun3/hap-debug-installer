@@ -1,3 +1,4 @@
+import { FirstRun } from '../installer/FirstRun';
 import { InstallerWindow } from '../theme/InstallerWindow';
 import { UIAbility, Want, AbilityConstant, Configuration, ConfigurationConstant, common } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
@@ -10,7 +11,7 @@ import { BackgroundInstallTask } from '../jobs/BackgroundInstallTask';
 export default class InstallAbility extends UIAbility {
   private completion: boolean = false;
   onCreate(want: Want, _param: AbilityConstant.LaunchParam): void {
-    InstallerRuntime.configure(this.context);
+    if (FirstRun.complete(this.context)) InstallerRuntime.configure(this.context);
     InstallRequests.configure((request: InstallRequest, response: InstallResponse) => this.complete(request, response));
     InstallRequests.receive(want);
   }
@@ -32,15 +33,17 @@ export default class InstallAbility extends UIAbility {
     if (InstallRequests.pending() && !request.callerCode) { this.completion = false; return; }
     // Acquire while the window is foreground, before returning to the caller.
     await BackgroundInstallTask.acquire('installer-return');
+    // A successful desktop launch owns the foreground. Deliver any result on termination.
+    const finishWithResult = response.opened && !!request.callerCode && !InstallRequests.pending();
     try {
-      if (request.callerCode) {
+      if (request.callerCode && !finishWithResult) {
         await this.context.backToCallerAbilityWithResult(result, request.callerCode);
-      } else if (!InstallRequests.pending()) {
+      } else if (!response.opened && !InstallRequests.pending()) {
         await this.context.moveAbilityToBackground();
       }
     } catch (error) {
       console.warn('Unable to return to caller: ' + String(error));
-      if (!InstallRequests.pending()) await this.context.moveAbilityToBackground().catch(() => {});
+      if (!response.opened && !InstallRequests.pending()) await this.context.moveAbilityToBackground().catch(() => {});
     } finally { this.completion = false; }
     try { await InstallerSetup.resume(this.context); }
     finally {
@@ -48,10 +51,21 @@ export default class InstallAbility extends UIAbility {
       if (response.status === 'installed' && !InstallRequests.pending() && !RenewalService.paused() && !RenewalService.busy()) {
         await InstallerRuntime.closeIdleEntry();
       }
-      if (!InstallRequests.pending()) await this.context.terminateSelf().catch(() => {});
+      if (!InstallRequests.pending()) {
+        if (finishWithResult) {
+          await this.context.terminateSelfWithResult(result).catch(() => this.context.terminateSelf().catch(() => {}));
+        } else await this.context.terminateSelf().catch(() => {});
+      }
     }
   }
-  onForeground(): void { InstallerRuntime.foreground(this.context); }
-  onBackground(): void { InstallerRuntime.background(this.context); }
-  onDestroy(): void { InstallRequests.dispose().forEach((id: number) => RenewalService.release('interactive-' + id)); InstallerRuntime.dispose(this.context); }
+  onForeground(): void {
+    FirstRun.focus(this.context);
+    if (!FirstRun.complete(this.context) || InstallerRuntime.visible(this.context)) return;
+    InstallerRuntime.foreground(this.context);
+  }
+  onBackground(): void {
+    FirstRun.blur(this.context);
+    if (InstallerRuntime.visible(this.context)) InstallerRuntime.background(this.context);
+  }
+  onDestroy(): void { InstallRequests.dispose().forEach((id: number) => RenewalService.release('interactive-' + id)); if (FirstRun.complete(this.context)) InstallerRuntime.dispose(this.context); }
 }

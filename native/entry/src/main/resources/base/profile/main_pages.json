@@ -1,6 +1,7 @@
 {
   "src": [
     "pages/Index",
-    "pages/Installer"
+    "pages/Installer",
+    "pages/Welcome"
   ]
 }

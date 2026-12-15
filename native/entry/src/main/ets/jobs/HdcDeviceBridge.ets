@@ -803,15 +803,19 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
     }
   }
 
-  /** Want 必须包含实际入口，外部侧载包不能只用包名启动。 */
   async openApp(bundleName: string, moduleName: string = '', abilityName: string = ''): Promise<void> {
-    if(this.target)throw new Error(I18n.t('请在目标设备打开应用'));
-    await InstalledAppRegistry.load(this.context);
-    let target = InstalledAppRegistry.launcher(bundleName);
-    if (target === undefined && abilityName.length === 0) {
-      await this.installedVersion(bundleName);
-      target = InstalledAppRegistry.launcher(bundleName);
+    if (this.target || !/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(bundleName)) {
+      throw new Error('本机应用包名无效');
     }
+    // The local host resolves the installed desktop skill, even after a module rename.
+    if (await this.connected().catch(() => false)) {
+      const output = await this.command(28, bundleName);
+      if (!/^start ability successfully\.?$/i.test(output.trim())) throw new Error('本机未确认启动应用');
+      return;
+    }
+    // The connection may have been closed while the success page was idle.
+    await InstalledAppRegistry.load(this.context);
+    const target = InstalledAppRegistry.launcher(bundleName);
     const entryAbility = target?.abilityName ?? abilityName;
     const entryModule = target?.moduleName ?? moduleName;
     if (entryAbility.length === 0) throw new Error(I18n.t('尚未读取到应用启动入口，请连接无线调试后重试'));

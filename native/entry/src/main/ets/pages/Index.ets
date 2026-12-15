@@ -46,6 +46,26 @@ struct HistoryIcon {
   }
 }
 
+@Component
+struct OptionStrip {
+  labels: string[] = [];
+  @Prop active: number = 0;
+  @Prop dark: boolean = false;
+  select: (index: number) => void = () => {};
+  build() {
+    Row({ space: 4 }) {
+      ForEach(this.labels, (label: string, index: number) => {
+        Button(label).labelStyle({ minFontSize: 10, maxFontSize: 14, maxLines: 1 })
+          .layoutWeight(1).height(36).padding(0).fontSize(14)
+          .backgroundColor(this.active === index ? Palette.forMode(this.dark).accentSoft : Color.Transparent)
+          .fontColor(this.active === index ? Palette.forMode(this.dark).accent : Palette.forMode(this.dark).textSecondary)
+          .animation({ duration: 150, curve: Curve.EaseOut })
+          .accessibilitySelected(this.active === index).onClick(() => this.select(index))
+      }, (label: string) => label)
+    }.width('100%').padding(4).backgroundColor(Palette.forMode(this.dark).surface).borderRadius(22)
+  }
+}
+
 @Entry
 @Component
 struct Index {
@@ -107,7 +127,15 @@ struct Index {
     }
     this.bars();
   }
+  @State private entrance: number = 1;
+  @State private dockEntrance: number = 1;
   onPageShow(): void {
+    if (AppStorage.get<boolean>('guideReveal')) {
+      AppStorage.setOrCreate<boolean>('guideReveal', false);
+      this.entrance = 0; this.dockEntrance = 0;
+      this.getUIContext().animateTo({ duration: 390, curve: Curve.EaseOut }, () => { this.entrance = 1; });
+      this.getUIContext().animateTo({ delay: 180, duration: 360, curve: Curve.EaseOut }, () => { this.dockEntrance = 1; });
+    }
     this.visible = true;
     this.frame.watch(this.getUIContext(), () => this.bars());
     try { this.appearance(); this.retainAndRenew = InstallationHistory.defaultRetention(this.context()); } catch (_) { this.notice = '暂时无法读取外观偏好'; }
@@ -387,17 +415,9 @@ struct Index {
         (row: InstallationRecord) => row.bundleName + ':' + this.historyRevision)
     }
   }
-  @Builder private options(labels: string[], active: number, select: (index: number) => void) {
-    Row({ space: 4 }) {
-      ForEach(labels, (label: string, index: number) => {
-        Button(label).labelStyle({ minFontSize: 10, maxFontSize: 14, maxLines: 1 }).layoutWeight(1).height(36).padding(0).fontSize(14)
-          .backgroundColor(active === index ? this.palette().accentSoft : Color.Transparent)
-          .fontColor(active === index ? this.palette().accent : this.palette().textSecondary).onClick(() => select(index))
-      }, (label: string) => label)
-    }.width('100%').padding(4).backgroundColor(this.palette().surface).borderRadius(22)
-  }
   @Builder private managementPanel() {
-    this.options(['全部', '已保留', '自动续签'], this.filter, (index: number) => { this.filter = index; })
+    OptionStrip({ labels: ['全部', '已保留', '自动续签'], active: this.filter, dark: this.dark(),
+      select: (index: number) => { this.filter = index; } })
     if (!this.filtered().length) {
       Column({ space: 14 }) {
         SymbolGlyph($r('sys.symbol.square_stack_3d')).fontSize(44).fontColor([this.palette().textTertiary])
@@ -462,7 +482,8 @@ struct Index {
         })
     }.padding(18).width('100%').borderRadius(22).backgroundColor(this.palette().surface)
     this.heading('外观')
-    this.options(['跟随系统', '浅色', '深色'], this.mode, (index: number) => { this.appearance(index); })
+    OptionStrip({ labels: ['跟随系统', '浅色', '深色'], active: this.mode, dark: this.dark(),
+      select: (index: number) => this.appearance(index) })
     Column({ space: 14 }) {
       Row() {
         Text('高级设置').fontSize(16).fontColor(this.palette().text).layoutWeight(1)
@@ -478,7 +499,14 @@ struct Index {
     Column({ space: 12 }) {
       this.heading('HAP调测安装器  ' + LocalBundles.selfVersionName())
       this.note('基于 QSStore（MIT）改造，感谢 tonghongxiang 与上游贡献者。签名由 hapsigner-rs 提供，设备连接基于 Muka Rust HDC，归档使用 libarchive。')
-      this.command('项目源码与反馈', () => { this.openProject(); })
+      Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(10), cross: LengthMetrics.vp(8) } }) {
+        this.command('重新体验引导', () => {
+          this.action(async () => {
+            await this.getUIContext().getRouter().pushUrl({ url: 'pages/Welcome', params: { replay: true } });
+          });
+        })
+        this.command('项目源码与反馈', () => { this.openProject(); })
+      }.width('100%')
     }.width('100%').padding(18).alignItems(HorizontalAlign.Start).borderRadius(22).backgroundColor(this.palette().surface)
   }
   private navigationColor(selected: boolean, icon: boolean = false): ResourceColor {
@@ -564,6 +592,7 @@ struct Index {
       .borderRadius(StoreLayout.navigationHeight / 2)
       .shadow({ radius: 12, color: this.dark() ? '#70000000' : '#38344769', offsetX: 0, offsetY: 4 })
       .position({ left: this.leftInset + (this.usableWidth() - this.dockWidth()) / 2, bottom: this.dockBottom() })
+      .opacity(this.dockEntrance).translate({ y: 64 * (1 - this.dockEntrance) })
       .id('bottom-navigation-root')
   }
   build() {
@@ -574,7 +603,8 @@ struct Index {
             Text(this.tab === 0 ? '本地' : this.tab === 1 ? '管理' : '我的').fontSize(22).fontWeight(FontWeight.Bold)
               .fontColor(this.palette().text).layoutWeight(1)
             if (this.busy) { LoadingProgress().width(24).height(24).color(this.palette().accent) }
-          }.width('100%').padding({ top: this.top + 10, bottom: 16, left: 8, right: 8 })
+          }.opacity(this.entrance).translate({ y: 18 * (1 - this.entrance) })
+            .width('100%').padding({ top: this.top + 10, bottom: 16, left: 8, right: 8 })
           if (this.notice) {
             Text(this.notice).fontSize(14).fontColor(this.palette().textBody).width('100%')
               .padding(12).backgroundColor(this.palette().accentSoft).borderRadius(16).margin({ bottom: 10 })
@@ -584,7 +614,8 @@ struct Index {
             if (this.tab === 0) { this.localPanel() }
             else if (this.tab === 1) { this.managementPanel() }
             else { this.minePanel() }
-          }.width('100%').padding({ bottom: StoreLayout.navigationHeight + this.dockBottom() + 16 })
+          }.opacity(this.entrance).translate({ y: 48 * (1 - this.entrance) })
+            .width('100%').padding({ bottom: StoreLayout.navigationHeight + this.dockBottom() + 16 })
         }.width('100%').padding({ left: this.narrow() ? 8 : 16, right: this.narrow() ? 8 : 16 })
       }.width(Math.min(680, this.usableWidth())).height('100%').scrollBar(BarState.Off).align(Alignment.Top)
         .linearGradientBlur(this.top > 0 ? 34 : 0, InstallerWindow.statusBlur(this.top, this.viewportHeight))

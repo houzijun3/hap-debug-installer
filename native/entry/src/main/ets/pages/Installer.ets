@@ -38,7 +38,7 @@ struct Installer {
   }
   @State private stage: string = 'checking';
   @State private title: string = 'HAP 安装包';
-  @State private message: string = '正在检查安装包';
+  @State private message: string = '正在检查';
   @State private detail: string = '';
   @State private pixels: image.PixelMap | undefined = undefined;
   @State private submitting: boolean = false;
@@ -100,7 +100,7 @@ struct Installer {
     this.port = ''; this.selected = undefined; this.installed = undefined; this.title = 'HAP 安装包'; this.releasePixels();
     this.request = request; RenewalService.hold('interactive-' + request.id);
     const token = ++this.generation;
-    this.stage = 'checking'; this.message = '正在检查安装包'; this.detail = ''; this.canCancel = true;
+    this.stage = 'checking'; this.message = '正在检查'; this.detail = ''; this.canCancel = true;
     try {
       const failure = this.local ? InstallRequests.takeLocalFailure() : '';
       if (failure) throw new Error(failure);
@@ -142,13 +142,13 @@ struct Installer {
   private async checkSetup(token: number, action: string = ''): Promise<void> {
     if (token !== this.generation || this.disposed || this.closing || this.submitting) return;
     this.stage = 'checking'; this.detail = '';
-    this.message = action === 'login' ? '请在浏览器完成登录' : '正在检查安装环境…';
+    this.message = action === 'login' ? '请在浏览器完成登录' : '正在检查';
     let next = 'login';
     try {
       const account = action === 'login' ? await InstallerSetup.login(this.context()) : await AccountService.current(this.context());
       if (token !== this.generation || this.disposed) return;
       if (!account || AppStorage.get<boolean>('accountReauthRequired')) throw new Error('登录后将自动返回此安装包');
-      next = 'connect'; this.message = '正在恢复本机连接…';
+      next = 'connect'; this.message = '正在连接';
       await InstallerSetup.connect(this.context(), action === 'connect' ? this.port.trim() : '');
       if (token !== this.generation || this.disposed) return;
       await this.execute(false);
@@ -169,12 +169,11 @@ struct Installer {
     } catch (_) { this.layout = new InstallerLayout(width, height); }
   }
   private progress(rows: InstallTaskSnapshot[]): void {
-    if (!this.installed || this.disposed || (this.stage !== 'installing' && this.stage !== 'preparing')) return;
+    if (!this.installed || this.disposed || this.stage !== 'preparing') return;
     const row = rows.find((item: InstallTaskSnapshot) => item.job.id === this.installed?.id);
     if (!row) return;
-    if (this.stage === 'installing') this.message = '正在安装';
-    else if (row.job.stage === InstallStage.SIGNED || row.job.stage === InstallStage.SIGNATURE_VERIFIED) this.message = '正在验证签名';
-    else this.message = '正在准备签名…';
+    if (row.job.stage === InstallStage.SIGNED || row.job.stage === InstallStage.SIGNATURE_VERIFIED) this.message = '正在验签';
+    else this.message = '正在签名';
     this.detail = row.waitingFor || (row.phase === 'transfer' && row.total > 0 ?
       '正在传输 ' + Math.round(100 * row.received / row.total) + '%' : '');
   }
@@ -192,7 +191,7 @@ struct Installer {
     const context = this.context();
     this.submitting = true; this.canCancel = !confirm;
     this.stage = confirm ? 'installing' : 'preparing';
-    this.message = confirm ? '正在安装' : '正在准备签名…'; this.detail = '';
+    this.message = confirm ? (this.updating ? '正在更新' : '正在安装') : '正在签名'; this.detail = '';
     try {
       await RenewalService.waitForCurrent();
       if (token !== this.generation || this.closing || this.disposed) return;
@@ -231,7 +230,6 @@ struct Installer {
         this.detail = result.lastError; return;
       }
       if (result.stage !== InstallStage.INSTALLED) throw new Error(result.lastError || result.skipReason || '尚未确认安装结果，原应用已保留');
-      this.message = '正在保存安装记录'; this.detail = '';
       try { await this.saveResult(result); }
       catch (_) { this.detail = '保存安装记录失败，请点击完成重试'; }
       if (token === this.generation && !this.disposed) {
@@ -261,10 +259,15 @@ struct Installer {
     try {
       if (!this.savedResult) await this.saveResult(job);
       if (!this.savedResult) throw new Error('安装记录尚未保存');
-      if (open) await new HdcDeviceBridge(this.context()).openApp(job.bundleName, job.moduleName, job.mainAbility);
+      if (open) {
+        this.detail = '';
+        await new HdcDeviceBridge(this.context()).openApp(job.bundleName, job.moduleName, job.mainAbility);
+        this.savedResult.opened = true;
+      }
       await this.returnResult(this.savedResult);
     } catch (error) {
-      this.detail = this.savedResult ? '应用已安装，无法打开，请从桌面启动' : '保存安装记录失败，请重试';
+      this.detail = !this.savedResult ? '保存安装记录失败，请重试' : open && !this.savedResult.opened ?
+        '未能打开应用，请检查本机无线调试后重试，或从桌面启动' : '安装已完成，返回失败';
       this.closing = false;
     } finally { this.submitting = false; }
   }
@@ -292,7 +295,7 @@ struct Installer {
       const context = this.context();
       await BackgroundInstallTask.acquire('local-return').catch(() => {});
       this.getUIContext().getRouter().back();
-      if (result.status === 'installed') {
+      if (result.status === 'installed' && !result.opened) {
         await context.moveAbilityToBackground().catch(() => {});
       }
       try { await InstallerSetup.resume(context); }
@@ -325,17 +328,21 @@ struct Installer {
             .objectFit(ImageFit.Contain).borderRadius(this.layout.icon * 0.17).margin({ top: this.layout.iconTop })
           Text(this.title).fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.dark() ? '#E6E6E6' : '#191919').textAlign(TextAlign.Center)
             .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).lineHeight('22fp').constraintSize({ maxWidth: '88%' })
-            .margin({ top: Math.max(6, this.layout.nameY - this.layout.iconTop - this.layout.icon - 11) })
-          Row({ space: this.loading() ? 11 : 10 }) {
-            if (this.loading()) {
-              LoadingProgress().width(15).height(15).color(this.dark() ? '#DADADA' : '#85878A')
-            } else if (this.stage === 'ready' || this.stage === 'success' || this.stage === 'blocked') {
-              Image(this.stage === 'blocked' ? $r('app.media.install_blocked') : $r('app.media.install_ok')).width(21).height(23)
+            .height('44fp').margin({ top: Math.max(0, this.layout.nameY - this.layout.iconTop - this.layout.icon - 22) })
+          Row({ space: 10 }) {
+            if (this.loading() || this.stage === 'ready' || this.stage === 'success' || this.stage === 'blocked') {
+              Stack() {
+                if (this.loading()) {
+                  LoadingProgress().width(21).height(21).color(this.dark() ? '#DADADA' : '#85878A')
+                } else {
+                  Image(this.stage === 'blocked' ? $r('app.media.install_blocked') : $r('app.media.install_ok')).width(21).height(23)
+                }
+              }.width(21).height(23)
             }
-            Text(this.message).fontSize(this.loading() ? 14 : 16).fontWeight(this.loading() ? FontWeight.Regular : FontWeight.Medium)
+            Text(this.message).fontSize(16).fontWeight(FontWeight.Medium).lineHeight('22fp')
               .fontColor(this.dark() ? '#E6E6E6' : '#181818').textAlign(TextAlign.Center).flexShrink(1)
-          }.justifyContent(FlexAlign.Center).width('91%').constraintSize({ minHeight: 26 })
-            .margin({ top: Math.max(8, (this.loading() ? this.layout.loadingY : this.layout.statusY) - this.layout.nameY - 24) })
+          }.alignItems(VerticalAlign.Center).justifyContent(FlexAlign.Center).width('91%').constraintSize({ minHeight: 26 })
+            .margin({ top: Math.max(8, this.layout.statusY - this.layout.nameY - 35) })
           if (this.detail) {
             Text(this.detail).fontSize(13).fontColor(this.dark() ? '#B3B3B3' : '#65676A').textAlign(TextAlign.Center).lineHeight('19fp')
               .width('89%').margin({ top: 4 })
@@ -347,7 +354,7 @@ struct Installer {
           }
         }.width(this.layout.contentWidth).padding({ bottom: 20 })
         Column({ space: this.layout.gap }) {
-          if (this.stage === 'ready') {
+          if (this.stage === 'ready' || this.stage === 'installing') {
             this.action(this.updating ? '更新' : '继续安装', () => { this.execute(true); })
           } else if (this.stage === 'retry') {
             this.action('重新检查', () => { this.checkSetup(this.generation); })
@@ -357,7 +364,7 @@ struct Installer {
           if (this.stage === 'success') {
             this.action('完成', () => { this.finish(false); })
             this.action('打开', () => { this.finish(true); })
-          } else if (this.canCancel) { this.action('取消', () => { this.cancel(); }) }
+          } else { this.action('取消', () => { this.cancel(); }) }
         }.width(this.layout.width).margin({ bottom: this.layout.bottom })
       }.width('100%').justifyContent(FlexAlign.SpaceBetween)
         .constraintSize({ minHeight: this.viewportHeight })

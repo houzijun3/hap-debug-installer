@@ -1,6 +1,7 @@
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { preferences } from '@kit.ArkData';
+import { FirstRun } from '../installer/FirstRun';
 import { Palette } from './Palette';
 
 export class WindowInsets {
@@ -23,11 +24,12 @@ export class InstallerWindow {
     } catch (_) {}
     AppStorage.setOrCreate<number>('installerAppearance', mode);
     const dark = mode === 2 || (mode === 0 && systemDark);
-    const background = installer ? InstallerWindow.background(dark) : Palette.forMode(dark).bg;
+    const guided = !FirstRun.complete(context);
+    const background = installer && !guided ? InstallerWindow.background(dark) : Palette.forMode(dark).bg;
     // Changing full-screen layout can reset system bar properties.
     await win.setWindowLayoutFullScreen(true).catch(() => console.warn('Full-screen layout unavailable'));
     InstallerWindow.paint(win, background, dark);
-    await stage.loadContent(installer ? 'pages/Installer' : 'pages/Index');
+    await stage.loadContent(guided ? 'pages/Welcome' : (installer ? 'pages/Installer' : 'pages/Index'));
     // Some builds only accept a backing colour after the content is mounted.
     InstallerWindow.paint(win, background, dark);
   }

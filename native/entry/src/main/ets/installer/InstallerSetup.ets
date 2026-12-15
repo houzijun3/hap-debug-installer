@@ -1,0 +1,110 @@
+import { common } from '@kit.AbilityKit';
+import { AccountService } from '../data/AccountService';
+import { AccountSession, DeveloperAccount } from '../data/DeveloperAccount';
+import { DevEcoLogin } from '../data/DevEcoLogin';
+import { SigningIdentityRecovery } from '../data/SigningIdentity';
+import { InstallAccountRecovery } from '../jobs/InstallAccountRecovery';
+import { HdcDeviceBridge } from '../jobs/HdcDeviceBridge';
+import { JobScheduler } from '../jobs/JobScheduler';
+import { InstallationHistory } from './InstallationHistory';
+import { RenewalService } from './RenewalService';
+import { SelfRenewal } from './SelfRenewal';
+
+export class InstallerSetup {
+  private static loginTask?: Promise<DeveloperAccount>;
+  private static preparing?: Promise<void>;
+  private static preparedFor: string = '';
+  static async resume(context: common.UIAbilityContext): Promise<void> {
+    if (RenewalService.paused()) return;
+    try { await InstallerSetup.prepare(context); }
+    catch (_) { AppStorage.setOrCreate<string>('identityStatus', '暂时无法读取签名身份'); }
+    if (!RenewalService.paused()) {
+      await RenewalService.run(context).catch(() => {
+        AppStorage.setOrCreate<string>('selfStatus', '续签检查未完成，请稍后重试');
+      });
+    }
+  }
+  static async logout(context: common.UIAbilityContext): Promise<void> {
+    if (RenewalService.paused() || JobScheduler.runningJobIds().length) throw new Error('请先完成当前任务');
+    RenewalService.hold('logout');
+    try {
+      await RenewalService.waitForCurrent();
+      await InstallerSetup.preparing;
+      await AccountSession.clear(context);
+      InstallAccountRecovery.resolved();
+      InstallerSetup.reset(false);
+    } finally { RenewalService.release('logout'); }
+  }
+  static reset(signedIn: boolean = true): void {
+    InstallerSetup.preparedFor = '';
+    AppStorage.setOrCreate<string>('identityStatus', '尚未准备');
+    AppStorage.setOrCreate<string>('selfStatus', signedIn ? '等待签名身份' : '等待登录');
+    AppStorage.setOrCreate<number>('accountRevision', (AppStorage.get<number>('accountRevision') ?? 0) + 1);
+  }
+  static login(context: common.UIAbilityContext): Promise<DeveloperAccount> {
+    if (InstallerSetup.loginTask) return InstallerSetup.loginTask;
+    RenewalService.hold('login');
+    InstallerSetup.loginTask = RenewalService.waitForCurrent().then(() => InstallerSetup.preparing).then(() => DevEcoLogin.login(context))
+      .then((account: DeveloperAccount) => {
+        InstallAccountRecovery.resolved();
+        InstallerSetup.reset();
+        return account;
+      }).finally(() => {
+        RenewalService.release('login');
+        InstallerSetup.loginTask = undefined;
+      });
+    return InstallerSetup.loginTask;
+  }
+  static async connect(context: common.UIAbilityContext, port: string = ''): Promise<void> {
+    const bridge = new HdcDeviceBridge(context);
+    if (port && (!/^\d{4,5}$/.test(port) || Number(port) < 1024 || Number(port) > 65535)) {
+      throw new Error('请输入无线调试页面显示的端口');
+    }
+    if (!(port ? await bridge.connect(Number(port)) : await bridge.connected())) {
+      throw new Error(bridge.connectionFailureMessage() || '请开启本机无线调试，并确认系统授权');
+    }
+    await bridge.udid();
+  }
+  static async waitForPreparation(): Promise<void> { await InstallerSetup.preparing; }
+  private static prepare(context: common.UIAbilityContext): Promise<void> {
+    if (InstallerSetup.preparing) return InstallerSetup.preparing;
+    InstallerSetup.preparing = InstallerSetup.prepareOnce(context).finally(() => { InstallerSetup.preparing = undefined; });
+    return InstallerSetup.preparing;
+  }
+  private static async prepareOnce(context: common.UIAbilityContext): Promise<void> {
+    const revision = AppStorage.get<number>('accountRevision') ?? 0;
+    const account = await AccountService.current(context);
+    if (!account || InstallerSetup.loginTask || RenewalService.paused() || RenewalService.busy()) return;
+    const key = JSON.stringify([account.userId, account.teamId]);
+    if (key === InstallerSetup.preparedFor) return;
+    const active = (): boolean => revision === (AppStorage.get<number>('accountRevision') ?? 0) && !InstallerSetup.loginTask;
+    if (!active()) return;
+    let signing = true;
+    try {
+      AppStorage.setOrCreate<string>('identityStatus', '正在核对签名身份');
+      const identity = await SigningIdentityRecovery.ensureForInstall(context, account);
+      if (!active()) return;
+      AppStorage.setOrCreate<string>('identityStatus', identity.certExpiry > 0 ?
+        '证书有效至 ' + new Date(identity.certExpiry * 1000).toLocaleDateString() : '签名身份已就绪');
+      signing = false;
+      if (RenewalService.paused()) return;
+      AppStorage.setOrCreate<string>('selfStatus', '正在恢复本机连接');
+      await InstallerSetup.connect(context);
+      if (!active() || RenewalService.paused()) return;
+      const previous = (await InstallationHistory.list(context)).find(row => row.bundleName === SelfRenewal.BUNDLE);
+      if (!active() || RenewalService.paused()) return;
+      if (previous && (previous.pendingJobId || !previous.autoRenew || previous.account !== key)) {
+        AppStorage.setOrCreate<string>('selfStatus', previous.pendingJobId ? '等待核对上次续签' :
+          previous.account !== key ? '签名账号已变化，已暂停自身续签' : previous.lastError || '自动续签已关闭');
+        return;
+      }
+      AppStorage.setOrCreate<string>('selfStatus', '正在核对自身授权');
+      const row = await SelfRenewal.prepare(context);
+      if (!active()) return;
+      InstallerSetup.preparedFor = key;
+      AppStorage.setOrCreate<string>('selfStatus', row.lastError || '自身续签已就绪');
+    } catch (error) {
+      if (active()) AppStorage.setOrCreate<string>(signing ? 'identityStatus' : 'selfStatus', String(error).replace(/^Error: /, ''));
+    }
+  }
+}

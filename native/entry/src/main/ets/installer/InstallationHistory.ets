@@ -16,6 +16,7 @@ export class InstallationEvent {
 export class InstallationRecord {
   bundleName: string = '';
   name: string = '';
+  mainAbility: string = '';
   versionCode: number = 0;
   versionName: string = '';
   account: string = '';
@@ -61,6 +62,19 @@ export class InstallationHistory {
       await InstallationHistory.save(context, rows);
     });
   }
+  static async setAutoRenew(context: common.UIAbilityContext, expected: InstallationRecord, enabled: boolean): Promise<void> {
+    await InstallationHistory.serial(async () => {
+      const rows = await InstallationHistory.list(context);
+      const row = rows.find((item: InstallationRecord) => item.bundleName === expected.bundleName);
+      if (!row || row.pendingJobId || row.installedAt !== expected.installedAt || row.sha256 !== expected.sha256 ||
+        row.account !== expected.account || row.fingerprint !== expected.fingerprint) {
+        throw new Error('安装记录已更新，请重新确认');
+      }
+      row.autoRenew = enabled;
+      row.retryAfter = 0;
+      await InstallationHistory.save(context, rows);
+    });
+  }
   static async archive(context: common.UIAbilityContext, source: string, digest: string): Promise<string> {
     if (!/^[a-f0-9]{64}$/.test(digest) || (await hash.hash(source, 'sha256')).toLowerCase() !== digest) {
       throw new Error('原始安装包摘要不匹配');
@@ -96,6 +110,7 @@ export class InstallationHistory {
       const rows = await InstallationHistory.list(context);
       const old = rows.find((item: InstallationRecord) => item.bundleName === job.bundleName);
       result.bundleName = job.bundleName; result.name = job.assetName.replace(/\.(hap|app)$/i, '');
+      result.mainAbility = job.mainAbility || old?.mainAbility || '';
       result.versionCode = job.versionCode; result.versionName = job.versionName;
       result.account = account ? JSON.stringify([account.userId, account.teamId]) : '';
       result.originalPath = archive; result.sha256 = retained ? job.expectedSha256 : '';

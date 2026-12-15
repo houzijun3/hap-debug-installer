@@ -101,7 +101,13 @@ export class SelfRenewal {
       const sameApp = !!current.appIdentifier && AgcProfile.appIdentifier(profile) === current.appIdentifier;
       row.autoRenew = sameCert || sameApp;
       if (!row.autoRenew) row.lastError = '首次签名身份不兼容。请使用同一开发者账号和 AGC 应用身份首次签名，或导入与原签名配对的本机私钥。';
-      else if (!expiry) row.lastError = '原包已保留，当前授权到期时间未知；请点“立即续签自身”建立有效期记录。';
+      else if (!expiry) row.lastError = '原包已保留，当前授权到期时间未知；请在“管理”中展开安装器并点“立即续签”核对有效期。';
+      const latest = (await InstallationHistory.list(context)).find((item: InstallationRecord) => item.bundleName === own.name);
+      if (latest?.pendingJobId || latest?.installedAt !== previous?.installedAt || latest?.account !== previous?.account ||
+        latest?.autoRenew !== previous?.autoRenew || latest?.sha256 !== previous?.sha256) {
+        throw new Error('自身安装记录已变化，请重新检查');
+      }
+      if (latest && !latest.autoRenew) row.autoRenew = false;
       await InstallationHistory.update(context, row);
       return row;
     } finally {

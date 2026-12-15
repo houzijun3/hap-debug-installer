@@ -1,3 +1,4 @@
+import type { InstallJob } from '../jobs/InstallJob';
 import { Want } from '@kit.AbilityKit';
 
 export type InstallOutcome = 'installed' | 'cancelled' | 'failed';
@@ -14,6 +15,29 @@ export class InstallResponse {
   message: string = '';
 }
 export class InstallRequests {
+  // A picker grant belongs to EntryAbility. Keep its sandbox preview separate
+  // from exported Want requests, including when both windows are in use.
+  private static local?: InstallJob;
+  private static failure: string = '';
+  static localPending(): boolean { return !!InstallRequests.local || !!InstallRequests.failure; }
+  static stageLocalFailure(message: string): void {
+    if (InstallRequests.localPending()) throw new Error('已有本地安装请求');
+    InstallRequests.failure = message;
+  }
+  static takeLocalFailure(): string {
+    const message = InstallRequests.failure;
+    InstallRequests.failure = '';
+    return message;
+  }
+  static stageLocal(preview: InstallJob): void {
+    if (InstallRequests.localPending()) throw new Error('已有本地安装请求');
+    InstallRequests.local = preview;
+  }
+  static takeLocal(): InstallJob | undefined {
+    const preview = InstallRequests.local;
+    InstallRequests.local = undefined;
+    return preview;
+  }
   private static queue: InstallRequest[] = [];
   private static nextId: number = 0;
   private static completeHandler: ((request: InstallRequest, response: InstallResponse) => Promise<void>) | undefined;

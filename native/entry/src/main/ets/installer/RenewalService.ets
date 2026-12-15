@@ -17,10 +17,11 @@ export class RenewalService {
   private static holds: Set<string> = new Set();
   static hold(owner: string): void { RenewalService.holds.add(owner); }
   static release(owner: string): void { RenewalService.holds.delete(owner); }
+  static paused(): boolean { return RenewalService.holds.size > 0 || InstallRequests.pending() || InstallRequests.localPending(); }
   static busy(): boolean { return RenewalService.pending !== undefined; }
   static async waitForCurrent(): Promise<void> { await RenewalService.pending; }
   static run(context: common.UIAbilityContext, forcedBundle: string = ''): Promise<void> {
-    if (forcedBundle && (RenewalService.pending || RenewalService.holds.size || InstallRequests.pending())) {
+    if (forcedBundle && (RenewalService.pending || RenewalService.paused())) {
       return Promise.reject(new Error('请等待当前安装任务完成'));
     }
     if (RenewalService.pending) return RenewalService.pending;
@@ -29,7 +30,7 @@ export class RenewalService {
     return RenewalService.pending;
   }
   private static async runLocked(context: common.UIAbilityContext, forcedBundle: string): Promise<void> {
-    if (RenewalService.holds.size || InstallRequests.pending()) return;
+    if (RenewalService.paused()) return;
     await InstallCoordinator.recovered(context);
     const account = await AccountService.current(context);
     if (!account && forcedBundle) throw new Error('请先登录华为开发者账号');
@@ -39,7 +40,7 @@ export class RenewalService {
     records.sort((a: InstallationRecord, b: InstallationRecord) =>
       Number(a.bundleName === SelfRenewal.BUNDLE) - Number(b.bundleName === SelfRenewal.BUNDLE));
     for (const snapshot of records) {
-      if (RenewalService.holds.size || InstallRequests.pending()) break;
+      if (RenewalService.paused()) break;
       if (forcedBundle && snapshot.bundleName !== forcedBundle) continue;
       const liveAccount = await AccountService.current(context);
       if (!liveAccount || liveAccount.userId !== account.userId || liveAccount.teamId !== account.teamId) break;
@@ -83,7 +84,7 @@ export class RenewalService {
         row.lastError = '保留的原包缺失或摘要不匹配，已暂停续签'; row.autoRenew = false;
         await InstallationHistory.update(context, row); continue;
       }
-      if (RenewalService.holds.size || InstallRequests.pending()) break;
+      if (RenewalService.paused()) break;
       await BackgroundInstallTask.acquire('renewal-batch');
       const task = RenewalService.renew(context, row, pending);
       try { await task; }
@@ -112,7 +113,7 @@ export class RenewalService {
       if (job.stage !== InstallStage.INSTALLED) {
         const account = await AccountService.current(context);
         if (!account || row.account !== JSON.stringify([account.userId, account.teamId])) throw new Error('签名账号已变化');
-        if (RenewalService.holds.size || InstallRequests.pending()) return;
+        if (RenewalService.paused()) return;
         job = await InstallCoordinator.run(context, job.id);
       }
       if (job.stage !== InstallStage.INSTALLED) throw new Error(job.lastError || '续签未完成，等待下次恢复');

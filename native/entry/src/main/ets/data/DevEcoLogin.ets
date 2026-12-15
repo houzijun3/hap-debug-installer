@@ -1,7 +1,7 @@
 import { common } from '@kit.AbilityKit';
 import { http, socket } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
-import { DeveloperAccount } from './DeveloperAccount';
+import { AccountSession, DeveloperAccount } from './DeveloperAccount';
 import { PrivacyConsent } from './PrivacyConsent';
 import { I18n } from './I18n';
 import { HuaweiLoginPreferences } from './HuaweiLoginPreferences';
@@ -208,6 +208,7 @@ export class DevEcoLogin {
 
     let done = false;
     let exchangePending = false;
+    let committing = false;
     let timer = 0;
     let resolveLogin: (account: DeveloperAccount) => void = () => {};
     let rejectLogin: (error: Error) => void = () => {};
@@ -216,7 +217,7 @@ export class DevEcoLogin {
       rejectLogin = reject;
     });
     const finish = async (account?: DeveloperAccount, error?: Error): Promise<void> => {
-      if (done) return;
+      if (done || committing) return;
       done = true;
       clearTimeout(timer);
       try { await server.close(); } catch (_) {}
@@ -267,6 +268,14 @@ export class DevEcoLogin {
           exchangePending = true;
           const account = await DevEcoLogin.authorizeCallback(form, site);
           if (!done) {
+            committing = true;
+            clearTimeout(timer);
+            // Report success to the browser only once both abilities can read the session.
+            await AccountSession.save(context, account);
+            const saved = await AccountSession.load(context);
+            if (!saved || saved.userId !== account.userId || saved.teamId !== account.teamId || saved.jwtToken !== account.jwtToken) {
+              throw new Error('登录信息未能保存，请重新登录');
+            }
             messageText = I18n.t('登录成功，请返回 HAP调测安装器');
             resolveLogin(account);
             done = true;

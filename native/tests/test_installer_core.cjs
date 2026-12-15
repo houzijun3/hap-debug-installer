@@ -71,7 +71,7 @@ function renewalFixture() {
  const {RenewalService:R}=loadEts('installer/RenewalService',{
   '@kit.CoreFileKit':{fileUri:{getUriFromPath:x=>x}},'./RenewalPolicy':{RenewalPolicy,RenewalProof},
   './InstallationHistory':{InstallationHistory:{list:async()=>f.rows,update:async(_c,r)=>{const i=f.rows.findIndex(x=>x.bundleName===r.bundleName);f.rows[i]=r;},validOriginal:async()=>!f.corrupt,installed:async(_c,j)=>{f.calls.push('saved:'+j.bundleName);}}},
-  './InstallRequests':{InstallRequests:{pending:()=>f.interactive}},'./SelfRenewal':{SelfRenewal:{BUNDLE:self}},
+  './InstallRequests':{InstallRequests:{pending:()=>f.interactive,localPending:()=>!!f.local}},'./SelfRenewal':{SelfRenewal:{BUNDLE:self}},
   '../data/AccountService':{AccountService:{current:async()=>f.account}},
   '../jobs/JobStore':{JobStore:{open:async()=>store}},'../jobs/SelfInstallRecovery':{SelfInstallRecovery:{reconcile:async()=>{}}},
   '../jobs/BackgroundInstallTask':{BackgroundInstallTask:{acquire:async()=>{},release:async()=>{}}},
@@ -129,4 +129,45 @@ test('an account switch during preparation stops even the first pending install'
   const f=renewalFixture(); f.rows=[f.make('com.a.app')];
   f.preflight=async()=>{f.account={userId:'other',teamId:'t'};};
   await f.R.run({}); assert.deepEqual(f.calls, []);
+});
+
+test('local picker keeps ownership across external requests and pauses renewals until handoff', async () => {
+  const { InstallRequests: requests } = loadEts('installer/InstallRequests', {}, { AppStorage: storage() });
+  const picked = { cachePath: '/cache/selected.hap' };
+  requests.stageLocal(picked);
+  assert.throws(() => requests.stageLocal({}), /已有本地安装请求/);
+  requests.receive({ uri: 'file://another.hap' });
+  assert.equal(requests.current().uri, 'file://another.hap');
+  requests.dispose();
+  const f = renewalFixture();
+  f.rows = [f.make('com.example.app')];
+  f.local = requests.localPending();
+  await f.R.run({});
+  assert.equal(f.calls.length, 0);
+  assert.equal(requests.takeLocal(), picked);
+  assert.equal(requests.takeLocal(), undefined);
+  f.local = requests.localPending();
+  await f.R.run({});
+  assert.deepEqual(f.calls, ['com.example.app', 'saved:com.example.app']);
+});
+
+test('stale toggle cannot replace a pending receipt or an updated installation', async () => {
+  const f = historyFixture();
+  const row = await f.H.installed(f.context, f.job, true);
+  await f.H.setAutoRenew(f.context, row, false);
+  assert.equal((await f.H.list(f.context))[0].autoRenew, false);
+  for (const change of [{ pendingJobId: 'pending' }, { installedAt: 200 }]) {
+    await f.H.update(f.context, { ...row, ...change });
+    await assert.rejects(f.H.setAutoRenew(f.context, row, false), /已更新/);
+    assert.equal((await f.H.list(f.context))[0].autoRenew, true);
+  }
+});
+test('invalid local file is shown once and never consumes an external request', () => {
+  const { InstallRequests: requests } = loadEts('installer/InstallRequests', {}, { AppStorage: storage() });
+  requests.stageLocalFailure('invalid');
+  requests.receive({ uri: 'file://another.hap' });
+  assert.equal(requests.localPending(), true);
+  assert.equal(requests.takeLocalFailure(), 'invalid');
+  assert.equal(requests.localPending(), false);
+  assert.equal(requests.current().uri, 'file://another.hap');
 });

@@ -2,6 +2,7 @@ import { UIAbility, Want, AbilityConstant, common } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { InstallRequests, InstallRequest, InstallResponse } from '../installer/InstallRequests';
 import { InstallerRuntime } from '../installer/InstallerRuntime';
+import { InstallerSetup } from '../installer/InstallerSetup';
 import { RenewalService } from '../installer/RenewalService';
 import { BackgroundInstallTask } from '../jobs/BackgroundInstallTask';
 
@@ -37,7 +38,7 @@ export default class InstallAbility extends UIAbility {
       console.warn('Unable to return to caller: ' + String(error));
       if (!InstallRequests.pending()) await this.context.moveAbilityToBackground().catch(() => {});
     } finally { this.completion = false; }
-    try { await RenewalService.run(this.context); }
+    try { await InstallerSetup.resume(this.context); }
     finally {
       await BackgroundInstallTask.release('installer-return');
       if (!InstallRequests.pending()) await this.context.terminateSelf().catch(() => {});

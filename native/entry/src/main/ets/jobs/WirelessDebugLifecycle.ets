@@ -121,7 +121,7 @@ export class WirelessDebugLifecycle {
   private static async restore(): Promise<void> {
     const context = WirelessDebugLifecycle.context;
     const epoch = WirelessDebugLifecycle.epoch;
-    if (!context || JobScheduler.runningJobIds().length > 0) return;
+    if (!context || AppStorage.get<boolean>('deviceAddressEditing') || JobScheduler.runningJobIds().length > 0) return;
     AppStorage.setOrCreate<boolean>('wirelessDebugRestoring', true);
     try {
       let connected:boolean=false;
@@ -132,7 +132,7 @@ export class WirelessDebugLifecycle {
         if(key!==WirelessDebugLifecycle.automaticKey){WirelessDebugLifecycle.automaticKey=key;WirelessDebugLifecycle.automaticAttempts=0;}
         if(WirelessDebugLifecycle.automaticAttempts>=3&&!HdcDeviceBridge.deviceLinked())return;
         WirelessDebugLifecycle.automaticAttempts++;
-        connected=await bridge.restoreSavedLink(() =>WirelessDebugLifecycle.foreground&&epoch===WirelessDebugLifecycle.epoch&&JobScheduler.runningJobIds().length===0);
+        connected=await bridge.restoreSavedLink(() =>!AppStorage.get<boolean>('deviceAddressEditing')&&WirelessDebugLifecycle.foreground&&epoch===WirelessDebugLifecycle.epoch&&JobScheduler.runningJobIds().length===0);
         if(connected)WirelessDebugLifecycle.automaticAttempts=0;
       }
       if (!connected || !WirelessDebugLifecycle.foreground || epoch !== WirelessDebugLifecycle.epoch) return;
@@ -143,4 +143,15 @@ export class WirelessDebugLifecycle {
       AppStorage.setOrCreate<boolean>('wirelessDebugRestoring', false);
     }
   }
+  static dispose(): void {
+    WirelessDebugLifecycle.onBackground(); FixedDebugPort.dispose();
+    if (WirelessDebugLifecycle.releaseTimer !== -1) clearTimeout(WirelessDebugLifecycle.releaseTimer);
+    WirelessDebugLifecycle.releaseTimer = -1;
+    if (WirelessDebugLifecycle.subscription >= 0) InstallTaskState.unsubscribe(WirelessDebugLifecycle.subscription);
+    if (WirelessDebugLifecycle.networkSubscription >= 0) DeviceNetwork.unsubscribe(WirelessDebugLifecycle.networkSubscription);
+    WirelessDebugLifecycle.subscription = -1; WirelessDebugLifecycle.networkSubscription = -1;
+    WirelessDebugLifecycle.context = undefined; WirelessDebugLifecycle.grabOwners.clear();
+    HdcDeviceBridge.setIdleHandler(undefined);
+  }
+
 }

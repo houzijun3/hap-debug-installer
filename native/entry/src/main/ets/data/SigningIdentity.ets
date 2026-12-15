@@ -3,12 +3,10 @@ import { preferences } from '@kit.ArkData';
 import { fileIo } from '@kit.CoreFileKit';
 import { certificateFingerprint, keyMatchesCertificate } from 'libhap_core.so';
 import { DeveloperAccount } from './DeveloperAccount';
-import { BackedUpIdentity, StoreClient } from './StoreClient';
 import { AgcClient } from './AgcClient';
 import { DeviceIdentity, DeviceKeyMaterial } from './DeviceIdentity';
 import { ServiceFailure, ClassifiedFailure } from './ServiceFailure';
 import { FailureKind } from '../jobs/InstallJob';
-import { CloudBackupConsent } from './CloudBackupConsent';
 import { I18n } from './I18n';
 
 const INDEX_NAME = 'signing-identity';
@@ -69,6 +67,24 @@ export class SigningIdentityRecovery {
     } finally {
       fileIo.closeSync(file);
     }
+  }
+
+  /** First setup only. Existing keys are immutable and are never replaced by an import. */
+  static async importInitialKey(context: common.UIAbilityContext, pem: string): Promise<void> {
+    if (SigningIdentityRecovery.enrollment) await SigningIdentityRecovery.enrollment;
+    const task = (async (): Promise<EnrollmentResult> => {
+      const key = SigningIdentityRecovery.materialDir(context) + '/identity.pem';
+      if (fileIo.accessSync(key)) throw new Error('已有本机私钥，不能覆盖。原签名材料已保留');
+      if (!/^-----BEGIN PRIVATE KEY-----/.test(pem) || pem.length > 4096) throw new Error('请选择未加密的 PKCS#8 EC 私钥 PEM');
+      await DeviceIdentity.csrFor(pem);
+      if (fileIo.accessSync(key)) throw new Error('本机签名身份已建立，原材料已保留');
+      SigningIdentityRecovery.writeFile(key, pem);
+      SigningIdentityRecovery.notifyChanged();
+      return new EnrollmentResult();
+    })();
+    SigningIdentityRecovery.enrollment = task; SigningIdentityRecovery.enrollmentScope = 'initial-import';
+    try { await task; }
+    finally { SigningIdentityRecovery.enrollment = undefined; SigningIdentityRecovery.enrollmentScope = ''; }
   }
 
   static async load(context: common.UIAbilityContext,
@@ -236,9 +252,7 @@ export class SigningIdentityRecovery {
     if (cert === undefined) throw new Error(I18n.t('该证书不在当前账号下，或不是调试证书'));
     const expiry = SigningIdentityRecovery.expirySeconds(cert['expireTime']);
     if (expiry > 0 && expiry <= Date.now() / 1000) throw new Error(I18n.t('该证书已过期'));
-    // 切换前确认旧身份的备份版本；失败时保留当前身份。
-    await new StoreClient(context).publishSigningIdentity(current.certId,
-      fileIo.readTextSync(current.privateKeyPath), account);
+    // 材料仅保留在本机；切换前核对私钥与新证书。
     const objectId = String(cert['certObjectId'] ?? '');
     if (objectId.length === 0) throw new Error(I18n.t('AGC 未提供该证书的下载位置'));
     const bytes = await agc.download(await agc.certificateUrl(objectId));
@@ -269,6 +283,7 @@ export class SigningIdentityRecovery {
       identity.certificatePath = current.certificatePath;
       identity.certName = /^[A-Za-z0-9._-]{1,64}$/.test(certName) ? certName : '';
       identity.certExpiry = certExpiry > 0 ? certExpiry : 0;
+      SigningIdentityRecovery.writeFile(dir + '/cert-' + certId + '.cer', certificate);
       fileIo.renameSync(certTmp, identity.certificatePath);
       const store = await preferences.getPreferences(context, INDEX_NAME);
       await store.put('identity', JSON.stringify(identity));
@@ -330,10 +345,6 @@ export class SigningIdentityRecovery {
       }
     }
     // 上次切换成功但备份失败时，重试也必须重新检查，不能绕过备份直接删除旧证书。
-    if (current !== undefined) {
-      await new StoreClient(context).publishSigningIdentity(current.certId,
-        fileIo.readTextSync(current.privateKeyPath), account);
-    }
     return current;
   }
 
@@ -365,7 +376,7 @@ export class SigningIdentityRecovery {
     SigningIdentityRecovery.deletingCert = '';
   }
 
-  /** AGC 删除成功后忘记旧证书；私钥和云端备份留给下一次申请复用。 */
+  /** AGC 删除成功后忘记旧证书；私钥留给下一次申请复用。 */
   static async finishCertificateDeletion(context: common.UIAbilityContext,
     account: DeveloperAccount, certId: string): Promise<void> {
     const store = await preferences.getPreferences(context, INDEX_NAME);
@@ -396,7 +407,7 @@ export class SigningIdentityRecovery {
     }
   }
 
-  /** 本机配对身份优先向 AGC 刷新；缺少本机材料时才取回对应备份。 */
+  /** 本机配对身份向 AGC 刷新；始终保留原私钥。 */
   static async reset(context: common.UIAbilityContext,
     account: DeveloperAccount): Promise<void> {
     const options = new EnrollmentOptions();
@@ -404,31 +415,7 @@ export class SigningIdentityRecovery {
     await SigningIdentityRecovery.enroll(context, account, options);
   }
 
-  /** Explicit Settings action; recover an existing cloud copy only after opt-in. */
-  static async synchronizeBackup(context: common.UIAbilityContext,
-    account: DeveloperAccount): Promise<boolean> {
-    if (!await CloudBackupConsent.allowed(context, account)) return false;
-    const identity = await SigningIdentityRecovery.load(context, account, true) ??
-      await SigningIdentityRecovery.restore(context, account);
-    if (!identity) return false;
-    return new StoreClient(context).publishSigningIdentity(identity.certId,
-      fileIo.readTextSync(identity.privateKeyPath), account);
-  }
-
-
-  /**
-   * 首次签名的入口：保证这台设备有一份可用的签名身份。
-   *
-   * 顺序刻意如此，**先复用、后申请**：
-   *   ① 本机已有配对身份        → 直接返回
-   *   ② 旧版 Flutter 材料迁移   → 直接返回
-   *   ③ 云端备份身份 + AGC 证书 → 直接返回
-   *   ④ 本机私钥能配上的账号证书 → 复用（只补本地证书文件）
-   *   ⑤ 都没有才向 AGC 申请新证书
-   *
-   * 第 ⑤ 步是唯一会占槽位的动作，并且先列出账号现有证书逐个试配对。
-   * 是否超限由 AGC 的申请结果决定，不根据文档里的数量提前拒绝。
-   */
+  /** Restore locally paired material before issuing a certificate with the same key. */
   static async enroll(context: common.UIAbilityContext, account: DeveloperAccount,
     options: EnrollmentOptions = new EnrollmentOptions()): Promise<EnrollmentResult> {
     const scope = JSON.stringify([context.filesDir, account.userId, account.teamId,
@@ -505,11 +492,6 @@ export class SigningIdentityRecovery {
       result.outcome = EnrollmentOutcome.RESTORED;
       result.identity = reusable;
       return result;
-    }
-    if (reusable !== undefined) {
-      // 提前续期前确认旧版本，首次升级到版本化备份的设备也能安全轮换。
-      await new StoreClient(context).publishSigningIdentity(reusable.certId,
-        fileIo.readTextSync(reusable.privateKeyPath), account);
     }
 
     const dir = SigningIdentityRecovery.materialDir(context);
@@ -711,6 +693,7 @@ export class SigningIdentityRecovery {
       if (!keyMatchesCertificate(identity.privateKeyPath, certTmp)) {
         throw new Error(I18n.t('证书与本机私钥不配对；本机身份未改动'));
       }
+      SigningIdentityRecovery.writeFile(dir + '/cert-' + certId + '.cer', certificate);
       fileIo.renameSync(certTmp, identity.certificatePath);
     } finally {
       if (fileIo.accessSync(certTmp)) fileIo.unlinkSync(certTmp);
@@ -749,164 +732,19 @@ export class SigningIdentityRecovery {
 
   private static async restoreLocked(context: common.UIAbilityContext,
     account: DeveloperAccount, refresh: boolean): Promise<LocalSigningIdentity | undefined> {
-    if (!refresh) {
-      const current = await SigningIdentityRecovery.load(context, account);
-      if (current) return current;
-      const legacy = await SigningIdentityRecovery.migrateLegacy(context, account);
-      if (legacy) return legacy;
-    }
-    const client = new StoreClient(context);
-    const previous = await SigningIdentityRecovery.load(context, account, true);
-    let backup: BackedUpIdentity | undefined = undefined;
-    const localRefresh = previous !== undefined &&
-      (refresh || !await CloudBackupConsent.allowed(context, account));
-    if (localRefresh) {
-      // A valid local key/certificate pair needs no store-server round trip to
-      // refresh its AGC certificate. Another device's backup cannot block reset.
-      backup = new BackedUpIdentity();
-      backup.certId = previous!.certId;
-      backup.privateKeyPem = fileIo.readTextSync(previous!.privateKeyPath);
-    } else {
-      backup = await client.signingIdentity(account, previous?.certId ?? '');
-    }
-    if (!backup && previous !== undefined) {
-      // A second device may have never had its own slot. Back up the verified
-      // local pair before refreshing it; no account-wide identity is replaced.
-      await client.publishSigningIdentity(previous.certId,
-        fileIo.readTextSync(previous.privateKeyPath), account);
-      backup = await client.signingIdentity(account, previous.certId);
-    }
-    if (!backup) return undefined;
-    if (refresh) {
-      if (previous !== undefined && previous.certId !== backup.certId) {
-        throw new Error(I18n.t('备份证书与本机不同，已保留原身份，请先完成备份同步'));
-      }
-    }
+    const previous = await SigningIdentityRecovery.load(context, account, refresh);
+    if (!previous || !refresh) return previous;
     const agc = new AgcClient(account);
-    const rows = await agc.certificates();
-    const backedUpCertId = backup.certId;
-    let cert = rows.find((row: Record<string, Object>) =>
-      String(row['id'] ?? '') === backedUpCertId && Number(row['certType'] ?? 0) === 1);
-    const index = await preferences.getPreferences(context, INDEX_NAME);
-    const marker = account.userId + ':' + backup.certId;
-    const deletion = await index.get('deleting-cert', '') as string;
-    if (deletion === 'pending:' + marker || deletion === 'deleted:' + marker) {
-      if (SigningIdentityRecovery.deletingCert === marker) {
-        throw new Error(I18n.t('证书正在删除，请稍后再准备签名身份'));
-      }
-      // AGC 删除后列表可能短暂返回旧数据。墓碑未清除前不能复活旧证书。
-      cert = undefined;
-    }
-    const dir = SigningIdentityRecovery.materialDir(context);
-    const privateKeyPath = dir + '/identity.pem';
-    if (fileIo.accessSync(privateKeyPath) &&
-      fileIo.readTextSync(privateKeyPath).trim() !== backup.privateKeyPem.trim()) {
-      // With no valid local index, another device's default backup must not
-      // block enrollment's existing-key/AGC matching path.
-      if (previous === undefined && !refresh) return undefined;
-      throw new Error(I18n.t('云端与本机私钥不同，已保留本机材料，未覆盖身份'));
-    }
-    const expirySeconds = cert === undefined ? 0 :
-      SigningIdentityRecovery.expirySeconds(cert['expireTime']);
-    if (cert === undefined || (expirySeconds > 0 && expirySeconds <= Date.now() / 1000)) {
-      // 确认失效后保留/恢复原私钥，显式 enroll 才继续查替代证书或申请。
-      await DeviceIdentity.csrFor(backup.privateKeyPem);
-      if (!fileIo.accessSync(privateKeyPath)) {
-        const keyTmp = privateKeyPath + '.restore';
-        SigningIdentityRecovery.writeFile(keyTmp, backup.privateKeyPem);
-        fileIo.renameSync(keyTmp, privateKeyPath);
-      }
-      if (!localRefresh) await client.rememberSigningIdentity(account, backup);
-      return undefined;
-    }
-    const objectId = String(cert['certObjectId'] ?? '');
-    if (objectId.length === 0) throw new Error(I18n.t('AGC 未提供已有证书的下载位置'));
-    const url = await agc.certificateUrl(objectId);
-    const bytes = await agc.download(url);
-    const keyTmp = dir + '/identity.pem.restore';
-    const certTmp = dir + '/identity.cer.restore';
-    const identity = new LocalSigningIdentity();
-    identity.accountId = account.userId;
-    identity.certId = backup.certId;
-    identity.privateKeyPath = dir + '/identity.pem';
-    identity.certificatePath = dir + '/identity.cer';
-    identity.certName = String(cert['certName'] ?? '');
-    identity.certExpiry = SigningIdentityRecovery.expirySeconds(cert['expireTime']);
-    try {
-      SigningIdentityRecovery.writeFile(keyTmp, backup.privateKeyPem);
-      SigningIdentityRecovery.writeFile(certTmp, bytes);
-      if (!keyMatchesCertificate(keyTmp, certTmp)) {
-        throw new Error(I18n.t('备份私钥与 AGC 证书不匹配；本机身份未改动'));
-      }
-      fileIo.renameSync(keyTmp, identity.privateKeyPath);
-      fileIo.renameSync(certTmp, identity.certificatePath);
-      const store = await preferences.getPreferences(context, INDEX_NAME);
-      await store.put('identity', JSON.stringify(identity));
-      await store.flush();
-      SigningIdentityRecovery.notifyChanged();
-      if (!localRefresh) await client.rememberSigningIdentity(account, backup);
-      return identity;
-    } finally {
-      if (fileIo.accessSync(keyTmp)) fileIo.unlinkSync(keyTmp);
-      if (fileIo.accessSync(certTmp)) fileIo.unlinkSync(certTmp);
-    }
+    const row = (await agc.certificates()).find((item: Record<string, Object>) =>
+      String(item['id'] ?? '') === previous.certId && Number(item['certType'] ?? 0) === 1);
+    if (!row) return undefined;
+    const expiry = SigningIdentityRecovery.expirySeconds(row['expireTime']);
+    if (expiry > 0 && expiry <= Date.now() / 1000) return undefined;
+    const objectId = String(row['certObjectId'] ?? '');
+    if (!objectId) throw new Error('AGC 未提供已有证书的下载位置');
+    const bytes = await agc.download(await agc.certificateUrl(objectId));
+    return SigningIdentityRecovery.switchTo(context, account, previous, previous.certId,
+      bytes, String(row['certName'] ?? ''), expiry);
   }
 
-  // A same-bundle ArkTS update retains the Flutter filesDir. Keep its source
-  // files untouched and accept the key only after AGC confirms the recorded
-  // certificate belongs to the currently signed-in account.
-  private static async migrateLegacy(context: common.UIAbilityContext,
-    account: DeveloperAccount): Promise<LocalSigningIdentity | undefined> {
-    const configPath = context.filesDir + '/sign_material.json';
-    if (!fileIo.accessSync(configPath)) return undefined;
-    try {
-      const row = JSON.parse(fileIo.readTextSync(configPath)) as Record<string, Object>;
-      const certId = String(row['certId'] ?? '');
-      const oldKey = String(row['keystoreFile'] ?? '');
-      const oldCert = String(row['certPath'] ?? '');
-      const base = context.filesDir + '/';
-      if (!/^\d{1,64}$/.test(certId) || !oldKey.startsWith(base) ||
-        !oldCert.startsWith(base) || !fileIo.accessSync(oldKey) ||
-        !fileIo.accessSync(oldCert) || !keyMatchesCertificate(oldKey, oldCert)) {
-        return undefined;
-      }
-      const agc = new AgcClient(account);
-      const cert = (await agc.certificates()).find((item: Record<string, Object>) =>
-        String(item['id'] ?? '') === certId && Number(item['certType'] ?? 0) === 1);
-      if (!cert) return undefined;
-      const expire = Number(cert['expireTime'] ?? 0);
-      const expirySeconds = expire > 100000000000 ? Math.floor(expire / 1000) : expire;
-      if (expirySeconds > 0 && expirySeconds <= Date.now() / 1000) return undefined;
-      const objectId = String(cert['certObjectId'] ?? '');
-      if (objectId.length === 0) return undefined;
-      const bytes = await agc.download(await agc.certificateUrl(objectId));
-      const dir = SigningIdentityRecovery.materialDir(context);
-      const keyTmp = dir + '/identity.pem.legacy';
-      const certTmp = dir + '/identity.cer.legacy';
-      try {
-        SigningIdentityRecovery.writeFile(keyTmp, fileIo.readTextSync(oldKey));
-        SigningIdentityRecovery.writeFile(certTmp, bytes);
-        if (!keyMatchesCertificate(keyTmp, certTmp)) return undefined;
-        const identity = new LocalSigningIdentity();
-        identity.accountId = account.userId;
-        identity.certId = certId;
-        identity.privateKeyPath = dir + '/identity.pem';
-        identity.certificatePath = dir + '/identity.cer';
-        identity.certName = String(cert['certName'] ?? '');
-        identity.certExpiry = SigningIdentityRecovery.expirySeconds(cert['expireTime']);
-        fileIo.renameSync(keyTmp, identity.privateKeyPath);
-        fileIo.renameSync(certTmp, identity.certificatePath);
-        const store = await preferences.getPreferences(context, INDEX_NAME);
-        await store.put('identity', JSON.stringify(identity));
-        await store.flush();
-        SigningIdentityRecovery.notifyChanged();
-        return identity;
-      } finally {
-        if (fileIo.accessSync(keyTmp)) fileIo.unlinkSync(keyTmp);
-        if (fileIo.accessSync(certTmp)) fileIo.unlinkSync(certTmp);
-      }
-    } catch (_) {
-      return undefined;
-    }
-  }
 }

@@ -267,7 +267,7 @@ export class DevEcoLogin {
           exchangePending = true;
           const account = await DevEcoLogin.authorizeCallback(form, site);
           if (!done) {
-            messageText = I18n.t('登录成功，请返回轻启·安装器');
+            messageText = I18n.t('登录成功，请返回 HAP调测安装器');
             resolveLogin(account);
             done = true;
             clearTimeout(timer);

@@ -76,6 +76,18 @@ export class BackgroundInstallTask {
     });
   }
 
+  static dispose(): void {
+    if (BackgroundInstallTask.observing) {
+      try { backgroundTaskManager.off('continuousTaskCancel', BackgroundInstallTask.onCancelled); } catch (_) {}
+      BackgroundInstallTask.observing = false;
+    }
+    BackgroundInstallTask.owners.clear();
+    const context = BackgroundInstallTask.context;
+    BackgroundInstallTask.release('').finally(() => {
+      if (BackgroundInstallTask.context === context && !BackgroundInstallTask.observing) BackgroundInstallTask.context = undefined;
+    });
+  }
+
   static onForeground(): void {
     // 若系统曾取消长时任务，仅在用户回到应用且仍有真实工作时重新申请。
     BackgroundInstallTask.serialize(() => BackgroundInstallTask.startIfNeeded());

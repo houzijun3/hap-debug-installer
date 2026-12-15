@@ -724,8 +724,6 @@ dependencies = [
 [[package]]
 name = "num-bigint-dig"
 version = "0.8.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e661dda6640fad38e827a6d4a310ff4763082116fe217f279885c97f511bb0b7"
 dependencies = [
  "lazy_static",
  "libm",
@@ -1000,6 +998,7 @@ version = "0.1.0"
 dependencies = [
  "hapsigner",
  "memmap2",
+ "num-bigint-dig",
  "p256",
  "p384",
  "qingqi-hdc-transport",

@@ -61,7 +61,7 @@ test('a deleted or restarted task cannot be resurrected while system proof is be
  assert.equal(await f.Recovery.reconcile(f.store),0);assert.equal(f.saved.length,0);
 });
 
-test('process startup settles self tasks before the queue pump, independently of page-owned recovery',async()=>{
+test('process startup settles self tasks without replaying the installation queue',async()=>{
  const f=fixture();f.rows=[f.job()];let executions=0;
  const {InstallCoordinator}=loadEts('jobs/InstallCoordinator',{
   './RecoveryPlanner':{retryDelayMs:()=>0},'./SelfInstallRecovery':{SelfInstallRecovery:f.Recovery},

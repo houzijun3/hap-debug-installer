@@ -1,0 +1,132 @@
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const {loadEts} = require('./load_ets.cjs');
+const jobs = loadEts('jobs/InstallJob');
+function storage() { const values = new Map(); return {get:k=>values.get(k),setOrCreate:(k,v)=>values.set(k,v)}; }
+const {RenewalPolicy,RenewalProof}=loadEts('installer/RenewalPolicy');
+function proof() { return Object.assign(new RenewalProof(),{enabled:true,account:'a',currentAccount:'a',version:7,installedVersion:7,installedAt:100,currentInstalledAt:100,fingerprint:'A'.repeat(64),currentFingerprint:'A'.repeat(64),expiresAt:1800000000+7*86400}); }
+test('automatic renewal requires exact build/account/receipt and verified seven-day deadline',()=>{
+ const p=proof();assert.equal(RenewalPolicy.reason(p,1800000000),'');
+ for(const change of [{enabled:false},{account:'b'},{installedVersion:8},{currentInstalledAt:101},{currentFingerprint:'B'.repeat(64)},{expiresAt:0},{expiresAt:Infinity},{expiresAt:NaN},{expiresAt:1800000000+7*86400+1},{retryAfter:1800000001}])
+  assert.notEqual(RenewalPolicy.reason(Object.assign(proof(),change),1800000000),'',JSON.stringify(change));
+ assert.equal(RenewalPolicy.reason(Object.assign(proof(),{expiresAt:1799999999}),1800000000),'','expiry does not authorize destructive recovery');
+});
+test('file requests preserve each caller and drain all holds on ability destruction',async()=>{
+ const {InstallRequests:R,InstallResponse}=loadEts('installer/InstallRequests',{}, {AppStorage:storage()});
+ const out=[];R.configure(async(a,b)=>out.push([a.callerCode,a.requestId,b.status]));
+ R.receive({uri:'file://one',parameters:{'ohos.extra.param.key.callerRequestCode':'17',requestId:'one'}});
+ R.receive({parameters:{'ability.params.stream':['file://two'],'ohos.extra.param.key.callerRequestCode':18,requestId:'two'}});
+ assert.equal(R.current().uri,'file://one');const result=new InstallResponse();result.status='installed';
+ await R.finish(R.current().id,result);assert.equal(R.current().uri,'file://two');
+ await R.finish(R.current().id,new InstallResponse());assert.deepEqual(out,[['17','one','installed'],['18','two','cancelled']]);
+ R.receive({uri:'file://three'});assert.equal(R.dispose().length,1);assert.equal(R.pending(),false);
+});
+function historyFixture() {
+ const f={files:new Map(),prefs:new Map(),pruned:[],copied:[],badCopy:false,full:false};const context={filesDir:'/sandbox'};
+ const digest=b=>crypto.createHash('sha256').update(b).digest('hex');
+ const io={accessSync:p=>f.files.has(p),mkdirSync:p=>f.files.set(p,''),statSync:p=>({size:Buffer.byteLength(f.files.get(p)||'')}),
+  copyFile:async(a,b)=>{if(f.full)throw Error('no space');f.copied.push([a,b]);f.files.set(b,f.badCopy?'corrupt':f.files.get(a));},
+  renameSync:(a,b)=>{f.files.set(b,f.files.get(a));f.files.delete(a);},unlinkSync:p=>f.files.delete(p)};
+ const {InstallationHistory:H,InstallationRecord}=loadEts('installer/InstallationHistory',{
+  '@kit.ArkData':{preferences:{getPreferences:async()=>({get:async(k,v)=>f.prefs.get(k)??v,put:async(k,v)=>f.prefs.set(k,v),flush:async()=>{}})}},
+  '@kit.CoreFileKit':{fileIo:io,hash:{hash:async p=>{if(!f.files.has(p))throw Error('missing');return digest(f.files.get(p));}}},
+  '../jobs/InstallJob':jobs,'../jobs/JobStore':{JobStore:{open:async()=>({pruneCompleted:async(_c,id)=>{f.pruned.push(id);f.files.delete(f.job.cachePath);}})}},
+  '../jobs/InstalledSigningExpiry':{InstalledSigningExpiry:{read:async()=>1900000000}},
+  '../jobs/StorageBudget':{StorageBudget:{require:async()=>{if(f.full)throw Error('no space');}}},
+  '../jobs/LocalBundles':{LocalBundles:{isSelfBundle:b=>b==='io.github.houzijun3.hapdebuginstaller'}},
+  '../data/AccountService':{AccountService:{current:async()=>({userId:'u',teamId:'t'})}}
+ },{AppStorage:storage()});
+ f.H=H;f.context=context;f.record=()=>new InstallationRecord();
+ f.job=Object.assign(new jobs.InstallJob(),{id:'local:one',bundleName:'com.example.app',assetName:'Example.hap',versionCode:7,versionName:'1.0',stage:jobs.InstallStage.INSTALLED,cachePath:'/sandbox/install-jobs/original.hap',expectedSha256:digest('original'),installedUpdateTime:100,installedFingerprint:'A'.repeat(64)});
+ f.files.set(f.job.cachePath,'original');return f;
+}
+test('keep original archives and checksums bytes before job cleanup, then detects tampering',async()=>{
+ const f=historyFixture();const row=await f.H.installed(f.context,f.job,true);
+ assert.equal(row.autoRenew,true);assert.equal(f.files.get(row.originalPath),'original');assert.deepEqual(f.pruned,[f.job.id]);
+ assert.equal(await f.H.validOriginal(f.context,row),true);f.files.set(row.originalPath,'tampered');assert.equal(await f.H.validOriginal(f.context,row),false);
+});
+test('complete without retention preserves history; installer itself always keeps original',async()=>{
+ const f=historyFixture();const row=await f.H.installed(f.context,f.job,false);assert.equal(row.originalPath,'');assert.equal(row.autoRenew,false);assert.equal(row.events.length,1);
+ const g=historyFixture();g.job.bundleName='io.github.houzijun3.hapdebuginstaller';assert.ok((await g.H.installed(g.context,g.job,false)).originalPath);
+});
+for(const mode of ['badCopy','full'])test('failed archive never prunes the only original: '+mode,async()=>{
+ const f=historyFixture();f[mode]=true;await assert.rejects(f.H.installed(f.context,f.job,true));assert.equal(f.files.get(f.job.cachePath),'original');assert.equal(f.pruned.length,0);assert.equal((await f.H.list(f.context)).length,0);
+});
+test('manual renewal respects disabled automation and removing original preserves history',async()=>{
+ const f=historyFixture();let row=await f.H.installed(f.context,f.job,true);row.autoRenew=false;await f.H.update(f.context,row);
+ f.files.set(f.job.cachePath,'original');f.job.renewalRequestedAt=1;f.job.installedUpdateTime=200;
+ row=await f.H.installed(f.context,f.job,true);assert.equal(row.autoRenew,false);assert.equal(row.events.length,2);
+ await f.H.forgetOriginal(f.context,row.bundleName);row=(await f.H.list(f.context))[0];assert.equal(row.events.length,2);assert.equal(row.originalPath,'');assert.equal(row.autoRenew,false);
+});
+test('a pending receipt prevents deleting its original',async()=>{
+ const f=historyFixture();const row=await f.H.installed(f.context,f.job,true);row.pendingJobId='pending';await f.H.update(f.context,row);await assert.rejects(f.H.forgetOriginal(f.context,row.bundleName),/等待/);assert.equal(await f.H.validOriginal(f.context,row),true);
+});
+function renewalFixture() {
+ const f={account:{userId:'u',teamId:'t'},rows:[],calls:[],pending:new Map(),interactive:false};
+ const account=JSON.stringify(['u','t']);const self='io.github.houzijun3.hapdebuginstaller';
+ f.make=(bundle)=>({bundleName:bundle,account,autoRenew:true,sha256:'a'.repeat(64),originalPath:'/sandbox/'+bundle+'.hap',versionCode:7,installedAt:100,fingerprint:'A'.repeat(64),expiresAt:Date.now()/1000+86400,retryAfter:0,pendingJobId:''});
+ class Bridge{async connected(){return true;}async installedSigningIdentity(b){if(f.preflight)await f.preflight();return f.actual||{versionCode:7,updateTime:100,fingerprint:'A'.repeat(64)};}}
+ const store={get:async id=>f.pending.get(id),save:async job=>{f.pending.set(job.id,job);}};
+ const {RenewalService:R}=loadEts('installer/RenewalService',{
+  '@kit.CoreFileKit':{fileUri:{getUriFromPath:x=>x}},'./RenewalPolicy':{RenewalPolicy,RenewalProof},
+  './InstallationHistory':{InstallationHistory:{list:async()=>f.rows,update:async(_c,r)=>{const i=f.rows.findIndex(x=>x.bundleName===r.bundleName);f.rows[i]=r;},validOriginal:async()=>!f.corrupt,installed:async(_c,j)=>{f.calls.push('saved:'+j.bundleName);}}},
+  './InstallRequests':{InstallRequests:{pending:()=>f.interactive}},'./SelfRenewal':{SelfRenewal:{BUNDLE:self}},
+  '../data/AccountService':{AccountService:{current:async()=>f.account}},
+  '../jobs/JobStore':{JobStore:{open:async()=>store}},'../jobs/SelfInstallRecovery':{SelfInstallRecovery:{reconcile:async()=>{}}},
+  '../jobs/BackgroundInstallTask':{BackgroundInstallTask:{acquire:async()=>{},release:async()=>{}}},
+  '../jobs/HdcDeviceBridge':{HdcDeviceBridge:Bridge},'../jobs/InstallJob':jobs,
+  '../jobs/LocalImport':{LocalImport:{previewsFromUri:async(_c,path)=>{const r=f.rows.find(x=>x.originalPath===path);return [{...r,cachePath:path}];},
+   commitPreview:async(_c,_s,p)=>({...p,id:p.bundleName,stage:jobs.InstallStage.QUEUED}),discardPreview(){}}},
+  '../jobs/InstallCoordinator':{InstallCoordinator:{recovered:async()=>{},run:async(_c,id)=>{f.calls.push(id);if(f.onInstall)await f.onInstall(id);return {...f.pending.get(id),stage:jobs.InstallStage.INSTALLED};}}}
+ });f.R=R;f.self=self;return f;
+}
+test('renewal processes other apps first and itself last',async()=>{const f=renewalFixture();f.rows=[f.make(f.self),f.make('com.a.app'),f.make('com.b.app')];await f.R.run({});assert.deepEqual(f.calls.filter(x=>!x.startsWith('saved:')),['com.a.app','com.b.app',f.self]);});
+test('interactive invocation during preflight pauses automatic submission',async()=>{const f=renewalFixture();f.rows=[f.make('com.a.app')];f.preflight=async()=>{f.interactive=true;};await f.R.run({});assert.equal(f.calls.length,0);});
+test('account change and user invocation stop subsequent automatic renewals',async()=>{
+ for(const mode of ['account','interactive']){const f=renewalFixture();f.rows=[f.make('com.a.app'),f.make('com.b.app')];f.onInstall=async()=>{if(mode==='account')f.account={userId:'other',teamId:'t'};else f.interactive=true;};await f.R.run({});assert.deepEqual(f.calls.filter(x=>!x.startsWith('saved:')),['com.a.app']);}
+});
+test('external version or timestamp change cannot authorize old-package renewal',async()=>{
+ for(const state of [{versionCode:8,updateTime:100,fingerprint:'A'.repeat(64)},{versionCode:7,updateTime:200,fingerprint:'A'.repeat(64)}]){const f=renewalFixture();f.rows=[f.make('com.a.app')];f.actual=state;await f.R.run({});assert.equal(f.calls.length,0);await assert.rejects(f.R.run({},'com.a.app'),/已保留/);}
+});
+test('corrupt retained originals pause automation without install calls',async()=>{const f=renewalFixture();f.rows=[f.make('com.a.app')];f.corrupt=true;await f.R.run({});assert.equal(f.calls.length,0);assert.equal(f.rows[0].autoRenew,false);});
+test('completed pending submission reconciles without resubmitting',async()=>{const f=renewalFixture();const r=f.make('com.a.app');r.pendingJobId='pending';f.rows=[r];f.actual={versionCode:7,updateTime:200,fingerprint:r.fingerprint};f.pending.set('pending',{bundleName:r.bundleName,versionCode:7,expectedSha256:r.sha256,renewalRequestedAt:1,installedUpdateTime:200,installedFingerprint:r.fingerprint,stage:jobs.InstallStage.INSTALLED});await f.R.run({});assert.deepEqual(f.calls,['saved:com.a.app']);});
+function nativeRuntime() {
+ const {JobFailure,JobSkip}=loadEts('jobs/JobRunner',{'./InstallJob':jobs});
+ const f={installs:0,uninstalls:0,state:{versionCode:7,updateTime:100,fingerprint:'A'.repeat(64),appIdentifier:'same'}};
+ const bridge={connected:async()=>true,installedVersion:async()=>7,installedSigningIdentity:async()=>f.state,install:async()=>{f.installs++;throw Error('signature rejected: code: 9568264');},uninstall:async()=>{f.uninstalls++;throw Error('forbidden');}};
+ const {NativeJobRuntime:N}=loadEts('jobs/NativeJobRuntime',{
+  '../data/AccountService':{AccountService:{current:async()=>({userId:'u'})}},
+  './InstallJob':jobs,'./JobRunner':{JobFailure,JobSkip},'./JobCancellation':{JobCancellation:{assertActive(){}}},
+  './InstalledAppRegistry':{InstalledSigningIdentity:class{}},'./InstallTaskState':{InstallTaskState:{installProgress(){}}},
+  './LocalBundles':{LocalBundles:{isSelfBundle:()=>false,liveInstalledVersion:()=>7,isKnown:()=>true}},
+  '../data/AgcProfile':{AgcProfile:{signingFingerprint:async()=>f.candidate||'B'.repeat(64),appIdentifier:()=>f.identifier||'other'}}
+ },{setTimeout,clearTimeout});
+ f.runtime=new N({filesDir:'/sandbox'},{save:async()=>{}},{userId:'u'},bridge);
+ f.job=Object.assign(new jobs.InstallJob(),{bundleName:'com.example.app',versionCode:7,profilePath:'/sandbox/p',reinstallRequired:true,sourceUrl:'local',signedPath:'/sandbox/signed.hap'});return f;
+}
+test('signature incompatibility remains blocked even with a legacy data-loss approval',async()=>{
+ const f=nativeRuntime();f.job.allowDataLoss=true;await assert.rejects(f.runtime.assertCompatibleUpdate(f.job),/原应用已保留/);assert.equal(f.installs,0);assert.equal(f.uninstalls,0);assert.equal(f.job.allowDataLoss,false);
+});
+test('same-app identity or matching certificate permits only compatible overwrite',async()=>{for(const mode of ['certificate','app']){const f=nativeRuntime();if(mode==='certificate')f.candidate='A'.repeat(64);else f.identifier='same';await f.runtime.assertCompatibleUpdate(f.job);assert.equal(f.uninstalls,0);}});
+test('system signature rejection is never retried or converted into uninstall',async()=>{
+ const f=nativeRuntime();await assert.rejects(f.runtime.installWithRecovery(f.job,f.job.signedPath,()=>{}),/signature/);assert.equal(f.installs,1);assert.equal(f.uninstalls,0);
+});
+
+test('an interrupted renewal cannot replace a subsequent external installation', async () => {
+  for (const stage of [jobs.InstallStage.INSTALLING, jobs.InstallStage.INSTALLED]) {
+    const f = renewalFixture(), row = f.make('com.a.app');
+    row.pendingJobId = 'pending'; f.rows = [row];
+    f.actual = {versionCode:7, updateTime:300, fingerprint:row.fingerprint};
+    f.pending.set('pending',{bundleName:row.bundleName, versionCode:7, expectedSha256:row.sha256,
+      renewalRequestedAt:1, installedUpdateTime:200, installedFingerprint:row.fingerprint, stage});
+    await f.R.run({});
+    await assert.rejects(f.R.run({}, row.bundleName), /已保留/);
+    assert.deepEqual(f.calls, []);
+  }
+});
+test('an account switch during preparation stops even the first pending install', async () => {
+  const f=renewalFixture(); f.rows=[f.make('com.a.app')];
+  f.preflight=async()=>{f.account={userId:'other',teamId:'t'};};
+  await f.R.run({}); assert.deepEqual(f.calls, []);
+});

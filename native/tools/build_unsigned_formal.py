@@ -1,78 +1,53 @@
-"""Build a formal-bundle unsigned HAP for device-side signing.
-
-The source app identity is restored even when hvigor fails. This produces a
-download artifact, not an installable HAP. A side-loading tool must sign it for
-the user's device; preserving old app data requires a compatible signing identity.
-"""
-
+"""Build or verify a local unsigned HAP without changing its product identity."""
 import argparse
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
-from verify_unsigned_hap import verify_unsigned
-from verify_release_hap import verify_release
+import zipfile
 
+from verify_release_hap import verify_release
+from verify_unsigned_hap import verify_unsigned
 
 ROOT = Path(__file__).resolve().parents[1]
-APP = ROOT / 'AppScope/app.json5'
-OUTPUT = ROOT / 'entry/build/default/outputs/default/entry-default-unsigned.hap'
-HVIGOR = Path('/Applications/DevEco-Studio.app/Contents/tools/hvigor/bin/hvigorw')
-PREVIEW_BUNDLE = 'com.tonghongxiang.hapstore.nativepreview'
-FORMAL_BUNDLE = 'com.tonghongxiang.hapstore'
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--version-code', type=int)
-    parser.add_argument('--version-name')
-    parser.add_argument('--build-mode', choices=('release', 'debug'), default='release',
-                        help='Release omits packaged source maps; debug is for local diagnosis')
+    parser.add_argument('--verify-existing', action='store_true')
     args = parser.parse_args()
-    original = APP.read_text()
-    document = json.loads(original)
-    app = document['app']
-    if app['bundleName'] != PREVIEW_BUNDLE:
-        raise ValueError('Checked-in app identity is not the preview bundle')
-    app['bundleName'] = FORMAL_BUNDLE
-    if args.version_code is not None:
-        if args.version_code <= 0:
-            raise ValueError('version-code must be positive')
-        app['versionCode'] = args.version_code
-    if args.version_name is not None:
-        if not args.version_name or len(args.version_name) > 64:
-            raise ValueError('version-name is invalid')
-        app['versionName'] = args.version_name
-    environment = dict(os.environ)
-    environment.setdefault('DEVECO_SDK_HOME', '/Applications/DevEco-Studio.app/Contents/sdk')
-    environment.setdefault('JAVA_HOME',
-                           '/Applications/DevEco-Studio.app/Contents/jbr/Contents/Home')
-    node = '/Applications/DevEco-Studio.app/Contents/tools/node/bin'
-    environment['PATH'] = node + os.pathsep + environment.get('PATH', '')
-    try:
-        APP.write_text(json.dumps(document, ensure_ascii=False, indent=2) + '\n')
-        # Hvigor may cache the native task without seeing sibling Rust sources.
-        # A release must reach Ninja/Cargo even after a Rust-only change.
-        subprocess.run([str(HVIGOR), 'clean', '--no-daemon'], cwd=ROOT,
-                       env=environment, check=True)
-        subprocess.run([str(HVIGOR), 'assembleHap', '-p', 'product=default',
-                        '-p', 'buildMode=' + args.build_mode, '--no-daemon'], cwd=ROOT,
-                       env=environment, check=True)
-        if not OUTPUT.is_file():
-            raise FileNotFoundError(OUTPUT)
-        checked = verify_unsigned(OUTPUT)
-        print('Verified unsigned outer/embedded packages:', len(checked))
-        release_check = verify_release(OUTPUT) if args.build_mode == 'release' else None
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        staging = args.output.with_suffix(args.output.suffix + '.tmp')
-        shutil.copyfile(OUTPUT, staging)
-        staging.replace(args.output)
-        if release_check is not None:
-            print('Verified unobfuscated release and native exports')
-    finally:
-        APP.write_text(original)
+    app = json.loads((ROOT / 'AppScope/app.json5').read_text(encoding='utf-8'))['app']
+    if app['bundleName'] != 'io.github.houzijun3.hapdebuginstaller':
+        raise ValueError('Unexpected bundle')
+    if not args.verify_existing:
+        tools = Path(os.environ['DEVECO_STUDIO_HOME']) / 'tools'
+        node = tools / 'node' / ('node.exe' if os.name == 'nt' else 'node')
+        subprocess.run([node, tools / 'hvigor/bin/hvigorw.js', 'assembleHap', '-p', 'product=default',
+                        '-p', 'buildMode=release', '--no-daemon'], cwd=ROOT, check=True)
+    hap = ROOT / 'entry/build/default/outputs/default/entry-default-unsigned.hap'
+    verify_unsigned(hap)
+    result = verify_release(hap)
+    with zipfile.ZipFile(hap) as archive:
+        manifest = json.loads(archive.read('module.json'))
+        if any(manifest['app'][key] != app[key] for key in ('bundleName', 'versionName', 'versionCode')):
+            raise ValueError('Release identity mismatch')
+        module = manifest['module']
+        if {a['name'] for a in module['abilities']} != {'EntryAbility', 'InstallAbility'}:
+            raise ValueError('Unexpected abilities')
+        if {a['name'] for a in module['requestPermissions']} != {'ohos.permission.' + name for name in
+                ('INTERNET','GET_NETWORK_INFO','KEEP_BACKGROUND_RUNNING','GET_BUNDLE_INFO')}:
+            raise ValueError('Unexpected permissions')
+        if any(name.lower().endswith(('.p12','.pem','.p7b','.key','.crt','.cer','.jks','.pfx','.env'))
+               for name in archive.namelist()):
+            raise ValueError('Private configuration in HAP')
+    out = ROOT.parent / 'dist' / app['versionName']
+    out.mkdir(exist_ok=True, parents=True)
+    name = 'hap-debug-installer-' + app['versionName'] + '-unsigned.hap'
+    shutil.copyfile(hap, out / name)
+    (out / 'SHA256SUMS').write_bytes((result['sha256'] + '  ' + name + '\n').encode())
+    shutil.copyfile(ROOT.parent / 'USAGE.md', out / 'USAGE.md')
+    print(out, result)
 
 
 if __name__ == '__main__':

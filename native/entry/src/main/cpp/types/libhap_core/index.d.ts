@@ -17,6 +17,7 @@ export const keyMatchesCertificate: (privateKeyPath: string, certificatePath: st
 export const certificateFingerprint: (certificatePath: string) => string;
 /** Build a P-256 PKCS#10 CSR from the same PKCS#8 PEM used for HAP signing. */
 export const generateCsr: (privateKeyPem: string) => string;
+/** Cryptographically verifies a signed p7b or a HAP and its embedded matching Profile. */
 export const readSignedProfile: (profilePath: string) => string;
 export const profileMatchesCertificate: (profilePath: string, certificatePath: string) => boolean;
 export const verifyHap: (path: string) => Promise<void>;

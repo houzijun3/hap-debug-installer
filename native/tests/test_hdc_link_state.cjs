@@ -86,7 +86,7 @@ test('a system wireless toggle discovers the new local daemon and verifies its i
   assert.equal(f.fixed.port, 45678);
 });
 
-test('discovery is bounded to fixed-port recovery and rejects invalid native results', async () => {
+test('local recovery rejects invalid discovered ports with or without fixed settings', async () => {
   for (const discovered of ['', '65536', '22', 'other:54321', '54321extra']) {
     const f = fixture(['[Fail] offline', new Error('connection refused'), discovered],
       45678, { enabled: true, port: 45678 });
@@ -98,7 +98,7 @@ test('discovery is bounded to fixed-port recovery and rejects invalid native res
   const off = fixture(['[Fail] offline', new Error('connection refused')],
     45678, { enabled: false, port: 45678 });
   assert.equal(await off.bridge.connected(), false);
-  assert.equal(off.calls.some(row => row[0] === 18), false);
+  assert.equal(off.calls.filter(row => row[0] === 18).length, 1);
 });
 
 test('daemon restart and a lost setting receipt still verify and commit the new port', async () => {
@@ -151,76 +151,15 @@ test('a previously valid HDC link is probed again before installation', async ()
   assert.equal(f.Bridge.deviceLinked(), true);
   assert.equal(await f.bridge.connected(), false);
   assert.equal(f.Bridge.deviceLinked(), false);
-  assert.deepEqual(f.calls.map(row => row[0]), [2, 2]);
+  assert.deepEqual(f.calls.map(row => row[0]), [2, 2, 18]);
 });
 
-const removedBundle = 'com.example.uninstalltest';
-const listEnd = '__QINGQI_BUNDLE_LIST_END__\n';
-const removedList = 'ID: 100:\ncom.tonghongxiang.hapstore\n' + listEnd;
-const presentList = 'ID: 100:\n' + removedBundle + '\n' + listEnd;
-
-test('system uninstall success is returned without losing the receipt', async () => {
-  const f = fixture([UDID, 'uninstall bundle successfully.']);
-  await f.bridge.uninstall(removedBundle);
-  assert.deepEqual(f.calls.map(row => row[0]), [2, 7]);
-  assert.equal(f.Bridge.busy(), false);
-});
-
-test('lost uninstall receipt is reconciled against a complete system inventory', async () => {
-  const f = fixture([UDID, new Error('HDC command: peer closed'), removedList]);
-  await f.bridge.uninstall(removedBundle);
-  assert.deepEqual(f.calls.map(row => row[0]), [2, 7, 6]);
-});
-
-test('a slow uninstall waits for disappearance without submitting removal twice', async () => {
-  const f = fixture([UDID, '', presentList, presentList, removedList]);
-  await f.bridge.uninstall(removedBundle);
-  assert.deepEqual(f.calls.map(row => row[0]), [2, 7, 6, 6, 6]);
-});
-
-test('truncated and offline inventories never falsely confirm uninstall', async () => {
-  for (const response of [removedList.replace(listEnd, ''), '[Fail] offline',
-    new Error('connection reset')]) {
-    const f = fixture([UDID, new Error('peer closed'), response]);
-    await assert.rejects(() => f.bridge.uninstall(removedBundle), /暂时无法确认卸载结果/);
-    assert.deepEqual(f.calls.map(row => row[0]), [2, 7, 6]);
-    assert.equal(f.Bridge.busy(), false);
+test('destructive bridge operations are absent from the installer', () => {
+  const f = fixture([]);
+  for (const name of ['uninstall', 'stageInstall', 'installStaged', 'installSelfAfterUninstall']) {
+    assert.equal(typeof f.bridge[name], 'undefined', name);
   }
-});
-
-test('a real system rejection with the app still installed remains a failure', async () => {
-  const f = fixture([UDID, 'error: failed to uninstall bundle. code: 123', presentList]);
-  await assert.rejects(() => f.bridge.uninstall(removedBundle), /code: 123/);
-  assert.deepEqual(f.calls.map(row => row[0]), [2, 7, 6]);
-});
-
-test('uninstalling an already absent app is idempotent after a complete inventory', async () => {
-  const f = fixture([UDID, 'error: bundle not found', removedList]);
-  await f.bridge.uninstall(removedBundle);
-});
-
-test('unconfirmed removal is bounded and cannot clear a still installed app', async () => {
-  const f = fixture([UDID, '', ...Array(6).fill(presentList)]);
-  await assert.rejects(() => f.bridge.uninstall(removedBundle), /设备上仍安装着该应用/);
-  assert.equal(f.calls.filter(row => row[0] === 7).length, 1);
-  assert.equal(f.calls.filter(row => row[0] === 6).length, 6);
-  assert.equal(f.Bridge.busy(), false);
-});
-
-test('idle background disconnect cannot interrupt uninstall confirmation', async () => {
-  let resolve;
-  const pending = new Promise(yes => { resolve = yes; });
-  const f = fixture([UDID, '', pending]);
-  const removal = f.bridge.uninstall(removedBundle);
-  await new Promise(done => setImmediate(done));
-  assert.equal(f.Bridge.busy(), true);
-  // releaseWhenIdle normally waits for the command queue; a separate direct
-  // busy check also protects the gaps between confirmation polls.
-  const release = f.Bridge.releaseWhenIdle(() => true);
-  resolve(removedList);
-  await removal;
-  assert.equal(await release, false);
-  assert.equal(f.calls.some(row => row[0] === 'disconnect'), false);
+  assert.equal(f.calls.length, 0);
 });
 
 test('a failed UDID query does not become a false positive link', async () => {
@@ -241,7 +180,7 @@ test('automatic reconnect tries the saved port once and then waits for a new por
   const f = fixture(['[Fail] disconnected', '[Fail] port closed', '[Fail] disconnected'], 5555);
   assert.equal(await f.bridge.connected(), false);
   assert.equal(f.Bridge.deviceLinked(), false);
-  assert.deepEqual(f.calls.map(row => row[0]), [2, 23, 16, 2]);
+  assert.deepEqual(f.calls.map(row => row[0]), [2, 23, 16, 2, 18]);
 });
 
 test('requesting a live UDID uses one verified probe rather than probing twice', async () => {
@@ -273,10 +212,10 @@ test('concurrent silent and install link checks share a single verified probe', 
   resolve(UDID); assert.deepEqual(await Promise.all([one, two]), [true, true]);
 });
 
-test('silent restoration without a saved port does not query or pair a device', async () => {
+test('silent restoration without a saved port probes only this phone and discovers its daemon', async () => {
   const f = fixture([], 0);
   assert.equal(await f.bridge.restoreSavedLink(() => true), false);
-  assert.equal(f.calls.length, 0);
+  assert.deepEqual(f.calls.map(row => row[0]), [2, 18]);
 });
 
 test('automatic fallback queued behind a manual connection preserves the newly verified port', async () => {

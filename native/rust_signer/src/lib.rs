@@ -29,9 +29,6 @@ const WORKER_PATH: &str = "resources/rawfile/quietstart-worker.hap";
 const WORKER_MANIFEST_PATH: &str = "resources/rawfile/quietstart-worker.json";
 // The receiving QuietStart app itself rejects a larger embedded worker.
 const WORKER_LIMIT: u64 = 16 * 1024 * 1024;
-const SELF_UPDATE_HAP: &str = "/data/local/tmp/qingqi-self-update.hap";
-const SELF_UPDATE_SCRIPT: &str = "/data/local/tmp/qingqi-self-update.sh";
-const SELF_UPDATE_LOG: &str = "/data/local/tmp/qingqi-self-update.log";
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -304,6 +301,15 @@ pub extern "C" fn qingqi_generate_csr(
 
 fn inspect_profile(path_ptr: *const c_char) -> Result<Vec<u8>, String> {
     let path = path(path_ptr)?;
+    if Path::new(&path).extension().is_some_and(|extension| extension == "hap") {
+        let verified = verified_hap(Path::new(&path))?;
+        verify_profile_signer(&verified)?;
+        let profile = verified.profile.ok_or("installed HAP has no device profile")?;
+        let content = ProfileVerifier::verify(&profile)
+            .map_err(|error| format!("installed profile verification: {error}"))?.content;
+        std::str::from_utf8(&content).map_err(|_| "installed profile is not UTF-8")?;
+        return Ok(content);
+    }
     let bytes = fs::read(path).map_err(|_| "cannot read signed profile")?;
     if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
         return Err("signed profile size is invalid".into());
@@ -941,7 +947,7 @@ fn sign(
         .sign_file(source, &pending.0)
         .map_err(|error| format!("HAP signing: {error}"))?;
     verify_installable_hap(&pending.0)?;
-    let signed = fs::File::open(&pending.0).map_err(|_| "cannot reopen signed HAP")?;
+    let signed = fs::OpenOptions::new().write(true).open(&pending.0).map_err(|_| "cannot reopen signed HAP")?;
     signed.sync_all().map_err(|_| "cannot sync signed HAP")?;
     fs::rename(&pending.0, destination).map_err(|_| "cannot commit signed HAP")?;
     Ok(())
@@ -1054,77 +1060,6 @@ fn stage_app_remote(port: u16, input: &Path) -> Result<(String, Vec<String>), St
     Ok((folder, paths))
 }
 
-// Stage every replacement before touching the installed application. Tickets
-// contain generated remote paths only and cannot name arbitrary device files.
-fn staged_ticket(folder: &str, files: &[String]) -> String {
-    serde_json::json!({"folder": folder, "files": files}).to_string()
-}
-
-fn parse_staged_ticket(text: &str) -> Result<(String, Vec<String>), String> {
-    let value: serde_json::Value = serde_json::from_str(text).map_err(|_| "invalid staging ticket")?;
-    let folder = value["folder"].as_str().ok_or("missing staging folder")?;
-    let suffix = folder.strip_prefix("/data/local/tmp/qingqi-app-")
-        .or_else(|| folder.strip_prefix("/data/local/tmp/qingqi-install-"))
-        .ok_or("staging folder is outside installation workspace")?;
-    let parts: Vec<_> = suffix.split('-').collect();
-    if parts.len() != 2 || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
-        return Err("invalid staging folder".into());
-    }
-    let rows = value["files"].as_array().ok_or("missing staged modules")?;
-    if rows.is_empty() || rows.len() > 32 { return Err("invalid staged module count".into()); }
-    let mut files = Vec::new();
-    for (index, row) in rows.iter().enumerate() {
-        let file = row.as_str().ok_or("invalid staged module")?;
-        // A staged module is either a `.hap` or a shared `.hsp`; the index must
-        // still match the ticket so a file cannot be substituted for another.
-        let accepted = ["hap", "hsp"].iter().any(|kind| file == &format!("{folder}/module-{index}.{kind}"));
-        if !accepted { return Err("invalid staged module path".into()); }
-        files.push(file.to_owned());
-    }
-    Ok((folder.to_owned(), files))
-}
-
-fn replacement_command(bundle: &str, files: &[String]) -> Result<String, String> {
-    validate_bundle_name(bundle)?;
-    // A single remote shell keeps installation adjacent to successful uninstall.
-    // No package bytes are transferred after the destructive operation starts.
-    if files.is_empty() { return Err("no staged modules".into()); }
-    let checks = files.iter().map(|file| format!("test -s {file}")).collect::<Vec<_>>().join(" && ");
-    Ok(format!("'{checks} && bm uninstall -n {bundle} && bm install -p {}'", files.join(" ")))
-}
-
-fn stage_replacement(port: u16, input: &Path) -> Result<String, String> {
-    if input.extension().and_then(|s| s.to_str()) == Some("app") {
-        let (folder, files) = stage_app_remote(port, input)?;
-        return Ok(staged_ticket(&folder, &files));
-    }
-    verify_installable_hap(input)?;
-    let folder = format!("/data/local/tmp/qingqi-install-{}-{}", std::process::id(), NEXT_TEMP.fetch_add(1, Ordering::Relaxed));
-    let file = format!("{folder}/module-0.hap");
-    remote_command(port, &["shell".into(), "mkdir".into(), "-p".into(), folder.clone()], 15)?;
-    let result = (|| {
-        let output = remote_command(port, &["file".into(), "send".into(), input.to_string_lossy().into(), file.clone()], 300)?;
-        if output.contains("[Fail]") || !output.contains("FileTransfer finish") {
-            return Err(format!("replacement package transfer did not finish: {output}"));
-        }
-        let mut source = fs::File::open(input).map_err(|_| "cannot hash replacement package")?;
-        let mut digest = Sha256::new();
-        let mut block = [0u8; 64 * 1024];
-        loop {
-            let count = source.read(&mut block).map_err(|_| "cannot read replacement package")?;
-            if count == 0 { break; }
-            digest.update(&block[..count]);
-        }
-        let checksum = remote_command(port, &["shell".into(), "sha256sum".into(), file.clone()], 45)?;
-        if !checksum.to_ascii_lowercase().contains(&format!("{:x}", digest.finalize())) {
-            return Err("replacement package transfer checksum differs".into());
-        }
-        Ok(staged_ticket(&folder, &[file]))
-    })();
-    if result.is_err() { let _ = remote_command(port, &["shell".into(), "rm".into(), "-rf".into(), folder], 15); }
-    result
-}
-
 fn install_app_remote(port: u16, input: &Path) -> Result<String, String> {
     let (folder, modules) = stage_app_remote(port, input)?;
     qingqi_hdc_transport::report_install_progress(&input.to_string_lossy(), "installing", 0, 0);
@@ -1203,103 +1138,19 @@ pub extern "C" fn qingqi_hdc_command(
     let result = panic::catch_unwind(|| -> Result<String, String> {
         let root = path(key_root)?;
         let raw = if parameter.is_null() { String::new() } else { path(parameter)? };
-        if operation==25{if raw!="peers"{qingqi_hdc_transport::local_discover::cancel_local_discovery();}qingqi_hdc_transport::lan_scan::cancel_health();return Ok(String::new());}
-        // Start/poll/stop discovery outside the installer command lock. A
-        // bounded background search must not stall installation or dismissal.
-        if operation == 24 {
-            let endpoints:Vec<String>=serde_json::from_str(&raw).map_err(|_|"invalid heartbeat request")?;
-            let probes=qingqi_hdc_transport::lan_scan::probe_endpoints(endpoints).map_err(|e|e.to_string())?;
-            let samples:Vec<_>=probes.iter().map(|row|serde_json::json!({"endpoint":row.endpoint,"reachable":row.reachable,
-                "first_error":row.first_error,"retried":row.retried,"elapsed_ms":row.elapsed_ms})).collect();
-            let timestamp=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
-            // Bounded latest report only; no keys, UDID, auth messages or growing log history.
-            static HEALTH_LOG:std::sync::Mutex<Option<(std::time::Instant,String)>>=std::sync::Mutex::new(None);
-            let summary=probes.iter().map(|row|format!("{}:{}",row.endpoint,row.reachable)).collect::<Vec<_>>().join(",");
-            let write_log=if let Ok(mut previous)=HEALTH_LOG.lock(){
-                if previous.as_ref().is_some_and(|(at,old)|*old==summary&&at.elapsed()<Duration::from_secs(30)){false}
-                else{*previous=Some((std::time::Instant::now(),summary));true}
-            }else{false};
-            if write_log{let _=fs::write(Path::new(&root).join("hdc-peer-health.log"),serde_json::json!({"at":timestamp,"samples":samples}).to_string());}
-            let reachable:Vec<_>=probes.into_iter().filter_map(|row|row.reachable.then_some(row.endpoint)).collect();
-            return serde_json::to_string(&reachable).map_err(|e|e.to_string());
+        if operation == 25 {
+            qingqi_hdc_transport::local_discover::cancel_local_discovery();
+            return Ok(String::new());
         }
-        if operation == 21 && !raw.is_empty() {
-            let (action,detail)=raw.split_once(':').ok_or("invalid LAN discovery request")?;
-            let (id,hints)=detail.split_once('|').map(|(id,text)|(id,Some(text))).unwrap_or((detail,None));
-            let options:serde_json::Value=hints.map(|text|serde_json::from_str(text).map_err(|_|"invalid LAN discovery options")).transpose()?.unwrap_or(serde_json::Value::Null);
-            let hints:Vec<String>=if options.is_array(){serde_json::from_value(options.clone()).map_err(|_|"invalid LAN discovery hints")?}
-                else{serde_json::from_value(options.get("hints").cloned().unwrap_or(serde_json::json!([]))).map_err(|_|"invalid LAN discovery hints")?};
-            let budget=Duration::from_millis(options.get("budgetMs").and_then(|v|v.as_u64()).unwrap_or(30000).clamp(1,30000));
-            let deep=options.get("deep").and_then(|v|v.as_bool()).unwrap_or(true);
-            let allow_arp=options.get("allowArp").and_then(|v|v.as_bool()).unwrap_or(false);
-            let exact_port=options.get("port").map(|value|value.as_u64().filter(|port|(10000..=65535).contains(port)).map(|port|port as u16).ok_or("invalid manual port")).transpose()?;
-            let exact_host=options.get("host").map(|value|value.as_str().and_then(|host|host.parse::<std::net::Ipv4Addr>().ok()).filter(|ip|ip.is_private()).ok_or("invalid selected LAN address")).transpose()?;
-            if hints.len()>24 {return Err("too many LAN discovery hints".into());}
-            match action {
-                "start" => {
-                    let root=root.clone();let search_id=id.to_string();
-                    qingqi_hdc_transport::lan_scan::start_with_target_options(id,hints,budget,deep,exact_port,exact_host,move||{
-                        let mut arp=fs::read_to_string("/proc/net/arp").unwrap_or_default();
-                        if allow_arp&&arp.lines().count()<2 {
-                            let deadline=std::time::Instant::now()+Duration::from_millis(1500);
-                            let mut reason="local command busy".to_string();
-                            while std::time::Instant::now()<deadline &&
-                                qingqi_hdc_transport::lan_scan::snapshot(&search_id).is_ok_and(|s|s.searching) {
-                                if let Ok(_guard)=hdc_target::COMMAND_LOCK.try_lock() {
-                                    if !qingqi_hdc_transport::lan_scan::snapshot(&search_id).is_ok_and(|s|s.searching){break;}
-                                    let _scope=hdc_target::Scope::enter(None);
-                                    match qingqi_hdc_transport::start(Path::new(&root),port).and_then(|actual_port|
-                                        target_command(actual_port,&["shell".into(),"cat".into(),"/proc/net/arp".into()],Duration::from_millis(700))) {
-                                        Ok(table)=>{arp=table;reason=format!("rows={}",arp.lines().count());},
-                                        Err(error)=>{reason=error.to_string();},
-                                    }
-                                    if arp.lines().count()>1 {break;}
-                                }
-                                std::thread::sleep(Duration::from_millis(100));
-                            }
-                            let _=fs::write(Path::new(&root).join("hdc-lan-arp.log"),reason);
-                        }
-                        arp
-                    }).map_err(|e|e.to_string())?;
-                },
-                "stop" => qingqi_hdc_transport::lan_scan::stop(id),
-                "poll" => {},
-                _ => return Err("invalid LAN discovery action".into()),
-            }
-            let row=qingqi_hdc_transport::lan_scan::snapshot(id).map_err(|e|e.to_string())?;
-            if action!="poll"||!row.searching {let _=fs::write(Path::new(&root).join("hdc-lan-discovery.log"),format!("id={id}; searching={}; checked={}; total={}; devices={:?}; error={}; {}\n",row.searching,row.checked,row.total,row.devices,row.error,format!("first_peer_ms={:?}; first_device_ms={:?}; {}",row.first_peer_ms,row.first_found_ms,row.diagnostic)));}
-            return serde_json::to_string(&serde_json::json!({"devices":row.devices,"peers":row.peers,"searching":row.searching,
-                "checked":row.checked,"covered":row.covered,"complete":row.complete,"total":row.total,"error":row.error})).map_err(|e|e.to_string());
-        }
-        if operation==19 {qingqi_hdc_transport::lan_scan::quiesce();}
-        let scoped = if operation == 19 { Some(hdc_target::request(&raw)?) } else { None };
-        let peer_lock = scoped.as_ref().map(|row| hdc_target::peer_lock(&row.target)).transpose()?;
-        let command_lock = peer_lock.as_deref().unwrap_or(&hdc_target::COMMAND_LOCK);
-        let _lock = command_lock.lock().map_err(|_| "HDC command lock poisoned")?;
-        let operation = scoped.as_ref().map(|row| row.operation).unwrap_or(operation);
-        let argument = scoped.as_ref().map(|row| row.parameter.clone()).unwrap_or(raw);
-        let _scope = hdc_target::Scope::enter(scoped.as_ref().map(|row|row.target.clone()));
-        let operation_argument = argument.clone();
+        if matches!(operation, 19..=22 | 24) { return Err("Only this device is supported".into()); }
+        let _lock = hdc_target::COMMAND_LOCK.lock().map_err(|_| "HDC command lock poisoned")?;
+        let argument = raw;
         if operation == 23 {
             let dropped=match hdc_target::local() {
                 Some(target)=>qingqi_hdc_transport::disconnect_target(&target),
                 None=>Ok(0),
             }.map_err(|e|format!("local disconnect: {e}"))?;
             return Ok(dropped.to_string());
-        }
-        if operation == 21 {
-            return qingqi_hdc_transport::discover_lan_devices()
-                .map_err(|e|format!("LAN discovery: {e}"))
-                .and_then(|devices|serde_json::to_string(&devices).map_err(|e|e.to_string()));
-        }
-        if operation == 20 {
-            if let Ok(ip)=argument.parse::<std::net::Ipv4Addr>() {
-                if ip.is_private() {
-                    if let Some(port)=qingqi_hdc_transport::lan_scan::known_port(ip) {return Ok(port.to_string());}
-                }
-            }
-            return qingqi_hdc_transport::discover_lan_port(&argument)
-                .map(|port|port.map(|value|value.to_string()).unwrap_or_default()).map_err(|e|format!("LAN port discovery: {e}"));
         }
         if operation == 18 {
             let started = std::time::Instant::now();
@@ -1315,16 +1166,13 @@ pub extern "C" fn qingqi_hdc_command(
         let args = match operation {
             0 => vec!["list".into(), "targets".into()],
             1 | 16 => {
-                if scoped.is_some() { hdc_target::private_endpoint(&argument)?; }
-                else if !argument.starts_with("127.0.0.1:") &&
-                    !argument.starts_with("localhost:") {
+                let (host, port_text) = argument.split_once(':').ok_or("HDC target has no port")?;
+                if !matches!(host, "127.0.0.1" | "localhost") {
                     return Err("HDC target must be this device".into());
                 }
-                let port_text = argument.rsplit_once(':').map(|(_, port)| port)
-                    .ok_or("HDC target has no port")?;
                 let target_port: u16 = port_text.parse().map_err(|_| "invalid HDC target port")?;
                 if target_port < 1024 { return Err("invalid HDC target port".into()); }
-                if scoped.is_none() { hdc_target::remember_local(&argument); }
+                hdc_target::remember_local(&argument);
                 vec!["tconn".into(), argument]
             }
             22 => vec!["shell".into(), "param".into(), "get".into(), "const.product.devicetype".into()],
@@ -1347,33 +1195,7 @@ pub extern "C" fn qingqi_hdc_command(
             }
             // 只返回已安装包名，不包含版本；版本仍须查询在清单中的目标包。
             6 => bundle_list_command(false),
-            7 => {
-                validate_bundle_name(&argument)?;
-                // bm waits for the actual result. The legacy AppUninstall
-                // forwarder closes idle channels after two seconds, even while
-                // a slow device is still removing the application.
-                vec!["shell".into(), "bm".into(), "uninstall".into(), "-n".into(), argument]
-            }
-            8 => {
-                let sandbox = fs::canonicalize(&root).map_err(|error| error.to_string())?;
-                let package = fs::canonicalize(&argument).map_err(|error| error.to_string())?;
-                if !package.starts_with(&sandbox) || !(argument.ends_with(".hap") || argument.ends_with(".app")) ||
-                    argument.contains('"') || argument.contains('\n') || argument.contains(' ') {
-                    return Err("self-update HAP path is invalid".into());
-                }
-                vec!["file".into(), "send".into(), argument, SELF_UPDATE_HAP.into()]
-            }
-            9 => vec!["shell".into(), "sh".into(), "-c".into(),
-                format!("'nohup sh {SELF_UPDATE_SCRIPT} >{SELF_UPDATE_LOG} 2>&1 </dev/null &'")],
-            10 => {
-                let sandbox = fs::canonicalize(&root).map_err(|e| e.to_string())?;
-                let package = fs::canonicalize(&argument).map_err(|e| e.to_string())?;
-                if !package.starts_with(sandbox) || !(argument.ends_with(".hap") || argument.ends_with(".app")) {
-                    return Err("replacement package is outside application sandbox".into());
-                }
-                Vec::new()
-            }
-            11 | 12 => { parse_staged_ticket(&argument)?; Vec::new() }
+            7..=12 => return Err("destructive installation is disabled; existing application and data are preserved".into()),
             // Debug provisioning includes release builds installed with a debug profile.
             13 => bundle_list_command(true),
             14 => {
@@ -1414,123 +1236,12 @@ pub extern "C" fn qingqi_hdc_command(
         // start() 返回实际监听端口：首选端口被别的程序占用时它会换一个空闲的
         let actual_port = qingqi_hdc_transport::start(Path::new(&root), port)
             .map_err(|error| format!("HDC server: {error}"))?;
-        if let Some(row) = &scoped {
-            if operation != 1 && operation != 16 {
-                let linked = qingqi_hdc_transport::command(actual_port, &["tconn".into(), row.target.clone()], Duration::from_secs(4))
-                    .map_err(|e|format!("target reconnect: {e}"))?;
-                if linked.contains("[Fail]") && !linked.to_lowercase().contains("already") { return Err(linked); }
-                if !row.udid.is_empty() {
-                    let actual = remote_command(actual_port, &["shell".into(),"bm".into(),"get".into(),"--udid".into()],8)?;
-                    let identity=actual.split(|c:char|!c.is_ascii_hexdigit())
-                        .find(|value|(40..=128).contains(&value.len()))
-                        .ok_or_else(||format!("target device identity unavailable: {actual}"))?;
-                    if !identity.eq_ignore_ascii_case(&row.udid) {
-                        return Err("target device identity changed; installation stopped".into());
-                    }
-                    if operation == 2 { return Ok(actual); }
-                }
-            }
-        }
-        if operation == 10 { return stage_replacement(actual_port, Path::new(&operation_argument)); }
-        if operation == 22 {
-            let kind=remote_command(actual_port,&args,8)?;
-            // During first trust, the daemon reports E000003 before the user
-            // has decided. Return immediately instead of repeating three more
-            // denied shell queries and packaging the boilerplate as metadata.
-            if kind.is_empty(){return Err("device metadata not ready".into());}
-            if kind.contains("[E000003]")||kind.contains("[Fail]")||kind.to_ascii_lowercase().contains("unauthorized"){
-                return Err(kind);
-            }
-            let name=remote_command(actual_port,&["shell".into(),"param".into(),"get".into(),"const.product.name".into()],8)?;
-            let udid=remote_command(actual_port,&["shell".into(),"bm".into(),"get".into(),"--udid".into()],8)?;
-            // Optional product model: unavailable art metadata cannot reject an authenticated device.
-            let model=remote_command(actual_port,&["shell".into(),"param".into(),"get".into(),"const.product.model".into()],2).unwrap_or_default();
-            let _=fs::write(Path::new(&root).join("hdc-peer-metadata.log"),format!("kind={kind:?}; name={name:?}; udid={udid:?}\n"));
-            return serde_json::to_string(&serde_json::json!({"kind":kind.trim(),"name":name.trim(),"udid":udid.trim(),"model":model.trim()})).map_err(|e|e.to_string());
-        }
-        if operation == 11 || operation == 12 {
-            let (folder, modules) = parse_staged_ticket(&operation_argument)?;
-            if operation == 12 {
-                return remote_command(actual_port, &["shell".into(), "rm".into(), "-rf".into(), folder], 15);
-            }
-            let ticket: serde_json::Value = serde_json::from_str(&operation_argument).map_err(|_| "invalid staging ticket")?;
-            let bundle = ticket["bundleName"].as_str().ok_or("missing replacement bundle")?;
-            return remote_command(actual_port, &["shell".into(), "sh".into(), "-c".into(), replacement_command(bundle, &modules)?], 300);
-        }
         if operation == 4 && args[2].ends_with(".app") {
             return install_app_remote(actual_port, Path::new(&args[2]));
         }
-        if operation == 8 && args[2].ends_with(".app") {
-            let (folder, modules) = stage_app_remote(actual_port, Path::new(&args[2]))?;
-            let script = format!("#!/system/bin/sh\nsleep 2\nbm uninstall -n com.tonghongxiang.hapstore\nbm install -p {}\nstatus=$?\nif [ $status -eq 0 ]; then rm -rf {folder}; rm -f {SELF_UPDATE_SCRIPT}; fi\nexit $status\n", modules.join(" "));
-            let local_script = format!("{root}/qingqi-self-update.sh");
-            fs::write(&local_script, &script).map_err(|e| e.to_string())?;
-            let result = (|| {
-                let sent = remote_command(actual_port, &["file".into(), "send".into(), local_script, SELF_UPDATE_SCRIPT.into()], 30)?;
-                if sent.contains("[Fail]") || !sent.contains("FileTransfer finish") { return Err("APP self-update script transfer failed".into()); }
-                let checksum = remote_command(actual_port, &["shell".into(), "sha256sum".into(), SELF_UPDATE_SCRIPT.into()], 15)?;
-                if !checksum.to_ascii_lowercase().contains(&format!("{:x}", Sha256::digest(script.as_bytes()))) {
-                    return Err("APP self-update script checksum differs".into());
-                }
-                Ok("self-update staged and verified".into())
-            })();
-            if result.is_err() { let _ = remote_command(actual_port, &["shell".into(), "rm".into(), "-rf".into(), folder], 15); }
-            return result;
-        }
-        if operation == 8 {
-            let mut local = fs::File::open(&args[2])
-                .map_err(|error| format!("cannot read self-update HAP: {error}"))?;
-            let mut digest = Sha256::new();
-            let mut block = [0u8; 64 * 1024];
-            loop {
-                let count = local.read(&mut block).map_err(|error| error.to_string())?;
-                if count == 0 { break; }
-                digest.update(&block[..count]);
-            }
-            let expected = format!("{:x}", digest.finalize());
-            let send = |args: &[String]| -> Result<String, String> {
-                let output = target_command(actual_port, args,
-                    Duration::from_secs(300)).map_err(|error| format!("HDC transfer: {error}"))?;
-                if output.contains("[Fail]") || !output.contains("FileTransfer finish") {
-                    return Err(format!("HDC file transfer did not finish: {output}"));
-                }
-                Ok(output)
-            };
-            send(&args)?;
-            let script = format!(
-                "#!/system/bin/sh\n\
-                 sleep 2\n\
-                 bm uninstall -n com.tonghongxiang.hapstore\n\
-                 bm install -p {SELF_UPDATE_HAP}\n\
-                 status=$?\n\
-                 if [ $status -eq 0 ]; then rm -f {SELF_UPDATE_HAP} {SELF_UPDATE_SCRIPT}; fi\n\
-                 exit $status\n");
-            let local_script = format!("{root}/qingqi-self-update.sh");
-            fs::write(&local_script, &script).map_err(|error| error.to_string())?;
-            send(&["file".into(), "send".into(), local_script, SELF_UPDATE_SCRIPT.into()])?;
-            let script_checksum = target_command(actual_port,
-                &["shell".into(), "sha256sum".into(), SELF_UPDATE_SCRIPT.into()],
-                Duration::from_secs(15)).map_err(|error| format!("remote script checksum: {error}"))?;
-            let script_expected = format!("{:x}", Sha256::digest(script.as_bytes()));
-            if !script_checksum.to_ascii_lowercase().contains(&script_expected) {
-                return Err("staged self-update script checksum does not match".into());
-            }
-            let checksum = target_command(actual_port,
-                &["shell".into(), "sha256sum".into(), SELF_UPDATE_HAP.into()],
-                Duration::from_secs(45)).map_err(|error| format!("remote checksum: {error}"))?;
-            if !checksum.to_ascii_lowercase().contains(&expected) {
-                return Err("staged self-update HAP checksum does not match".into());
-            }
-            return Ok("self-update staged and verified".into());
-        }
         target_command(actual_port, &args,
             Duration::from_secs(if operation == 4 { 300 }
-                else if operation == 7 { 90 }
-                else if operation == 9 { 15 }
-                // A first remote trust dialog may wait up to 60 seconds in
-                // the daemon handshake. Do not time out its channel at 15s
-                // and start a competing auth session just before approval.
-                else if operation == 1 { if scoped.is_some() { 75 } else { 15 } }
+                else if operation == 1 { 15 }
                 else if operation == 16 { 4 }
                 else if operation == 15 || operation == 17 { 8 }
                 else if operation == 2 { 8 }
@@ -1540,9 +1251,6 @@ pub extern "C" fn qingqi_hdc_command(
     let text = match result {
         Ok(Ok(text)) => text,
         Ok(Err(error)) => {
-            if operation==19 {
-                if let Ok(root)=path(key_root) {let _=fs::write(Path::new(&root).join("hdc-peer-error.log"),&error);}
-            }
             write_error(error_buffer, error_capacity, &error); return 1;
         }
         Err(_) => {
@@ -1573,6 +1281,16 @@ fn fixed_debug_port(text: &str) -> Result<u16, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bigint_signed_and_unsigned_128_bit_boundaries() {
+        use num_bigint_dig::{BigInt, BigUint};
+        let min = BigInt::from(i128::MIN);
+        let max = BigUint::from(u128::MAX);
+        assert_eq!(min.to_string(), i128::MIN.to_string());
+        assert_eq!(max.to_string(), u128::MAX.to_string());
+        assert_eq!(-min * 2u32, BigInt::from(max + 1u32));
+    }
+
     use super::{quietstart_worker, repack_quietstart, zip_entry, PendingOutput, NEXT_TEMP,
         WORKER_MANIFEST_PATH, WORKER_PATH};
     use sha2::{Digest, Sha256};
@@ -1688,6 +1406,10 @@ mod tests {
             fs::write(&input,bytes).unwrap();
             let from=CString::new(input.to_str().unwrap()).unwrap();let to=CString::new(output.to_str().unwrap()).unwrap();
             super::sign(from.as_ptr(),to.as_ptr(),key_arg.as_ptr(),cert_arg.as_ptr(),profile_arg.as_ptr()).unwrap();
+            if name == "single.hap" {
+                assert_eq!(super::inspect_profile(to.as_ptr()).unwrap(), content);
+                assert!(super::inspect_profile(from.as_ptr()).is_err());
+            }
             if name.ends_with(".app") {
                 super::verify_app(&output,&output).unwrap();
                 let mut archive=ZipArchive::new(fs::File::open(&output).unwrap()).unwrap();
@@ -2121,47 +1843,4 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-}
-
-#[cfg(test)]
-mod staging_tests {
-    use super::*;
-    #[test]
-    fn staging_ticket_only_accepts_generated_workspace_paths() {
-        let folder = "/data/local/tmp/qingqi-install-123-1";
-        let files = vec![format!("{folder}/module-0.hap")];
-        let ticket = staged_ticket(folder, &files);
-        assert_eq!(parse_staged_ticket(&ticket).unwrap(), (folder.into(), files.clone()));
-        for bad in ["/data/local/tmp/qingqi-install-../1", "/data/local/tmp/other-123-1", "/data/local/tmp/qingqi-install-123-1;rm"] {
-            assert!(parse_staged_ticket(&staged_ticket(bad, &files)).is_err());
-        }
-        assert!(parse_staged_ticket(&staged_ticket(folder, &["/data/local/tmp/other.hap".into()])).is_err());
-        // A valid APP ticket mixes slots by index. Slot order is not a secret:
-        // the ticket is generated here and every file is checksum-bound after
-        // transfer, so only the folder and the slot shape need validating.
-        let mixed = vec![format!("{folder}/module-0.hap"), format!("{folder}/module-1.hsp")];
-        assert_eq!(parse_staged_ticket(&staged_ticket(folder, &mixed)).unwrap(), (folder.into(), mixed.clone()));
-        assert!(parse_staged_ticket(&staged_ticket(folder, &[format!("{folder}/module-0.hspx")])).is_err());
-        assert!(parse_staged_ticket(&staged_ticket(folder, &[format!("{folder}/module-1.hap")])).is_err());
-    }
-
-    #[test]
-    fn app_ticket_accepts_both_hap_and_hsp_slots_in_order() {
-        let folder = "/data/local/tmp/qingqi-app-123-1";
-        let files = vec![format!("{folder}/module-0.hap"), format!("{folder}/module-1.hsp")];
-        assert_eq!(parse_staged_ticket(&staged_ticket(folder, &files)).unwrap(), (folder.into(), files.clone()));
-        let command = replacement_command("com.example.app", &files).unwrap();
-        assert!(command.contains(&files[0]), "the entry module must be installed");
-        assert!(command.contains(&files[1]), "the bundled runtime must be installed too");
-    }
-
-    #[test]
-    fn replacement_installs_only_after_successful_uninstall() {
-        let cmd = replacement_command("com.example.app", &["/data/local/tmp/qingqi-install-123-1/module-0.hap".into()]).unwrap();
-        assert!(cmd.starts_with("'test -s "));
-        assert!(cmd.contains(" && bm uninstall -n "));
-        assert!(cmd.contains(" && bm install -p "));
-        assert!(!cmd.contains("file send"));
-        assert!(replacement_command("com.example.app;rm", &[]).is_err());
-    }
 }

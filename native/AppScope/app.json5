@@ -1,9 +1,9 @@
 {
   "app": {
-    "bundleName": "com.tonghongxiang.hapstore.nativepreview",
-    "vendor": "tonghongxiang",
-    "versionCode": 2026112117,
-    "versionName": "0.4.68",
+    "bundleName": "io.github.houzijun3.hapdebuginstaller",
+    "vendor": "houzijun3",
+    "versionCode": 10000,
+    "versionName": "0.1.0",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }

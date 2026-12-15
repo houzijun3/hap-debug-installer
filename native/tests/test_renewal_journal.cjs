@@ -42,6 +42,7 @@ function fixture(t, legacy) {
   };
   const jobs = load('InstallJob');
   const { JobStore } = load('JobStore', {
+    '../data/I18n': {I18n: {t: text => text}},
     './InstallPreflight':require('./load_ets.cjs').publicConsentModule('./InstallPreflight'),
     './InstallJob': jobs, './RecoveryPlanner': load('RecoveryPlanner', { './InstallJob': jobs }),
     '@kit.ArkData': { relationalStore: { getRdbStore: async () => adapter, SecurityLevel: { S1: 1 } } },

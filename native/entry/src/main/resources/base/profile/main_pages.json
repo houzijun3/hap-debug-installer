@@ -1,14 +1,6 @@
 {
   "src": [
     "pages/Index",
-    "pages/Detail",
-    "pages/InstalledDetail",
-    "pages/PackageTools",
-    "pages/LocalInstall",
-    "pages/Settings",
-    "pages/Downloads",
-    "pages/InstalledApplications",
-    "pages/AppGalleryGrab",
-    "pages/PublishedAppConfig"
+    "pages/Installer"
   ]
 }

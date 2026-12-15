@@ -1,3 +1,5 @@
+import { InstallationHistory } from '../installer/InstallationHistory';
+import { AccountService } from '../data/AccountService';
 import { ClassifiedFailure } from '../data/ServiceFailure';
 import { isMissingCertificate } from '../data/CertificateRejection';
 import { StorageBudget } from './StorageBudget';
@@ -10,9 +12,7 @@ import { fileIo, hash } from '@kit.CoreFileKit';
 import { hasSigningBlock, signHap, verifyHap } from 'libhap_core.so';
 import { AgcProfile, ProfileRefreshOptions } from '../data/AgcProfile';
 import { DeveloperAccount } from '../data/DeveloperAccount';
-import { StoreClient } from '../data/StoreClient';
 import { LocalSigningIdentity, SigningIdentityRecovery } from '../data/SigningIdentity';
-import { CloudBackupConsent } from '../data/CloudBackupConsent';
 import { PrivacyConsent } from '../data/PrivacyConsent';
 import { AssetDownload } from './AssetDownload';
 import { FailureKind, InstallJob, InstallStage, RecoveryEvidence } from './InstallJob';
@@ -41,12 +41,7 @@ export interface NativeDeviceBridge {
   installedSigningIdentity(bundleName: string): Promise<InstalledSigningIdentity | undefined>;
   install(signedHapPath: string,
     onProgress?: (phase: string, sent: number, total: number) => void): Promise<void>;
-  uninstall(bundleName: string): Promise<void>;
-  stageInstall(path: string, onProgress?: (phase: string, sent: number, total: number) => void): Promise<string>;
-  installStaged(ticket: string, bundleName: string,
-    onProgress?: (phase: string, sent: number, total: number) => void): Promise<void>;
   discardStaged(ticket: string): Promise<boolean>;
-  installSelfAfterUninstall(signedHapPath: string): Promise<void>;
 }
 
 export class NativeJobRuntime implements JobRuntime {
@@ -482,10 +477,6 @@ export class NativeJobRuntime implements JobRuntime {
   }
 
   private assertRenewalTarget(job: InstallJob, installed: InstalledSigningIdentity | undefined): void {
-    // A confirmed replacement can be resumed if uninstall succeeded but installation was interrupted.
-    if (!installed && job.allowDataLoss && job.approvedInstalledVersion === job.versionCode &&
-      job.renewalInstallBaseline > 0 && (job.approvedInstalledFingerprint.length === 64 ||
-        job.approvedInstalledAppIdentifier.length > 0)) return;
     if (!installed || installed.versionCode <= 0) {
       throw new JobFailure(FailureKind.INVALID_PACKAGE, I18n.t('本机未安装该应用，无法续签，请使用普通签装'));
     }
@@ -524,14 +515,13 @@ export class NativeJobRuntime implements JobRuntime {
         candidateFingerprint === installed.fingerprint;
       const sameApp = installed.appIdentifier.length > 0 &&
         candidateIdentifier.length > 0 && candidateIdentifier === installed.appIdentifier;
-      const approved = job.allowDataLoss && InstallPreflight.approved(job,installed);
-      if (!sameCertificate && !sameApp && !approved) {
+      if (!sameCertificate && !sameApp) {
         InstallPreflight.wait(job,'signature',installed);
         if (job.allowDataLoss) { job.allowDataLoss = false; await this.store.save(job); }
         if (job.renewalRequestedAt > 0) throw new JobFailure(FailureKind.CONFIRMATION,
-          I18n.t('当前签名身份无法保留数据续签。继续会卸载重装，清除该应用的缓存、设置和登录状态。'));
+          I18n.t('当前签名身份无法保留数据续签，原应用已保留。'));
         throw new JobFailure(FailureKind.CONFIRMATION,
-          I18n.t('未找到可保留数据的签名身份。卸载旧版再安装会清除该应用的缓存和登录状态。'));
+          I18n.t('未找到可保留数据的签名身份，原应用已保留。'));
       }
     }
   }
@@ -752,131 +742,36 @@ export class NativeJobRuntime implements JobRuntime {
       }
     }
     if ((job.stagedTicket ?? '').length > 0) {
-      if (!await this.device.discardStaged(job.stagedTicket)) {
-        throw new JobFailure(FailureKind.DEVICE, I18n.t('请连接无线调试，清理上次传输后继续安装'));
-      }
-      job.stagedTicket = '';
-      await this.store.save(job);
+      throw new JobFailure(FailureKind.CONFIRMATION, '旧版重装任务不再执行，原应用已保留');
     }
-    let replacing = false;
-    let staged = '';
     const path = this.usesOriginalInstaller(job) ? job.cachePath : job.signedPath;
     if (job.allowDataLoss) {
-      const installed = await this.device.installedSigningIdentity(job.bundleName);
-      if (installed !== undefined) {
-        const sameApprovedIdentity = InstallPreflight.approved(job,installed);
-        if (!sameApprovedIdentity) {
-          job.allowDataLoss = false;
-          await this.store.save(job);
-          throw new JobFailure(FailureKind.CONFIRMATION,
-            I18n.t('已安装应用的版本或签名身份发生变化，请重新确认是否清除数据'));
-        }
-        if (job.profilePath.length > 0) {
-          const sameCertificate = installed.fingerprint.length === 64 &&
-            await AgcProfile.signingFingerprint(job.profilePath) === installed.fingerprint;
-          const sameApp = installed.appIdentifier.length > 0 &&
-            AgcProfile.appIdentifier(job.profilePath) === installed.appIdentifier;
-          if (sameCertificate || sameApp) {
-            job.allowDataLoss = false;
-            await this.store.save(job);
-          }
-        }
-      } else if (await this.device.installedVersion(job.bundleName) > 0) {
-        throw new JobFailure(FailureKind.DEVICE,
-          I18n.t('无法核对已安装应用的签名身份，已暂停以避免误卸载'));
-      }
+      throw new JobFailure(FailureKind.CONFIRMATION, '无法保留数据覆盖安装，原应用已保留');
     }
-    if (job.allowDataLoss) {
-      JobCancellation.assertActive(job.id);
-      if ((this.device.isLocalDevice !== false && LocalBundles.isSelfBundle(job.bundleName))) {
-        // 卸载会结束本进程，预先把完整 HAP 放到设备临时目录并校验摘要，
-        // 再由与本进程分离的设备 shell 完成卸载和安装。应用数据会随卸载清除，
-        // 因而新进程没有旧任务日志，只能按设备实际版本重新建立状态。
-        if (!this.account) throw new JobFailure(FailureKind.ACCOUNT,
-          I18n.t('请先登录华为开发者账号，备份签名身份后再重装安装器'));
-        if (!await CloudBackupConsent.allowed(this.context, this.account)) {
-          throw new JobFailure(FailureKind.ACCOUNT,
-            I18n.t('卸载安装器会删除本机私钥。请在设置中明确启用云备份并完成备份后再继续；当前应用与材料已保留'));
-        }
-        const current = await SigningIdentityRecovery.load(this.context, this.account);
-        if (!current) throw new JobFailure(FailureKind.ACCOUNT,
-          I18n.t('本机签名身份不可用，已停止自更新以免丢失私钥'));
-        const backedUp = await new StoreClient(this.context).publishSigningIdentity(current.certId,
-          fileIo.readTextSync(current.privateKeyPath), this.account);
-        if (!backedUp || !await CloudBackupConsent.allowed(this.context, this.account)) {
-          throw new JobFailure(FailureKind.ACCOUNT, I18n.t('云备份已停用，已暂停自更新以保护本机私钥'));
-        }
-        JobCancellation.assertActive(job.id);
-        await this.device.installSelfAfterUninstall(path);
-        return;
-      }
-      if (await this.device.installedVersion(job.bundleName) > 0) {
-        JobCancellation.assertActive(job.id);
-        InstallTaskState.installProgress(job.id, 'transfer', 0, 0);
-        try {
-          staged = await this.device.stageInstall(path, (phase: string, sent: number, total: number): void =>
-            InstallTaskState.installProgress(job.id, phase, sent, total));
-        } catch (error) {
-          if (!await this.device.connected()) throw new JobFailure(FailureKind.DEVICE,
-            I18n.t('预传包时无线调试已断开，旧应用仍保留，重连后继续'));
-          throw error as Error;
-        }
-        job.stagedTicket = staged;
-        try {
-          await this.store.save(job);
-          JobCancellation.assertActive(job.id);
-          // Large transfers can take minutes; consent must still refer to the same installed app.
-          const current = await this.device.installedSigningIdentity(job.bundleName);
-          if (!current || !InstallPreflight.approved(job,current)) {
-            job.allowDataLoss = false;
-            await this.store.save(job);
-            throw new JobFailure(FailureKind.CONFIRMATION,
-              I18n.t('传输期间已安装应用发生变化，请重新确认是否清除数据'));
-          }
-          replacing = true;
-        } catch (error) {
-          if (await this.device.discardStaged(staged)) {
-            job.stagedTicket = '';
-            try { await this.store.save(job); } catch (_) {}
-          }
-          throw error as Error;
-        }
-      }
-    }
-    if (!replacing) JobCancellation.assertActive(job.id);
+    JobCancellation.assertActive(job.id);
     try {
       const progress = (phase: string, sent: number, total: number): void =>
         InstallTaskState.installProgress(job.id, phase, sent, total);
-      if (replacing) await this.device.installStaged(staged, job.bundleName, progress);
-      else await this.installWithRecovery(job, path, progress);
+      await this.installWithRecovery(job, path, progress);
       this.confirmedSubmission = job.id;
       InstallTaskState.installProgress(job.id, 'verifying', 0, 0);
     }
     catch (error) {
       PrivacyConsent.assertBusinessAllowed();
-      // 自更新可能先让 HDC 宿主断开，随后才把成功响应送回来。系统版本
-      // 已经是目标版本时直接让 JobRunner 完成，不再要求用户重新配对。
-      if (!job.reinstallRequired &&
-        (this.device.isLocalDevice !== false && LocalBundles.liveInstalledVersion(job.bundleName) === job.versionCode)) return;
       const reason = String(error);
       if (!job.allowDataLoss && /9568264/.test(reason)) {
         const installed=await this.device.installedSigningIdentity(job.bundleName);
         if(installed)InstallPreflight.wait(job,'signature',installed);
         if (job.renewalRequestedAt > 0) throw new JobFailure(FailureKind.CONFIRMATION,
-          I18n.t('系统拒绝保留数据续签。继续会卸载重装，清除该应用的缓存、设置和登录状态。'));
+          I18n.t('系统拒绝保留数据续签，原应用已保留。'));
         throw new JobFailure(FailureKind.CONFIRMATION,
-          I18n.t('系统拒绝覆盖安装：签名身份不一致。卸载旧版再安装会清除该应用的缓存和登录状态。'));
+          I18n.t('系统拒绝覆盖安装：签名身份不一致，原应用已保留。'));
       }
       if (!await this.device.connected()) {
         throw new JobFailure(FailureKind.DEVICE,
           I18n.t('无线调试已断开，安装结果尚未确认：') + String(error));
       }
       throw new Error(String(error));
-    } finally {
-      if (staged.length > 0 && await this.device.discardStaged(staged)) {
-        job.stagedTicket = '';
-        try { await this.store.save(job); } catch (_) {}
-      }
     }
   }
 
@@ -895,6 +790,21 @@ export class NativeJobRuntime implements JobRuntime {
     for (let attempt = 0; attempt < 2; attempt++) {
       JobCancellation.assertActive(job.id);
       try {
+        if (job.installTarget || this.device.isLocalDevice === false) throw new Error('仅允许安装到本机');
+        const account = await AccountService.current(this.context);
+        if (!this.account || !account || this.account.userId !== account.userId || this.account.teamId !== account.teamId) {
+          throw new JobFailure(FailureKind.ACCOUNT, '签名账号已变化，请重新确认安装');
+        }
+        if (job.renewalRequestedAt > 0) {
+          const row = (await InstallationHistory.list(this.context)).find(item => item.bundleName === job.bundleName);
+          const actual = await this.device.installedSigningIdentity(job.bundleName);
+          if (!row || row.pendingJobId !== job.id || row.account !== JSON.stringify([account.userId, account.teamId]) ||
+            row.sha256 !== job.expectedSha256 || !actual || actual.versionCode !== row.versionCode ||
+            !row.fingerprint || actual.fingerprint !== row.fingerprint || actual.updateTime !== row.installedAt) {
+            throw new JobFailure(FailureKind.CONFIRMATION, '安装记录已变化，原应用已保留');
+          }
+        }
+        JobCancellation.assertActive(job.id);
         await this.device.install(path, progress);
         return;
       } catch (error) {

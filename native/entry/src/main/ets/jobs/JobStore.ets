@@ -780,7 +780,7 @@ export class JobStore implements DownloadJournal {
   }
 
   /** Keep or clear successful originals by preference; retain installation/signing receipts. */
-  async pruneCompleted(context: common.UIAbilityContext): Promise<void> {
+  async pruneCompleted(context: common.UIAbilityContext, onlyId: string = ''): Promise<void> {
     let autoClean = false;
     try { autoClean = await DownloadPreferences.load(context); } catch (_) {}
     let enabledSince = 0;
@@ -788,6 +788,7 @@ export class JobStore implements DownloadJournal {
       try { enabledSince = await DownloadPreferences.enabledSince(context); } catch (_) {}
     }
     const jobs = (await this.listAll(true)).filter((job: InstallJob) =>
+      (!onlyId || job.id === onlyId) && (job.sourceUrl !== 'local' || onlyId === job.id) &&
       (job.stage === InstallStage.INSTALLED || job.stage === InstallStage.SKIPPED) &&
       (job.cachePath.length > 0 || job.signedPath.length > 0 || job.transferTaskId.length > 0 || (job.stagedTicket ?? '').length > 0) &&
       !JobStore.packageInUse(job.cachePath) && !JobStore.packageInUse(job.signedPath) &&

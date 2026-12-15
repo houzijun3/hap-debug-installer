@@ -92,35 +92,10 @@ export class InstallDeviceCompatibility {
   }
 
   /** Legacy callers can still await an immediate single-device prompt. Jobs use the decision chain. */
-  static async confirmPackage(job: InstallJob, types: string[], title: string): Promise<boolean> {
-    const current = InstallDeviceCompatibility.current(job);
-    const supported = InstallDeviceCompatibility.canonical(types);
-    if (DeviceSupportDisplay.matches(supported, current) !== false) return true;
-    const url = job.catalogSourceUrl || job.sourceUrl;
-    const containerDigest = (job.expectedSha256 ?? '').toLowerCase();
-    const packageDigest = (job.packageSourceSha256 ?? '').toLowerCase();
-    const selection = InstallDeviceCompatibility.selection(job.sourceUrl);
-    const fingerprint = InstallDeviceCompatibility.packageFingerprint(job, current, supported);
-    if (fingerprint && job.deviceCompatibilityFingerprint === fingerprint) return true;
-    const metadataFingerprint = InstallDeviceCompatibility.fingerprint(url, containerDigest, current, supported);
-    // A catalog ZIP approval names one archive member. Convert it to a real
-    // inner-package receipt only after the verified container and selection
-    // agree; direct packages must also have the same source/container digest.
-    if (fingerprint && metadataFingerprint && job.deviceCompatibilityFingerprint === metadataFingerprint &&
-      selection === InstallDeviceCompatibility.selection(url) &&
-      (selection !== '' || packageDigest === containerDigest)) {
-      job.deviceCompatibilityFingerprint = fingerprint;
-      return true;
+  static async confirmPackage(_job: InstallJob, types: string[], _title: string): Promise<boolean> {
+    if (DeviceSupportDisplay.matches(types, InstallDeviceCompatibility.current(_job)) === false) {
+      throw new Error('安装包未声明支持本机设备类型，无法安装');
     }
-    job.deviceCompatibilityFingerprint = '';
-    const accepted = await InstallDeviceCompatibility.request(
-      JSON.stringify(['verified-package', job.id, url, containerDigest, selection, packageDigest, current, supported]),
-      title.trim() || job.assetName || job.bundleName || I18n.t('此应用'), current, supported, '');
-    // A queued prompt cannot approve a package/device selection changed while
-    // another dialog was visible. The next manual attempt owns that decision.
-    if (!accepted || fingerprint !== InstallDeviceCompatibility.packageFingerprint(job,
-      InstallDeviceCompatibility.current(job), supported)) return false;
-    job.deviceCompatibilityFingerprint = fingerprint;
     return true;
   }
 

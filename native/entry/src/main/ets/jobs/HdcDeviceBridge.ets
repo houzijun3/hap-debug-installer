@@ -40,8 +40,9 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
 
   constructor(context: common.UIAbilityContext, target?: DeviceInstallTarget) {
     this.context = context;
-    this.target = target && target.key !== 'local' ? target : undefined;
-    this.isLocalDevice = this.target === undefined;
+    if (target && target.key !== 'local') throw new Error('仅支持本机无线调试');
+    this.target = undefined;
+    this.isLocalDevice = true;
   }
 
   private async command(operation: number, parameter: string = '',
@@ -58,7 +59,7 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
     const startedAt = Date.now();
     try {
       // A queued command must not begin after consent was withdrawn.
-      // Do not interrupt a command already committing an atomic uninstall/install.
+      // Do not interrupt a command already committing an installation.
       PrivacyConsent.assertBusinessAllowed();
       onStart?.();
       const output = this.target && operation !== 20 ? await hdcCommand(this.context.filesDir, 19, JSON.stringify({
@@ -137,7 +138,7 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
     return HdcDeviceBridge.linked;
   }
 
-  static setIdleHandler(handler: () => void): void { HdcDeviceBridge.idleHandler = handler; }
+  static setIdleHandler(handler: (() => void) | undefined): void { HdcDeviceBridge.idleHandler = handler; }
 
   static busy(): boolean {
     return HdcDeviceBridge.commands > 0 || HdcDeviceBridge.scans > 0 ||
@@ -153,7 +154,6 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
   async restoreSavedLink(allowed: () => boolean): Promise<boolean> {
     const port = await this.savedPort();
     const fixed = await this.fixedPortSettings();
-    if ((!Number.isInteger(port) || port < 1024 || port > 65535) && !fixed.enabled) return false;
     await HdcDeviceBridge.queue;
     if (!allowed() || HdcDeviceBridge.busy()) return false;
     return (await this.connectedUdid(allowed)).length>0;
@@ -340,7 +340,7 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
       if (port > 0 && (!fixed.enabled || fixed.port !== port) &&
         await this.connect(port, false, false, true)) return this.verifiedUdid;
       if(!allowed())return '';
-      if (fixed.enabled || fixed.resetPending) {
+      if (allowed()) {
         // The system switch replaces persist.hdc.port. Discover this phone's
         // current daemon before restoring the user's desired fixed port.
         let discovery = '';
@@ -668,84 +668,8 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
     return output;
   }
 
-  /** Upload and checksum every module before the user-approved uninstall. */
-  async stageInstall(path: string,
-    onProgress?: (phase: string, sent: number, total: number) => void): Promise<string> {
-    if (!path.startsWith(this.context.filesDir + '/') || !fileIo.accessSync(path)) {
-      throw new Error('更新包不在应用工作目录中');
-    }
-    if (!await this.connected()) throw new Error(I18n.t('无线调试已断开，尚未卸载旧版'));
-    return this.observedCommand(10, path, onProgress);
-  }
-
-  async installStaged(ticket: string, bundleName: string,
-    onProgress?: (phase: string, sent: number, total: number) => void): Promise<void> {
-    const descriptor = JSON.parse(ticket) as Record<string, Object>;
-    descriptor['bundleName'] = bundleName;
-    onProgress?.('installing', 0, 0);
-    const output = await this.command(11, JSON.stringify(descriptor));
-    if (output.includes('[Fail]') || /\berror\s*:|\bfailed\b|\bcode\s*:\s*[1-9]\d*/i.test(output)) {
-      throw new Error(output.trim() || I18n.t('设备未确认重装结果'));
-    }
-  }
-
-  async discardStaged(ticket: string): Promise<boolean> {
-    try {
-      // Cleanup never opens a connection prompt; an offline ticket remains in the journal.
-      if (!await this.connected()) return false;
-      const output = await this.command(12, ticket);
-      return !/\[Fail\]|\berror\s*:|\bfailed\b/i.test(output);
-    } catch (_) { return false; }
-  }
-
-  async uninstall(bundleName: string): Promise<void> {
-    if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(bundleName)) {
-      throw new Error(I18n.t('应用包名无效'));
-    }
-    // Keep background idle-disconnect from running between the uninstall and
-    // its read-only confirmation. Submit the destructive command only once.
-    HdcDeviceBridge.scans++;
-    try {
-      if (!await this.connected()) throw new Error(I18n.t('无线调试已断开'));
-      let detail = '';
-      let rejected = false;
-      try {
-        const output = await this.command(7, bundleName);
-        rejected = /\[Fail\]|\berror\s*:|\bfailed\b|\bcode\s*:\s*[1-9]\d*/i.test(output);
-        if (!rejected && /successfully|AppMod finish/i.test(output)) return;
-        detail = output.trim();
-      } catch (error) { detail = String(error); }
-      // A lost reply cannot tell us whether removal finished. Only a complete
-      // system inventory can prove absence; an offline/truncated list cannot.
-      for (let attempt = 0; attempt < 6; attempt++) {
-        let found: Map<string, number> | undefined;
-        try { found = InstalledAppRegistry.parseNames(await this.command(6)); } catch (_) {}
-        if (found === undefined) {
-          throw new Error(I18n.t('暂时无法确认卸载结果，请重连无线调试后刷新应用列表'));
-        }
-        if (!found.has(bundleName)) return;
-        if (rejected || attempt === 5) break;
-        await new Promise<void>((resolve: () => void) => { setTimeout(resolve, 500); });
-      }
-      throw new Error(detail || I18n.t('设备上仍安装着该应用，请稍后重试'));
-    } finally {
-      HdcDeviceBridge.scans--;
-      HdcDeviceBridge.idleHandler?.();
-    }
-  }
-
-  async installSelfAfterUninstall(signedHapPath: string): Promise<void> {
-    if (!fileIo.accessSync(signedHapPath) || !signedHapPath.startsWith(this.context.filesDir + '/')) {
-      throw new Error('安装器更新包不在应用工作目录中');
-    }
-    if (!await this.connected()) throw new Error(I18n.t('无线调试已断开'));
-    const staged = await this.command(8, signedHapPath);
-    if (!staged.includes('staged and verified')) {
-      throw new Error('更新包传送或校验失败，尚未卸载旧版');
-    }
-    const launched = await this.command(9);
-    if (launched.includes('[Fail]')) throw new Error('独立安装任务启动失败，尚未卸载旧版');
-  }
+  /** This product never creates remote replacement tickets. */
+  async discardStaged(_ticket: string): Promise<boolean> { return false; }
 
   /**
    * 设备上是否装着这个包。

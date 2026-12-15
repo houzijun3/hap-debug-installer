@@ -1,6 +1,6 @@
 const fs = require('node:fs'), path = require('node:path'), vm = require('node:vm');
-const ts = require(process.env.QINGQI_TYPESCRIPT ||
-  '/Applications/DevEco-Studio.app/Contents/tools/hvigor/hvigor/node_modules/typescript/lib/typescript.js');
+const ts = require(process.env.QINGQI_TYPESCRIPT || (process.env.DEVECO_STUDIO_HOME ?
+  path.join(process.env.DEVECO_STUDIO_HOME, 'tools/hvigor/hvigor/node_modules/typescript/lib/typescript.js') : 'typescript'));
 
 // Existing host regressions model the public sideload build, whose invite-only
 // consent flag is disabled. Invite tests pass explicit, stateful consent mocks.

@@ -73,6 +73,13 @@ export class FixedDebugPort {
     }
   }
 
+  static dispose(): void {
+    FixedDebugPort.onBackground();
+    if (FixedDebugPort.networkSubscription >= 0) DeviceNetwork.unsubscribe(FixedDebugPort.networkSubscription);
+    FixedDebugPort.networkSubscription = -1; FixedDebugPort.context = undefined;
+    FixedDebugPort.loading = undefined; FixedDebugPort.initialized = false;
+  }
+
   static onForeground(): void { FixedDebugPort.foreground = true; FixedDebugPort.wake(false); }
   static onBackground(): void {
     FixedDebugPort.foreground = false;

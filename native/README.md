@@ -1,18 +1,7 @@
-# 轻启·安装器原生工程
+# 构建 HAP调测安装器
 
-ArkTS/ArkUI 客户端，Rust 签名器与 HDC 静态链接到 NAPI。元数据、上架和评论由 `server/` 提供；安装包直接下载到设备。
+用 DevEco Studio 打开本目录，使用 HarmonyOS SDK API 26 和配套 NDK。准备 Rust 工具链并执行 `rustup target add aarch64-unknown-linux-ohos`，确保 DevEco 的 PATH 可以找到 Cargo。用 IDE 同步 OHPM 依赖。默认产品只构建 arm64，签名配置留在本机。
 
-```sh
-cd native && ohpm install && cd ..
-rustup target add aarch64-unknown-linux-ohos
-python3 native/tools/build_unsigned_formal.py --output /tmp/qingqi-installer-unsigned.hap
-python3 tools/check_local.py --offline --build --output /tmp/qingqi-check
-```
+设置 `DEVECO_STUDIO_HOME` 指向 IDE 安装根目录，运行 `python tools/build_unsigned_formal.py`。若已通过 IDE 生成 release 未签名包，可加 `--verify-existing` 单独检查包结构及身份。发布文件输出到仓库根目录的 `dist/<版本>/`。
 
-需要 DevEco SDK、Rust、Node、Python。发布默认使用 release，`--build-mode debug` 用于诊断。无签名包交由设备侧签装；`build_formal_candidate.py` 可用工作区外的签名材料生成设备测试包。私钥、Profile、产物和验证资料不提交到源码仓库。
-
-商店服务配置：将 `config/store.example.json` 复制为 `store.local.json`，填写自建服务的 HTTPS 地址、公钥摘要及 CA 文件路径。Hvigor 在本地生成配置；生产配置与证书不提交，未配置的构建不会连接商店服务。
-
-工程保留独立开发包名；发布脚本临时使用正式包名并在结束时恢复。保留账号、私钥、Profile 和安装记录的旧版迁移逻辑。
-
-依赖：[hapsigner-rs](https://github.com/harmony-contrib/hapsigner-rs) 固定提交见 `rust_signer/Cargo.toml`；[Muka Rust HDC](https://github.com/Attect/muka_rust_hdc) 来源与许可见 `hdc_transport/README.md`；解压依赖见 `third_party/archive/NOTICE.md`。
+在 `rust_signer` 目录中执行 `cargo test --locked` 运行原生测试。ArkTS 主机用例需要支持 `node:sqlite` 的 Node.js 和 `QINGQI_TYPESCRIPT` 指向 DevEco 的 `tools/hvigor/hvigor/node_modules/typescript/lib/typescript.js`。从仓库根目录运行 `node --test native/tests/test_installer_core.cjs native/tests/test_self_install_recovery.cjs native/tests/test_installed_signing_expiry.cjs native/tests/test_hdc_link_state.cjs native/tests/test_wireless_debug_lifecycle.cjs native/tests/test_agc_profile_cache.cjs native/tests/test_agc_profile_lease.cjs native/tests/test_renewal_journal.cjs`。

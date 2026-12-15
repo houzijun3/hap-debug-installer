@@ -37,7 +37,7 @@ export class LocalImport {
   static async pickPreviews(context: common.UIAbilityContext): Promise<InstallJob[]> {
     const chooser = new picker.DocumentViewPicker(context);
     const selection = await chooser.select({
-      fileSuffixFilters: [I18n.t('安装包与压缩包|.hap,.app,.zip,.7z,.rar,.tar,.gz,.tgz,.bz2,.tbz,.tbz2,.xz,.txz,.lzma')],
+      fileSuffixFilters: ['HarmonyOS 安装包|.hap,.app'],
       maxSelectNumber: 1
     });
     if (selection.length !== 1) throw new Error('未选择安装文件');
@@ -45,14 +45,14 @@ export class LocalImport {
   }
 
   static supportsName(name: string): boolean {
-    return /\.(hap|app|zip|7z|rar|tar|gz|tgz|bz2|tbz|tbz2|xz|txz|lzma)$/i.test(name);
+    return /\.(hap|app)$/i.test(name);
   }
 
   /** Picker and system FileOpen use the same read-only, preview-only import. */
   static async previewsFromUri(context: common.UIAbilityContext, uri: string): Promise<InstallJob[]> {
     const decoded = decodeURIComponent(uri.split('?')[0]);
     const filename = decoded.substring(decoded.lastIndexOf('/') + 1);
-    if (!LocalImport.supportsName(filename)) throw new Error(I18n.t('请选择 HAP、APP 或支持的压缩文件'));
+    if (!LocalImport.supportsName(filename)) throw new Error(I18n.t('请选择 HAP 或 APP 安装包'));
 
     const dir = context.cacheDir + '/local-hap-previews';
     if (!fileIo.accessSync(dir)) fileIo.mkdirSync(dir, true);

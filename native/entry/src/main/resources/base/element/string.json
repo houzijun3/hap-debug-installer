@@ -2,15 +2,15 @@
   "string": [
     {
       "name": "module_desc",
-      "value": "轻启·安装器"
+      "value": "HAP调测安装器"
     },
     {
       "name": "EntryAbility_desc",
-      "value": "原生签名应用商店"
+      "value": "本机 HAP 签名、安装与续签"
     },
     {
       "name": "EntryAbility_label",
-      "value": "轻启·安装器"
+      "value": "HAP调测安装器"
     }
   ]
 }

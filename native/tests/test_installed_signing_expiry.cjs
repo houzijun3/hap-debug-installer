@@ -159,45 +159,6 @@ test('offline fallback prefers durable installation evidence to a changing task 
   assert.equal(f.Expiry.estimate(f.job.bundleName, 7, [], 1800000000000), 0, 'confirmed uninstall cannot inherit an estimate');
 });
 
-function managementFixture() {
-  const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/pages/Index.ets'), 'utf8');
-  const methods = ['loadSigningExpiries', 'renewalLabel', 'renewalDueSoon'].map(name => {
-    const begin = source.search(new RegExp('^  private (?:async )?' + name + '\\(', 'm'));
-    assert.ok(begin >= 0); return source.slice(begin, source.indexOf('\n  }', begin) + 4);
-  }).join('\n');
-  const f = { batches: [], exact: 1800000000, estimate: 1800001000 };
-  const expiry = { read: async bundle => bundle === 'com.exact.app' ? f.exact : 0,
-    estimateMaterials: async (_context, bundles) => { f.batches.push(Array.from(bundles)); if (f.wait) await f.wait; return []; },
-    estimate: () => f.estimate, label: (exact, estimate) => exact ? '到期' : estimate ? '预计到期' : '待确认',
-    dueSoon: value => value > 0 };
-  const box = { PrivacyConsent: publicConsentModule('../data/PrivacyConsent').PrivacyConsent, Index: { TAB_MANAGE: 2 }, ForegroundIdle: { wait: async () => {} }, InstalledSigningExpiry: expiry, getContext: () => ({}),
-    InstalledAppRegistry: { installationTime: () => 1800000000000 }, InstallStage: { INSTALLED: 'installed' } };
-  vm.runInNewContext(ts.transpileModule('class Page {' + methods + '}; globalThis.Page = Page;', {
-    compilerOptions: { target: ts.ScriptTarget.ES2020 }
-  }).outputText, box);
-  f.ui = new box.Page(); Object.assign(f.ui, { expiryReadToken: 0, pageVisible: true, currentTab: 2, installedJobs: [],
-    signingExpiries: new Map(), signingExpiryEstimates: new Map(),
-    allInstalledJobs: () => [{ bundleName: 'com.exact.app', versionCode: 7, stageHistory:[], updatedAt:1800000000000 },
-      { bundleName: 'com.estimated.app', versionCode: 8, stageHistory:[], updatedAt:1800000000000 }] });
-  return f;
-}
-
-test('management estimates unresolved apps in one offline batch and never treats estimates as verified renewal triggers', async () => {
-  const f = managementFixture(); await f.ui.loadSigningExpiries();
-  assert.deepEqual(f.batches, [['com.estimated.app']]);
-  assert.equal(f.ui.renewalLabel({ bundleName: 'com.exact.app' }), '到期');
-  assert.equal(f.ui.renewalLabel({ bundleName: 'com.estimated.app' }), '预计到期');
-  assert.equal(f.ui.renewalDueSoon({ bundleName: 'com.estimated.app' }), false);
-  assert.equal(f.ui.signingExpiries.get('com.estimated.app'), 0);
-});
-
-test('a superseded management read cannot publish estimates for an older device inventory', async () => {
-  const f = managementFixture(); let release; f.wait = new Promise(resolve => release = resolve);
-  const work = f.ui.loadSigningExpiries();
-  await new Promise(setImmediate); f.ui.expiryReadToken++; release(); await work;
-  assert.equal(f.ui.signingExpiries.size, 0); assert.equal(f.ui.signingExpiryEstimates.size, 0);
-});
-
 test('offline display can reuse a scanned identity but never infer expiry from version alone', async () => {
   const f = fixture(); f.unavailable = true;
   assert.equal(await f.Expiry.read(f.job.bundleName, 7, [f.job]), 0);

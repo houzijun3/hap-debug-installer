@@ -1,7 +1,7 @@
-# 轻启·安装器 0.4.71｜重要更新
+# HAP调测安装器
 
-- 修复管理页分类延迟与跨网络误归类，提升刷新和更新检查速度。
-- 优化直连下载速度、完善断点恢复，修复代理环境慢速下载中断。
-- 下载与签名安装并行，减少批量安装等待。
-- 图标墙改为静止展示。
-- 完善证书满额提示，修复部分应用包名识别及登录状态异常。
+用于 HarmonyOS 手机和平板的本机调测安装工具。基于 [QSStore](https://github.com/thx853068675-dev/QSStore) 独立维护，按 [MIT](LICENSE) 开源。
+
+0.1.0 提供本地安装、安装历史、保留原包、到期前续签和安装器自身续签。发布包未签名，首次安装请先阅读[使用与恢复说明](USAGE.md)。
+
+[下载](https://github.com/houzijun3/hap-debug-installer/releases) · [构建](native/README.md) · [开源鸣谢](THIRD_PARTY_NOTICES.md)

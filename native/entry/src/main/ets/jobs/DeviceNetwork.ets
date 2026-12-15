@@ -76,4 +76,13 @@ export class DeviceNetwork {
     }catch(_){if(generation===DeviceNetwork.generation){DeviceNetwork.ids.clear();DeviceNetwork.publish(false);}}
     return DeviceNetwork.available;
   }
+  static dispose(): void {
+    DeviceNetwork.generation++;
+    if (DeviceNetwork.eventTimer !== -1) clearTimeout(DeviceNetwork.eventTimer);
+    DeviceNetwork.eventTimer = -1; DeviceNetwork.pendingRefresh = false;
+    DeviceNetwork.watchers.forEach((watcher: connection.NetConnection) => { watcher.unregister(() => {}); });
+    DeviceNetwork.watchers.clear(); DeviceNetwork.listeners.clear(); DeviceNetwork.ids.clear();
+    DeviceNetwork.ready = false; DeviceNetwork.available = false;
+  }
+
 }

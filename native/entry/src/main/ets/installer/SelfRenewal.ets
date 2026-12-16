@@ -89,6 +89,7 @@ export class SelfRenewal {
       } catch (_) { /* Unsigned release originals cannot prove the installed authorization. */ }
       const row = new InstallationRecord();
       row.bundleName = own.name; row.name = 'HAP调测安装器'; row.versionCode = own.versionCode;
+      row.permissions = await PackageArchive.permissions(archive);
       row.versionName = own.versionName; row.sha256 = digest; row.originalPath = archive;
       row.account = JSON.stringify([account.userId, account.teamId]); row.installedAt = current.updateTime;
       row.fingerprint = current.fingerprint; row.expiresAt = expiry; row.events = previous?.events ?? [];
@@ -96,7 +97,7 @@ export class SelfRenewal {
       if (!await bridge.connected()) throw new Error('请先连接本机无线调试，再准备自身续签');
       const identity = await SigningIdentityRecovery.ensureForInstall(context, account);
       const profile = await AgcProfile.ensure(context, account, identity, own.name,
-        await bridge.udid(), await PackageArchive.permissions(archive));
+        await bridge.udid(), row.permissions);
       const sameCert = await AgcProfile.signingFingerprint(profile) === current.fingerprint;
       const sameApp = !!current.appIdentifier && AgcProfile.appIdentifier(profile) === current.appIdentifier;
       row.autoRenew = sameCert || sameApp;

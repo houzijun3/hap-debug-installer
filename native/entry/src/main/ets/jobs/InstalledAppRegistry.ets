@@ -66,6 +66,7 @@ export class InstalledLaunchTarget {
 
 /** 设备当前安装包的签名身份；仅实时 bm dump 可作为覆盖更新的预检依据。 */
 export class InstalledSigningIdentity {
+  requested?: string[];
   versionCode: number = 0;
   versionName: string = '';
   displayName: string = '';

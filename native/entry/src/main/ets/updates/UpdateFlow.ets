@@ -23,6 +23,7 @@ export class Candidate {
   digest: string = '';
   asset: string = '';
   version: number = 0;
+  baseline?: string[];
   subscribe: boolean = false;
   warning: string = '';
   job?: InstallJob;
@@ -100,6 +101,9 @@ export class UpdateFlow {
       source.checked = Date.now();
       const current = await new HdcDeviceBridge(context).installedState(job.bundleName);
       item.version = current.versionCode;
+      if (item.version > 0) {
+        item.baseline = await InstallationHistory.baseline(context, job.bundleName, current).catch(() => undefined);
+      }
       source.installedCode = current.versionCode;
       source.current = current.versionName || String(current.versionCode);
       source.fingerprint = current.fingerprint;
@@ -120,6 +124,11 @@ export class UpdateFlow {
       buttons: [{ text: '取消', color: '#85888D' }, { text: '信任并启用', color: '#D94842' }] }).catch(() => undefined);
     return result?.index === 1;
   }
+  static reviewPermissions(item: Candidate): boolean {
+    if (!item.job || !item.version || item.job.versionCode <= item.version) return false;
+    const old = item.baseline;
+    return old === undefined || item.source.permissions.some((key: string) => !old.includes(key));
+  }
   static bind(db: Updates, item: Candidate, installed?: InstallJob): void {
     const row = item.source;
     if (!row.bundle || row.bundle === SELF_BUNDLE) throw new Error('安装器仅支持官方渠道');
@@ -129,7 +138,12 @@ export class UpdateFlow {
       row.current = installed.versionName;
       row.fingerprint = installed.installedFingerprint;
     }
-    if (installed || item.version >= (item.job?.versionCode || 0)) {
+    const needsReview = !installed && UpdateFlow.reviewPermissions(item);
+    if (!installed) row.permissions = item.baseline?.slice() ?? [];
+    if (needsReview) {
+      row.paused = true;
+      row.status = '等待权限确认';
+    } else if (installed || item.version >= (item.job?.versionCode || 0)) {
       row.seen = item.digest;
       row.status = '已是最新版本';
     } else {
@@ -142,13 +156,22 @@ export class UpdateFlow {
     const db = new Updates(context);
     const job = item.job;
     if (!job || !item.digest || item.digest !== job.expectedSha256 || item.version <= 0 ||
-      job.versionCode <= item.version || Policy.changes(row, item.source)) throw new Error('需要手动确认');
+      job.versionCode <= item.version || UpdateFlow.reviewPermissions(item) || Policy.changes(row, item.source)) throw new Error('需要手动确认');
     const store = await JobStore.open(context);
     const revision = AppStorage.get<number>('accountRevision') ?? 0;
     const valid = (): boolean => !RenewalService.paused() && !row.paused && db.find(row.bundle)?.revision === row.revision;
     if (!valid()) throw new Error('等待安装队列空闲');
     let task = await LocalImport.commitPreview(context, store, job, false, '');
     try {
+      const before = await new HdcDeviceBridge(context, undefined, false).installedState(row.bundle);
+      if (!valid() || before.versionCode !== item.version || before.fingerprint !== row.fingerprint) {
+        throw new Error('安装环境已变化');
+      }
+      item.baseline = await InstallationHistory.baseline(context, row.bundle, before).catch(() => undefined);
+      if (UpdateFlow.reviewPermissions(item)) {
+        row.paused = true;
+        throw new Error('等待权限确认');
+      }
       task = await InstallCoordinator.prepare(context, task.id);
       if (task.stage !== InstallStage.SIGNATURE_VERIFIED) throw new Error(task.lastError || '等待恢复安装条件');
       const current = await new HdcDeviceBridge(context, undefined, false).installedState(row.bundle);
@@ -202,8 +225,12 @@ export class UpdateFlow {
           if (!await db.network()) throw new Error('等待 Wi-Fi');
           await UpdateFlow.inspect(context, item, row.bundle);
           row.latest = item.source.latest;
+          if (item.baseline !== undefined) row.permissions = item.baseline.slice();
           const reason = Policy.changes(row, item.source);
-          if (reason) {
+          if (UpdateFlow.reviewPermissions(item)) {
+            row.paused = true;
+            row.status = '等待权限确认';
+          } else if (reason) {
             row.paused = true;
             row.status = reason + '，请重新确认';
           } else if (item.job && item.job.versionCode > item.version) {

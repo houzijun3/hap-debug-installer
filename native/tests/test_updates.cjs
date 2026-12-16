@@ -45,7 +45,7 @@ test('ignore only affects requested release and manual checks override it',()=>{
 function fixture(){
   const memory=new Map();
   const db={getSync:(k,v)=>memory.get(k)??v,putSync:(k,v)=>memory.set(k,v),flushSync(){}};
-  const state={versionCode:1,versionName:'1',fingerprint:'signer'};
+  const state={requested:['net'],versionCode:1,versionName:'1',fingerprint:'signer'};
   const f={state,submits:0,history:0,wifi:true,api:[],headers:[],disk:new Map(),permissions:['net']};
   const fs={OpenMode:{},accessSync:p=>f.disk.has(p),renameSync:(a,b)=>{f.disk.set(b,f.disk.get(a));f.disk.delete(a)},
     openSync:path=>({fd:path}),writeSync:(path,data)=>{f.disk.set(path,data);return data.byteLength},
@@ -73,7 +73,7 @@ function fixture(){
     '../jobs/PackageArchive':{PackageArchive:{inspect:async()=>({displayName:'Test'}),permissions:async()=>f.permissions}},
     '../jobs/InstallDeviceCompatibility':{InstallDeviceCompatibility:{confirmPackage:async()=>true}},
     '../jobs/JobStore':{JobStore:{open:async()=>({})}},'../jobs/JobScheduler':{JobScheduler:{cancel:async()=>{}}},
-    '../installer/InstallationHistory':{InstallationHistory:{installed:async()=>f.history++}},
+    '../installer/InstallationHistory':{InstallationHistory:{baseline:async(c,b,s)=>s.requested,installed:async()=>f.history++}},
     '../data/AccountService':{AccountService:{current:async()=>({userId:'1',teamId:'2'})}}
   },{AppStorage:app});
   const context={cacheDir:'cache'};
@@ -144,4 +144,30 @@ test('Want uses system caller over user supplied bundle',()=>{
     'ohos.aafwk.param.callerBundleName':'my.app',bundleName:'other.app',repository:'owner/repo',preview:true}});
   const req=InstallRequests.current();
   assert.equal(req.caller,'my.app');assert.equal(req.link,'owner/repo');assert.ok(req.preview);
+});
+
+for (const old of [undefined, []]) {
+  test('unverified or changed device permissions stop before signing: '+JSON.stringify(old),async()=>{
+    const f=fixture();
+    f.state.requested=old;
+    let signed=false;
+    f.prepare=()=>{signed=true};
+    f.ready();
+    await f.scan();
+    assert.equal(f.read().status,'等待权限确认');
+    assert.equal(f.read().paused,true);
+    assert.equal(signed,false);
+  });
+}
+test('enabling a channel cannot grant the release permissions before installation',async()=>{
+  const f=fixture();
+  f.permissions.push('ohos.permission.READ_WRITE_DOWNLOAD_DIRECTORY');
+  f.ready();
+  const item=await f.UpdateFlow.github(f.store,'owner/repo',false);
+  await f.UpdateFlow.inspect(f.context,item,'me.demo');
+  item.source.revision=f.read().revision;
+  f.UpdateFlow.bind(f.store,item);
+  assert.deepEqual([...f.read().permissions],['net']);
+  assert.equal(f.read().status,'等待权限确认');
+  assert.equal(f.read().paused,true);
 });

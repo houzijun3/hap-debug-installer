@@ -5,6 +5,44 @@
 // FILE_ACCESS_PERSIST, READ_WRITE_DOWNLOAD_DIRECTORY and READ_WRITE_DOCUMENTS_DIRECTORY while excluding
 // READ_DOCUMENT and WRITE_DOCUMENT. Recognize a permission is not the same as being allowed to request it.
 export class SideloadAclPolicy {
+  static readonly userGrants: string[] = [
+    'ohos.permission.ACCESS_BLUETOOTH',
+    'ohos.permission.ACCESS_NEARLINK',
+    'ohos.permission.ACTIVITY_MOTION',
+    'ohos.permission.APPROXIMATELY_LOCATION',
+    'ohos.permission.APP_TRACKING_CONSENT',
+    'ohos.permission.CAMERA',
+    'ohos.permission.CUSTOM_SCREEN_CAPTURE',
+    'ohos.permission.DIRECT_CALL',
+    'ohos.permission.DISTRIBUTED_DATASYNC',
+    'ohos.permission.FLOAT_VIEW',
+    'ohos.permission.GET_ALL_BUNDLE_INFO',
+    'ohos.permission.LOCATION',
+    'ohos.permission.LOCATION_IN_BACKGROUND',
+    'ohos.permission.MEDIA_LOCATION',
+    'ohos.permission.MICROPHONE',
+    'ohos.permission.READ_AUDIO',
+    'ohos.permission.READ_CALENDAR',
+    'ohos.permission.READ_CONTACTS',
+    'ohos.permission.READ_DOCUMENT',
+    'ohos.permission.READ_HEALTH_DATA',
+    'ohos.permission.READ_IMAGEVIDEO',
+    'ohos.permission.READ_MEDIA',
+    'ohos.permission.READ_PASTEBOARD',
+    'ohos.permission.READ_WHOLE_CALENDAR',
+    'ohos.permission.READ_WRITE_DESKTOP_DIRECTORY',
+    'ohos.permission.READ_WRITE_DOCUMENTS_DIRECTORY',
+    'ohos.permission.READ_WRITE_DOWNLOAD_DIRECTORY',
+    'ohos.permission.SHORT_TERM_WRITE_IMAGEVIDEO',
+    'ohos.permission.WRITE_AUDIO',
+    'ohos.permission.WRITE_CALENDAR',
+    'ohos.permission.WRITE_CONTACTS',
+    'ohos.permission.WRITE_DOCUMENT',
+    'ohos.permission.WRITE_IMAGEVIDEO',
+    'ohos.permission.WRITE_MEDIA',
+    'ohos.permission.WRITE_WHOLE_CALENDAR'
+  ];
+
   private static readonly permissions: string[] = [
     'ohos.permission.ACCESS_BOARD_INFO',
     'ohos.permission.ACCESS_DDK_DRIVERS',

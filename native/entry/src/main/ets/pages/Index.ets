@@ -515,6 +515,7 @@ struct Index {
         if (source.bundle === SELF_BUNDLE) throw new Error('请在「我的」中检查安装器更新');
         const previous = db.find(source.bundle);
         source.revision = previous?.revision || '';
+        if (previous && item.baseline !== undefined) previous.permissions = item.baseline.slice();
         const reason = previous ? Policy.changes(previous, source) : '';
         item.warning = [reason, item.warning].filter((s: string) => !!s).join('\n');
         if (!row || row.paused || changeChannel || reason || row.pattern !== source.pattern) {
@@ -524,7 +525,7 @@ struct Index {
         if (!item.digest && item.version && job.versionCode > item.version && item.subscribe) source.paused = true;
         if (item.version && (!row || changeChannel || job.versionCode <= item.version)) {
           if (item.subscribe) UpdateFlow.bind(db, item);
-          this.notice = source.paused ? '订阅已暂停，请手动确认无摘要版本' : item.subscribe ? '已启用自动更新' : '未发现更高的内部版本';
+          this.notice = source.paused ? (source.status || '订阅已暂停，请手动确认无摘要版本') : item.subscribe ? '已启用自动更新' : '未发现更高的内部版本';
           return;
         }
         this.notice = '';
@@ -573,7 +574,7 @@ struct Index {
         Text((row.paused ? '已暂停  ' : '') + row.status).fontSize(14).fontColor(this.palette().accent)
         this.note(row.checked ? '上次检查 ' + new Date(row.checked).toLocaleString() : '等待检查')
         Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
-          this.command(row.paused ? '重新确认' : '立即更新', () => { this.resolveUpdate(row); })
+          this.command(row.status === '等待权限确认' ? '查看权限' : row.paused ? '重新确认' : '立即更新', () => { this.resolveUpdate(row); })
           if (!row.paused) {
             this.command('暂停', () => {
               row.paused = true; row.status = ''; new Updates(this.context()).save(row);

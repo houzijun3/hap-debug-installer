@@ -488,6 +488,10 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
       const code=Number(row['versionCode']);
       if(row['name']!==bundleName||!Number.isSafeInteger(code)||code<=0)throw new Error(I18n.t('版本信息无效'));
       const state=InstalledAppRegistry.parseSigningIdentity(output,bundleName)??new InstalledSigningIdentity();
+      const permissions = row['reqPermissions'];
+      if (Array.isArray(permissions) && permissions.every((name: Object) => typeof name === 'string')) {
+        state.requested = (permissions as string[]).filter((name: string) => name.startsWith('ohos.permission.'));
+      }
       state.versionCode=code;state.versionName=String(row['versionName']??'');
       state.updateTime=Number(row['updateTime']??0);
       if(!Number.isSafeInteger(state.updateTime)||state.updateTime<0)state.updateTime=0;

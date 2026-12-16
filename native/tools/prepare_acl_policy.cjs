@@ -72,6 +72,8 @@ function build(definitions, sourceHash) {
   if (typeof sourceHash !== 'string' || !/^[0-9a-f]{64}$/.test(sourceHash)) {
     throw new Error('SDK permission definition SHA-256 is invalid');
   }
+  const userGrants = rows.filter(row => row.grantMode === 'user_grant' && row.availableType === 'NORMAL')
+    .map(row => row.name).sort();
   const permissions = rows.filter(isRecognizedAcl).map(row => row.name).sort();
   if (permissions.length === 0) throw new Error('SDK contains no public Profile ACL permissions');
   const autoApplicable = rows.filter(isAutoApplicableAcl).map(row => row.name).sort();
@@ -90,6 +92,10 @@ function build(definitions, sourceHash) {
 // FILE_ACCESS_PERSIST, READ_WRITE_DOWNLOAD_DIRECTORY and READ_WRITE_DOCUMENTS_DIRECTORY while excluding
 // READ_DOCUMENT and WRITE_DOCUMENT. Recognize a permission is not the same as being allowed to request it.
 export class SideloadAclPolicy {
+  static readonly userGrants: string[] = [
+${literals(userGrants)}
+  ];
+
   private static readonly permissions: string[] = [
 ${literals(permissions)}
   ];

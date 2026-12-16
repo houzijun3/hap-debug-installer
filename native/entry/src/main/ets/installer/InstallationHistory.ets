@@ -4,6 +4,8 @@ import { fileIo, hash } from '@kit.CoreFileKit';
 import { InstallJob, InstallStage } from '../jobs/InstallJob';
 import { JobStore } from '../jobs/JobStore';
 import { InstalledSigningExpiry } from '../jobs/InstalledSigningExpiry';
+import { PackageArchive } from '../jobs/PackageArchive';
+import { InstalledSigningIdentity } from '../jobs/InstalledAppRegistry';
 import { StorageBudget } from '../jobs/StorageBudget';
 import { LocalBundles } from '../jobs/LocalBundles';
 import { AccountService } from '../data/AccountService';
@@ -14,6 +16,7 @@ export class InstallationEvent {
   renewal: boolean = false;
 }
 export class InstallationRecord {
+  permissions?: string[];
   bundleName: string = '';
   name: string = '';
   mainAbility: string = '';
@@ -143,6 +146,18 @@ export class InstallationHistory {
     try { return (await hash.hash(row.originalPath, 'sha256')).toLowerCase() === row.sha256; }
     catch (_) { return false; }
   }
+  static async baseline(context: common.UIAbilityContext, bundle: string, state: InstalledSigningIdentity): Promise<string[] | undefined> {
+    if (state.requested !== undefined) return state.requested;
+    if (!state.fingerprint || !state.updateTime || !state.versionCode) return undefined;
+    const row = (await InstallationHistory.list(context)).find((item: InstallationRecord) =>
+      item.bundleName === bundle && item.versionCode === state.versionCode &&
+      item.fingerprint === state.fingerprint && item.installedAt === state.updateTime);
+    if (!row) return undefined;
+    if (Array.isArray(row.permissions) && row.permissions.every((key: string) => typeof key === 'string')) return row.permissions;
+    if (!await InstallationHistory.validOriginal(context, row)) return undefined;
+    try { return await PackageArchive.permissions(row.originalPath); }
+    finally { PackageArchive.release(row.originalPath); }
+  }
   static async installed(context: common.UIAbilityContext, job: InstallJob, keep?: boolean): Promise<InstallationRecord> {
     if (job.stage !== InstallStage.INSTALLED) throw new Error('安装结果尚未确认');
     const own = LocalBundles.isSelfBundle(job.bundleName);
@@ -163,6 +178,12 @@ export class InstallationHistory {
       result.autoRenew = previous?.autoRenew ?? retained;
       result.expiresAt = await InstalledSigningExpiry.read(job.bundleName, job.versionCode, [job]);
       if (retained && !result.expiresAt) result.lastError = '授权到期时间尚未核实，自动续签暂停，请在到期前手动续签。';
+      try {
+        if (job.installedFingerprint && job.installedUpdateTime && job.expectedSha256 &&
+          (await hash.hash(job.cachePath, 'sha256')).toLowerCase() === job.expectedSha256) {
+          result.permissions = await PackageArchive.permissions(job.cachePath);
+        }
+      } catch (_) { /* Keep the installation receipt even if the source is no longer available. */ }
       result.installedAt = job.installedUpdateTime; result.fingerprint = job.installedFingerprint;
       const event = new InstallationEvent(); event.at = job.installedUpdateTime || Date.now();
       event.versionName = job.versionName; event.renewal = job.renewalRequestedAt > 0;

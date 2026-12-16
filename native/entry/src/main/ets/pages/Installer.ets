@@ -1,3 +1,5 @@
+import { PermissionCard } from '../components/PermissionCard';
+import { PermissionReport } from '../installer/PermissionReport';
 import { Candidate, UpdateFlow } from '../updates/UpdateFlow';
 import { Updates } from '../updates/Updates';
 import { SELF_BUNDLE } from '../updates/Policy';
@@ -47,6 +49,7 @@ struct Installer {
   @State private pixels: image.PixelMap | undefined = undefined;
   @State private submitting: boolean = false;
   @State private updating: boolean = false;
+  @State private report: PermissionReport = new PermissionReport();
   private candidate?: Candidate;
   @State private releaseText: string = '';
   @State private versionText: string = '';
@@ -153,6 +156,7 @@ struct Installer {
     if (request && this.local) request.id = -1;
     if (!request || this.request || (this.local && !InstallRequests.localPending())) return;
     this.submitting = false; this.approval = undefined; this.updating = false; this.savedResult = undefined;
+    this.report = new PermissionReport();
     this.releaseText = ''; this.versionText = ''; this.candidate = undefined;
     this.port = ''; this.selected = undefined; this.installed = undefined; this.title = 'HAP 安装包'; this.releasePixels();
     this.request = request; RenewalService.hold('interactive-' + request.id);
@@ -187,6 +191,10 @@ struct Installer {
       this.selected = previews[0];
       const parsed = await PackageArchive.inspect(this.selected.cachePath);
       if (token !== this.generation || this.disposed || this.closing || !this.selected) return;
+      const report = await PermissionReport.inspect(this.selected.cachePath);
+      if (token !== this.generation || this.disposed || this.closing || !this.selected) return;
+      this.report = report;
+      if (report.failed) throw new Error('无法读取安装包权限，无法核实签名要求');
       this.title = parsed.displayName || this.selected.assetName;
       try {
         const bytes = await PackageArchive.icon(this.selected.cachePath);
@@ -249,7 +257,17 @@ struct Installer {
   }
   private async checkVersion(job: InstallJob, token: number): Promise<boolean> {
     let current = -1;
-    try { current = await new HdcDeviceBridge(this.context(), undefined, false).installedVersion(job.bundleName); }
+    try {
+      const context = this.context();
+      const state = await new HdcDeviceBridge(context, undefined, false).installedState(job.bundleName);
+      current = state.versionCode;
+      const previous = current > 0 ? await InstallationHistory.baseline(context, job.bundleName, state).catch(() => undefined) : undefined;
+      if (token !== this.generation || this.closing || this.disposed) return false;
+      const compared = new PermissionReport();
+      compared.entries = this.report.entries.slice();
+      compared.compare(current > 0, previous);
+      this.report = compared;
+    }
     catch (_) { /* Only an explicit zero means the package is absent. */ }
     if (token !== this.generation || this.closing || this.disposed) return false;
     if (this.candidate && this.candidate.version > 0 && current === 0) {
@@ -314,7 +332,7 @@ struct Installer {
           this.stage = 'retry'; this.message = '安装环境已变化'; this.detail = '请重新检查'; return;
         }
         this.approval = prepared;
-        this.stage = 'ready'; this.message = '检查通过'; this.detail = ''; return;
+        this.stage = 'ready'; this.message = '安装包检查通过'; this.detail = ''; return;
       }
       if (result.stage === InstallStage.WAITING_ACCOUNT || result.stage === InstallStage.WAITING_DEVICE ||
         result.stage === InstallStage.WAITING_NETWORK || result.stage === InstallStage.RETRYABLE_ERROR) {
@@ -422,8 +440,8 @@ struct Installer {
   }
   private loading(): boolean { return this.stage === 'checking' || this.stage === 'preparing' || this.stage === 'installing'; }
   build() {
-    Scroll() {
-      Column() {
+    Column() {
+      Scroll() {
         Column() {
           Image(this.pixels ?? $r('app.media.app_icon')).width(this.layout.icon).height(this.layout.icon)
             .objectFit(ImageFit.Contain).borderRadius(this.layout.icon * 0.17).margin({ top: this.layout.iconTop })
@@ -451,6 +469,11 @@ struct Installer {
             Text(this.detail).fontSize(13).fontColor(this.dark() ? '#B3B3B3' : '#65676A').textAlign(TextAlign.Center).lineHeight('19fp')
               .width('89%').margin({ top: 4 })
           }
+          if (this.report.summary) {
+            Column() {
+              PermissionCard({ report: this.report, dark: this.dark() })
+            }.width(this.layout.width).margin({ top: 18 })
+          }
           if (this.releaseText) {
             Column({ space: 8 }) {
               Text('更新内容').fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.dark() ? '#EEEEEE' : '#191919')
@@ -467,7 +490,9 @@ struct Installer {
               .fontColor(this.dark() ? '#E6E6E6' : '#191919').backgroundColor(this.dark() ? '#191919' : '#FFFFFF').width(this.layout.width).margin({ top: 12 }).onChange((value: string) => { this.port = value; })
           }
         }.width(this.layout.contentWidth).padding({ bottom: 20 })
-        Column({ space: this.layout.gap }) {
+      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+        .linearGradientBlur(this.layout.topInset > 0 ? 34 : 0, InstallerWindow.statusBlur(this.layout.topInset, this.viewportHeight))
+      Column({ space: this.layout.gap }) {
           if (this.stage === 'ready' || this.stage === 'installing') {
             this.action(this.updating ? '更新' : '继续安装', () => { this.execute(true); })
           } else if (this.stage === 'retry') {
@@ -480,11 +505,8 @@ struct Installer {
             this.action('打开', () => { this.finish(true); })
           } else { this.action('取消', () => { this.cancel(); }) }
         }.width(this.layout.width).margin({ bottom: this.layout.bottom })
-      }.width('100%').justifyContent(FlexAlign.SpaceBetween)
-        .constraintSize({ minHeight: this.viewportHeight })
-        .padding({ left: this.layout.left, right: this.layout.right })
-    }.align(Alignment.Top).scrollBar(BarState.Off).width('100%').height('100%').backgroundColor(InstallerWindow.background(this.dark()))
-      .linearGradientBlur(this.layout.topInset > 0 ? 34 : 0, InstallerWindow.statusBlur(this.layout.topInset, this.viewportHeight))
+    }.padding({ left: this.layout.left, right: this.layout.right })
+      .width('100%').height('100%').backgroundColor(InstallerWindow.background(this.dark()))
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
       .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM, LayoutSafeAreaEdge.START, LayoutSafeAreaEdge.END])
       .onAreaChange((_old: Area, area: Area) => { this.geometry(Number(area.width), Number(area.height)); })

@@ -12,6 +12,9 @@ import { PrivacyConsent } from '../data/PrivacyConsent';
 export class InstallerRuntime {
   private static owners: Map<string, common.UIAbilityContext> = new Map();
   private static foregroundOwners: Set<string> = new Set();
+  static owner(): common.UIAbilityContext | undefined {
+    return InstallerRuntime.owners.get('EntryAbility') ?? InstallerRuntime.owners.get('InstallAbility');
+  }
   static configure(context: common.UIAbilityContext): void {
     InstallerRuntime.owners.set(context.abilityInfo.name, context);
     DeviceInstallTarget.localKind = DeviceInstallTarget.kind(deviceInfo.deviceType) || 'phone';

@@ -79,6 +79,14 @@
             ],
             "uris": [
               {
+                "scheme": "hapdebuginstaller",
+                "host": "subscribe"
+              },
+              {
+                "scheme": "hapdebuginstaller",
+                "host": "update"
+              },
+              {
                 "scheme": "file",
                 "type": "openharmony.hap",
                 "linkFeature": "FileOpen",
@@ -99,6 +107,14 @@
             ]
           }
         ]
+      }
+    ],
+    "extensionAbilities": [
+      {
+        "name": "UpdateWorker",
+        "srcEntry": "./ets/entryability/UpdateWorker.ets",
+        "type": "workScheduler",
+        "exported": false
       }
     ],
     "requestPermissions": [

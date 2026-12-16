@@ -35,6 +35,9 @@ def main():
         module = manifest['module']
         if {a['name'] for a in module['abilities']} != {'EntryAbility', 'InstallAbility'}:
             raise ValueError('Unexpected abilities')
+        workers = module.get('extensionAbilities', [])
+        if len(workers) != 1 or workers[0]['name'] != 'UpdateWorker' or workers[0]['exported']:
+            raise ValueError('Unexpected update worker')
         if {a['name'] for a in module['requestPermissions']} != {'ohos.permission.' + name for name in
                 ('INTERNET','GET_NETWORK_INFO','KEEP_BACKGROUND_RUNNING','GET_BUNDLE_INFO')}:
             raise ValueError('Unexpected permissions')
@@ -47,6 +50,7 @@ def main():
     shutil.copyfile(hap, out / name)
     (out / 'SHA256SUMS').write_bytes((result['sha256'] + '  ' + name + '\n').encode())
     shutil.copyfile(ROOT.parent / 'USAGE.md', out / 'USAGE.md')
+    shutil.copyfile(ROOT.parent / 'INTEGRATION.md', out / 'INTEGRATION.md')
     print(out, result)
 
 

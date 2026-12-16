@@ -27,7 +27,7 @@ export default class InstallAbility extends UIAbility {
     this.completion = true;
     const result: common.AbilityResult = { resultCode: response.status === 'installed' ? 0 : response.status === 'cancelled' ? 1 : 2,
       want: { parameters: { requestId: request.requestId, status: response.status,
-        bundleName: response.bundleName, retained: response.retained, message: response.message } } };
+        bundleName: response.bundleName, retained: response.retained, subscribed: response.subscribed, version: response.version, message: response.message } } };
     // FileOpen can deliver another Want while the previous failure is still visible.
     // Leave this window in front for the queued request and skip the background round trip.
     if (InstallRequests.pending() && !request.callerCode) { this.completion = false; return; }

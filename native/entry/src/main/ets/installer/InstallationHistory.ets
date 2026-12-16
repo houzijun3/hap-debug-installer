@@ -151,7 +151,8 @@ export class InstallationHistory {
     await InstallationHistory.serial(async () => {
       const rows = await InstallationHistory.list(context);
       const old = rows.find((item: InstallationRecord) => item.bundleName === job.bundleName);
-      const retained = own || (keep ?? (old?.autoRenew || InstallationHistory.defaultRetention(context)));
+      const previous = old && (old.versionCode !== job.versionCode || job.renewalRequestedAt > 0) ? old : undefined;
+      const retained = own || (keep ?? (previous ? !!previous.originalPath : InstallationHistory.defaultRetention(context)));
       const archive = retained ? await InstallationHistory.archive(context, job.cachePath, job.expectedSha256) : '';
       result.bundleName = job.bundleName;
       result.name = own ? 'HAP调测安装器' : job.renewalRequestedAt > 0 && old ? old.name : job.assetName.replace(/\.(hap|app)$/i, '');
@@ -159,7 +160,7 @@ export class InstallationHistory {
       result.versionCode = job.versionCode; result.versionName = job.versionName;
       result.account = account ? JSON.stringify([account.userId, account.teamId]) : '';
       result.originalPath = archive; result.sha256 = retained ? job.expectedSha256 : '';
-      result.autoRenew = job.renewalRequestedAt > 0 ? (old?.autoRenew ?? retained) : retained;
+      result.autoRenew = previous?.autoRenew ?? retained;
       result.expiresAt = await InstalledSigningExpiry.read(job.bundleName, job.versionCode, [job]);
       if (retained && !result.expiresAt) result.lastError = '授权到期时间尚未核实，自动续签暂停，请在到期前手动续签。';
       result.installedAt = job.installedUpdateTime; result.fingerprint = job.installedFingerprint;

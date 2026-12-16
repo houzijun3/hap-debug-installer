@@ -1,14 +1,16 @@
 # HAP调测安装器
 
-用于 HarmonyOS 手机和平板的本机调测安装工具。基于 [QSStore](https://github.com/thx853068675-dev/QSStore) 独立维护，按 [MIT](LICENSE) 开源。
+用于 HarmonyOS 手机和平板的本机调测安装工具。基于 [QSStore](https://github.com/thx853068675-dev/QSStore) 独立维护，主体按 [AGPL-3.0-only](LICENSE) 开源。独立应用调用公开接口享有豁免。[SDK 和示例](sdk/) 采用 MIT，允许商业及闭源接入。历史版本许可不变。
 
-0.1.6 禁止同版本覆盖和降级安装，保留手动、自动及安装器自身续签。
+0.1.7 新增 GitHub 自动更新、第三方订阅和单次更新接口，以及安装器自身更新提醒。
 
 发布包未签名，首次安装请先阅读[使用与恢复说明](USAGE.md)。
 
 [下载](https://github.com/houzijun3/hap-debug-installer/releases) · [构建](native/README.md) · [开源鸣谢](THIRD_PARTY_NOTICES.md)
 
 ## 第三方应用接入
+
+[自动更新与第三方接入文档](INTEGRATION.md)
 
 从 0.1.5 起，其他鸿蒙应用可以先检测安装器，再将单个 HAP 交给它。安装前仍需用户在安装器中确认。
 

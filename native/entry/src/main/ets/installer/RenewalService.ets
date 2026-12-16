@@ -20,6 +20,12 @@ export class RenewalService {
   static paused(): boolean { return RenewalService.holds.size > 0 || InstallRequests.pending() || InstallRequests.localPending(); }
   static busy(): boolean { return RenewalService.pending !== undefined; }
   static async waitForCurrent(): Promise<void> { await RenewalService.pending; }
+  static async updates(work: () => Promise<void>): Promise<void> {
+    await RenewalService.waitForCurrent();
+    if (RenewalService.paused() || RenewalService.pending) throw new Error('请先完成当前安装');
+    RenewalService.pending = work().finally(() => { RenewalService.pending = undefined; });
+    await RenewalService.pending;
+  }
   static run(context: common.UIAbilityContext, forcedBundle: string = ''): Promise<void> {
     if (forcedBundle && (RenewalService.pending || RenewalService.paused())) {
       return Promise.reject(new Error('请等待当前安装任务完成'));

@@ -1,3 +1,10 @@
+import { UpdateFlow } from '../updates/UpdateFlow';
+import { Updates } from '../updates/Updates';
+import { workScheduler } from '@kit.BackgroundTasksKit';
+import { SELF_BUNDLE, PERIOD } from '../updates/Policy';
+import { JobStore } from '../jobs/JobStore';
+import { InstallStage } from '../jobs/InstallJob';
+import { InstallCoordinator } from '../jobs/InstallCoordinator';
 import { common } from '@kit.AbilityKit';
 import { AccountService } from '../data/AccountService';
 import { AccountSession, DeveloperAccount } from '../data/DeveloperAccount';
@@ -16,12 +23,31 @@ export class InstallerSetup {
   private static preparedFor: string = '';
   static async resume(context: common.UIAbilityContext): Promise<void> {
     if (RenewalService.paused()) return;
+    try {
+      const db = new Updates(context);
+      try { db.cleanup(); } catch (_) {}
+      const id = db.get('selfJob');
+      if (id) {
+        await InstallCoordinator.recovered(context);
+        const job = await (await JobStore.open(context)).get(id);
+        if (job?.bundleName === SELF_BUNDLE && job.stage === InstallStage.INSTALLED) {
+          await InstallationHistory.installed(context, job);
+          db.set('selfJob', '');
+        }
+      }
+      const work = await workScheduler.getWorkStatus(1707).catch(() => undefined);
+      if (!work?.workId) workScheduler.startWork({ workId: 1707, abilityName: 'UpdateWorker', bundleName: SELF_BUNDLE,
+        networkType: workScheduler.NetworkType.NETWORK_TYPE_ANY, isRepeat: true, isPersisted: true, repeatCycleTime: PERIOD });
+    } catch (_) { /* Foreground checks also run when the system defers work. */ }
     try { await InstallerSetup.prepare(context); }
     catch (_) { AppStorage.setOrCreate<string>('identityStatus', '暂时无法读取签名身份'); }
     if (!RenewalService.paused()) {
       await RenewalService.run(context).catch(() => {
         AppStorage.setOrCreate<string>('selfStatus', '续签检查未完成，请稍后重试');
       });
+      try {
+        if (new Updates(context).list().length) await RenewalService.updates(() => UpdateFlow.scan(context));
+      } catch (_) { /* An interactive request owns the queue. */ }
     }
   }
   static async logout(context: common.UIAbilityContext): Promise<void> {

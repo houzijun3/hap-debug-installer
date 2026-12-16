@@ -117,7 +117,9 @@ export class InstallApproval {
   private readonly linkRevision: number = AppStorage.get<number>('wirelessLinkRevision') ?? 0;
   private used: boolean = false;
   private cancelled: boolean = false;
-  constructor(job: InstallJob, revision: number) {
+  private readonly authorized?: () => boolean;
+  constructor(job: InstallJob, revision: number, authorized?: () => boolean) {
+    this.authorized = authorized;
     if (job.stage !== InstallStage.SIGNATURE_VERIFIED || job.renewalRequestedAt > 0) throw new Error('签名尚未核实');
     this.id = job.id;
     this.binding = InstallApproval.key(job);
@@ -129,7 +131,7 @@ export class InstallApproval {
   }
   matches(job: InstallJob): boolean { return this.binding === InstallApproval.key(job); }
   current(): boolean {
-    return !this.cancelled && this.linkRevision === (AppStorage.get<number>('wirelessLinkRevision') ?? 0) &&
+    return (!this.authorized || this.authorized()) && !this.cancelled && this.linkRevision === (AppStorage.get<number>('wirelessLinkRevision') ?? 0) &&
       this.revision === (AppStorage.get<number>('accountRevision') ?? 0) &&
       !AppStorage.get<boolean>('accountReauthRequired');
   }

@@ -1,3 +1,6 @@
+import { Candidate, UpdateFlow } from '../updates/UpdateFlow';
+import { Updates } from '../updates/Updates';
+import { Policy, Source, SELF_REPO, SELF_BUNDLE, PERIOD } from '../updates/Policy';
 import { common } from '@kit.AbilityKit';
 import { util } from '@kit.ArkTS';
 import { picker, fileIo } from '@kit.CoreFileKit';
@@ -137,6 +140,7 @@ struct Index {
       this.getUIContext().animateTo({ delay: 180, duration: 360, curve: Curve.EaseOut }, () => { this.dockEntrance = 1; });
     }
     this.visible = true;
+    this.foregroundCheck();
     this.frame.watch(this.getUIContext(), () => this.bars());
     try { this.appearance(); this.retainAndRenew = InstallationHistory.defaultRetention(this.context()); } catch (_) { this.notice = '暂时无法读取外观偏好'; }
     this.reload();
@@ -167,7 +171,7 @@ struct Index {
   }
   private reload(): void {
     if (!this.visible) return;
-    this.readAccount(); this.historyChanged(); this.connectionChanged();
+    this.readUpdates(); this.readAccount(); this.historyChanged(); this.connectionChanged();
     new HdcDeviceBridge(this.context()).savedPort().then((port: number) => {
       if (this.visible && !this.port && port) this.port = String(port);
     }).catch(() => {});
@@ -403,7 +407,7 @@ struct Index {
       Text(this.reauth ? '请重新登录' : this.accountLabel || '尚未登录').fontColor(this.palette().textBody)
         .fontSize(14).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
       Text(this.linked ? '本机已连接' : '本机未连接').fontSize(13).fontColor(this.linked ? this.palette().success : this.palette().textSecondary)
-    }.width('100%').padding(16).borderRadius(18).backgroundColor(this.palette().surface).onClick(() => { this.tab = 2; })
+    }.width('100%').padding(16).borderRadius(18).backgroundColor(this.palette().surface).onClick(() => { this.tab = 3; })
     Row() {
       Text('最近安装').fontSize(18).fontWeight(FontWeight.Medium).layoutWeight(1).fontColor(this.palette().text)
       Text('全部记录').fontSize(14).fontColor(this.palette().accent).onClick(() => { this.filter = 0; this.tab = 1; })
@@ -429,6 +433,170 @@ struct Index {
         (row: InstallationRecord) => row.bundleName + ':' + this.historyRevision)
     }
     this.note('打开应用或退出安装页时，会检查未来 7 天内到期的授权。请在到期前连接本机，安装器自身最后续签。')
+  }
+  @StorageProp('updateRevision') @Watch('readUpdates') private updateRevision: number = 0;
+  @StorageProp('entryForeground') @Watch('foregroundCheck') private foreground: number = 0;
+  @State private sources: Source[] = [];
+  @State private repo: string = '';
+  @State private channel: number = 0;
+  @State private mobile: boolean = false;
+  private selfChecking: boolean = false;
+  private readUpdates(): void {
+    const db = new Updates(this.context());
+    this.sources = db.list();
+    this.mobile = db.get('mobile') === 'yes';
+  }
+  private foregroundCheck(): void {
+    if (this.visible && !this.busy) this.checkSelf(false).catch(() => {});
+  }
+  private async checkSelf(manual: boolean): Promise<void> {
+    if (this.selfChecking) return;
+    this.selfChecking = true;
+    try {
+      const db = new Updates(this.context());
+      const cached = db.get('official');
+      let item: Candidate;
+      if (!manual && cached && Number(db.get('officialAt')) + PERIOD > Date.now()) {
+        item = JSON.parse(cached) as Candidate;
+      } else {
+        item = await UpdateFlow.github(db, SELF_REPO, false);
+        if (item.source.identity !== '88596917/1497952778' || !item.digest ||
+          item.asset !== 'hap-debug-installer-' + item.source.tag.replace(/^v/, '') + '-unsigned.hap') throw new Error('官方发布身份或摘要异常');
+        db.set('official', JSON.stringify(item));
+        db.set('officialAt', String(Date.now()));
+      }
+      const tag = item.source.tag;
+      if (!Policy.higher(tag, LocalBundles.selfVersionName())) {
+        if (manual) this.notice = '安装器已是最新版本';
+        return;
+      }
+      if (!this.visible || (!manual && this.busy) || !Policy.remind(tag, LocalBundles.selfVersionName(), db.get('ignored'), manual)) return;
+      const choice = await this.getUIContext().getPromptAction().showDialog({
+        title: 'HAP调测安装器 ' + tag,
+        message: (item.size / 1048576).toFixed(1) + ' MB\n\n' + item.notes,
+        buttons: [{ text: '立即更新', color: this.palette().accent }, { text: '稍后更新', color: this.palette().textSecondary },
+          { text: '当前版本不再提醒', color: this.palette().textSecondary }] });
+      if (choice.index === 2) db.set('ignored', tag);
+      if (choice.index !== 0) return;
+      await RenewalService.waitForCurrent();
+      if (RenewalService.paused() || JobScheduler.runningJobIds().length) throw new Error('请等待当前任务完成');
+      await UpdateFlow.inspect(this.context(), item, SELF_BUNDLE);
+      await this.showUpdate(item);
+    } finally { this.selfChecking = false; }
+  }
+  private async showUpdate(item: Candidate): Promise<void> {
+    if (!item.job) throw new Error('未获取安装包');
+    try {
+      InstallRequests.stageLocal(item.job);
+      InstallRequests.update = item;
+      await this.getUIContext().getRouter().pushUrl({ url: 'pages/Installer' });
+    } catch (error) {
+      if (InstallRequests.update === item) {
+        InstallRequests.update = undefined;
+        InstallRequests.takeLocal();
+      }
+      LocalImport.discardPreview(this.context(), item.job);
+      throw error as Error;
+    }
+  }
+  private resolveUpdate(row?: Source, changeChannel: boolean = false): void {
+    this.action(async () => {
+      const context = this.context();
+      const db = new Updates(context);
+      const repo = row?.repo || Policy.repo(this.repo);
+      const preview = row ? (changeChannel ? !row.preview : row.preview) : this.channel === 1;
+      const ui = this.getUIContext();
+      this.notice = '正在获取发布信息和安装包…';
+      const item = await UpdateFlow.github(db, repo, preview, row?.pattern || '', ui);
+      const job = await UpdateFlow.inspect(context, item, row?.bundle);
+      let staged = false;
+      try {
+        const source = item.source;
+        if (source.bundle === SELF_BUNDLE) throw new Error('请在「我的」中检查安装器更新');
+        const previous = db.find(source.bundle);
+        source.revision = previous?.revision || '';
+        const reason = previous ? Policy.changes(previous, source) : '';
+        item.warning = [reason, item.warning].filter((s: string) => !!s).join('\n');
+        if (!row || row.paused || changeChannel || reason || row.pattern !== source.pattern) {
+          if (!await UpdateFlow.trust(ui, item)) { this.notice = ''; return; }
+          item.subscribe = true;
+        }
+        if (!item.digest && item.version && job.versionCode > item.version && item.subscribe) source.paused = true;
+        if (item.version && (!row || changeChannel || job.versionCode <= item.version)) {
+          if (item.subscribe) UpdateFlow.bind(db, item);
+          this.notice = source.paused ? '订阅已暂停，请手动确认无摘要版本' : item.subscribe ? '已启用自动更新' : '未发现更高的内部版本';
+          return;
+        }
+        this.notice = '';
+        staged = true;
+        await this.showUpdate(item);
+      } finally { if (!staged) LocalImport.discardPreview(context, job); }
+    });
+  }
+  private removeSource(row: Source): void {
+    this.action(async () => {
+      const result = await this.getUIContext().getPromptAction().showDialog({
+        title: '移除订阅？', message: row.title + ' 将停止自动更新。已安装应用、数据和续签记录会保留。',
+        buttons: [{ text: '取消', color: this.palette().textSecondary }, { text: '移除', color: this.palette().danger }] });
+      if (result.index === 1) new Updates(this.context()).save(row, true);
+    });
+  }
+  @Builder private updatesPanel() {
+    Column({ space: 12 }) {
+      this.heading('添加 GitHub 仓库')
+      TextInput({ text: this.repo, placeholder: '仓库网址或 owner/repo' }).maxLength(240)
+        .fontColor(this.palette().text).onChange((s: string) => { this.repo = s; })
+      OptionStrip({ labels: ['仅正式版', '包含预发布版'], active: this.channel, dark: this.dark(),
+        select: (i: number) => { this.channel = i; } })
+      this.note('自动签名更新风险较高。请仅添加信任的仓库。添加同一应用的新仓库可更换来源。')
+      Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
+        this.command('添加仓库', () => { this.resolveUpdate(); })
+        this.command('全部检查', () => {
+          this.action(async () => {
+            this.notice = '检查中…';
+            await RenewalService.updates(() => UpdateFlow.scan(this.context(), true));
+            this.notice = '检查完成';
+          });
+        })
+      }
+    }.width('100%').padding(18).alignItems(HorizontalAlign.Start).borderRadius(22).backgroundColor(this.palette().surface)
+    ForEach(this.sources, (row: Source) => {
+      Column({ space: 10 }) {
+        Row({ space: 12 }) {
+          HistoryIcon({ bundleName: row.bundle })
+          Column({ space: 4 }) {
+            this.heading(row.title)
+            this.note(row.repo + (row.preview ? ' · 包含预发布版' : ' · 仅正式版'))
+          }.layoutWeight(1)
+        }.width('100%')
+        this.note(row.bundle + '\n当前 ' + row.current + '   ·   最新 ' + row.latest)
+        Text((row.paused ? '已暂停  ' : '') + row.status).fontSize(14).fontColor(this.palette().accent)
+        this.note(row.checked ? '上次检查 ' + new Date(row.checked).toLocaleString() : '等待检查')
+        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
+          this.command(row.paused ? '重新确认' : '立即更新', () => { this.resolveUpdate(row); })
+          if (!row.paused) {
+            this.command('暂停', () => {
+              row.paused = true; row.status = ''; new Updates(this.context()).save(row);
+            })
+          }
+          this.command(row.preview ? '改为仅正式版' : '包含预发布版', () => { this.resolveUpdate(row, true); })
+          this.command('查看 Release', () => {
+            this.action(async () => {
+              await this.context().startAbility({ action: 'ohos.want.action.viewData',
+                uri: 'https://github.com/' + row.repo + '/releases/tag/' + encodeURIComponent(row.tag) });
+            });
+          })
+          this.command('移除订阅', () => { this.removeSource(row); })
+        }
+      }.width('100%').padding(18).alignItems(HorizontalAlign.Start).borderRadius(22).backgroundColor(this.palette().surface)
+    }, (row: Source) => row.revision)
+    Row({ space: 12 }) {
+      Text('允许移动网络自动下载').fontSize(15).fontColor(this.palette().text).layoutWeight(1)
+      Toggle({ type: ToggleType.Switch, isOn: this.mobile }).onChange((on: boolean) => {
+        new Updates(this.context()).set('mobile', on ? 'yes' : ''); this.mobile = on;
+      })
+    }.width('100%').padding(16).borderRadius(18).backgroundColor(this.palette().surface)
+    this.note('每 6 小时申请一次检查，实际时间由系统安排。请保持账号和无线调试可用。')
   }
   @Builder private minePanel() {
     Column({ space: 16 }) {
@@ -498,7 +666,8 @@ struct Index {
     }.width('100%').padding(18).alignItems(HorizontalAlign.Start).borderRadius(22).backgroundColor(this.palette().surface)
     Column({ space: 12 }) {
       this.heading('HAP调测安装器  ' + LocalBundles.selfVersionName())
-      this.note('基于 QSStore（MIT）改造，感谢 tonghongxiang 与上游贡献者。签名由 hapsigner-rs 提供，设备连接基于 Muka Rust HDC，归档使用 libarchive。')
+      this.command('检查更新', () => { this.action(() => this.checkSelf(true)); })
+      this.note('主体 AGPL-3.0-only，独立应用调用公开接口享有豁免，SDK 与示例采用 MIT。基于 QSStore（MIT）改造，感谢 tonghongxiang 与上游贡献者。签名由 hapsigner-rs 提供，设备连接基于 Muka Rust HDC，归档使用 libarchive。')
       Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(10), cross: LengthMetrics.vp(8) } }) {
         this.command('重新体验引导', () => {
           this.action(async () => {
@@ -543,12 +712,20 @@ struct Index {
         .id('bottom-tab-1').labelStyle({ selectedColor: this.navigationColor(true), unselectedColor: this.navigationColor(false) }))
     TabContent() {}
       .tabBar(BottomTabBarStyle.of({
+        normal: new SymbolGlyphModifier($r('sys.symbol.arrow_clockwise'))
+          .fontColor([this.navigationColor(false, true)]).fontSize(24).renderingStrategy(SymbolRenderingStrategy.SINGLE),
+        selected: new SymbolGlyphModifier($r('sys.symbol.arrow_clockwise'))
+          .fontColor([this.navigationColor(true, true)]).fontSize(24).renderingStrategy(SymbolRenderingStrategy.SINGLE)
+      }, '自动更新').iconStyle({ selectedColor: this.navigationColor(true, true), unselectedColor: this.navigationColor(false, true) })
+        .id('bottom-tab-2').labelStyle({ selectedColor: this.navigationColor(true), unselectedColor: this.navigationColor(false) }))
+    TabContent() {}
+      .tabBar(BottomTabBarStyle.of({
         normal: new SymbolGlyphModifier($r('sys.symbol.person'))
           .fontColor([this.navigationColor(false, true)]).fontSize(24).renderingStrategy(SymbolRenderingStrategy.SINGLE),
         selected: new SymbolGlyphModifier($r('sys.symbol.person_fill'))
           .fontColor([this.navigationColor(true, true)]).fontSize(24).renderingStrategy(SymbolRenderingStrategy.SINGLE)
       }, '我的').iconStyle({ selectedColor: this.navigationColor(true, true), unselectedColor: this.navigationColor(false, true) })
-        .id('bottom-tab-2').labelStyle({ selectedColor: this.navigationColor(true), unselectedColor: this.navigationColor(false) }))
+        .id('bottom-tab-3').labelStyle({ selectedColor: this.navigationColor(true), unselectedColor: this.navigationColor(false) }))
   }
 
   @Builder
@@ -600,7 +777,7 @@ struct Index {
       Scroll(this.scroller) {
         Column() {
           Row() {
-            Text(this.tab === 0 ? '本地' : this.tab === 1 ? '管理' : '我的').fontSize(22).fontWeight(FontWeight.Bold)
+            Text(this.tab === 0 ? '本地' : this.tab === 1 ? '管理' : this.tab === 2 ? '自动更新' : '我的').fontSize(22).fontWeight(FontWeight.Bold)
               .fontColor(this.palette().text).layoutWeight(1)
             if (this.busy) { LoadingProgress().width(24).height(24).color(this.palette().accent) }
           }.opacity(this.entrance).translate({ y: 18 * (1 - this.entrance) })
@@ -613,6 +790,7 @@ struct Index {
           Column({ space: 14 }) {
             if (this.tab === 0) { this.localPanel() }
             else if (this.tab === 1) { this.managementPanel() }
+            else if (this.tab === 2) { this.updatesPanel() }
             else { this.minePanel() }
           }.opacity(this.entrance).translate({ y: 48 * (1 - this.entrance) })
             .width('100%').padding({ bottom: StoreLayout.navigationHeight + this.dockBottom() + 16 })

@@ -19,6 +19,7 @@ export default class EntryAbility extends UIAbility {
     FirstRun.focus(this.context);
     if (!FirstRun.complete(this.context) || InstallerRuntime.visible(this.context)) return;
     InstallerRuntime.foreground(this.context);
+    AppStorage.setOrCreate<number>('entryForeground', Date.now());
     InstallerSetup.resume(this.context);
   }
   onBackground(): void {
@@ -26,6 +27,7 @@ export default class EntryAbility extends UIAbility {
     if (InstallerRuntime.visible(this.context)) InstallerRuntime.background(this.context);
   }
   onDestroy(): void {
+    InstallRequests.update = undefined;
     const unused = InstallRequests.takeLocal();
     InstallRequests.takeLocalFailure();
     try { if (unused) LocalImport.discardPreview(this.context, unused); }

@@ -1,3 +1,6 @@
+import { Candidate, UpdateFlow } from '../updates/UpdateFlow';
+import { Updates } from '../updates/Updates';
+import { SELF_BUNDLE } from '../updates/Policy';
 import { InstallerWindow } from '../theme/InstallerWindow';
 import { window } from '@kit.ArkUI';
 import { InstallerLayout } from '../installer/InstallerLayout';
@@ -44,6 +47,58 @@ struct Installer {
   @State private pixels: image.PixelMap | undefined = undefined;
   @State private submitting: boolean = false;
   @State private updating: boolean = false;
+  private candidate?: Candidate;
+  @State private releaseText: string = '';
+  @State private versionText: string = '';
+  private receiptKey(request: InstallRequest): string {
+    if (!request.caller || request.caller === SELF_BUNDLE || !/^[A-Za-z][\w]*(\.[A-Za-z][\w]*)+$/.test(request.caller) ||
+      !/^[\w.-]{1,64}$/.test(request.requestId)) throw new Error('无法核实调用应用或请求标识');
+    return 'request/' + request.caller + '/' + request.operation + '/' + request.requestId;
+  }
+  private async external(request: InstallRequest, token: number): Promise<Candidate | undefined> {
+    const key = this.receiptKey(request);
+    const db = new Updates(this.context());
+    if (request.query) {
+      if (!db.get(key)) throw new Error('没有该请求的记录');
+      await this.returnResult(JSON.parse(db.get(key)) as InstallResponse);
+      return undefined;
+    }
+    if (db.get(key)) throw new Error('该请求已处理，请使用新的请求标识或查询结果');
+    const ui = this.getUIContext();
+    this.message = '正在获取更新';
+    const item = request.operation === 'subscribe' ?
+      await UpdateFlow.github(db, request.link, request.preview, '', ui) :
+      await UpdateFlow.link(db, ui, request.link, request.notes, request.digest);
+    if (this.generation !== token || this.disposed) return undefined;
+    const job = await UpdateFlow.inspect(this.context(), item, request.caller);
+    if (this.generation !== token || this.disposed) {
+      LocalImport.discardPreview(this.context(), job);
+      return undefined;
+    }
+    if (request.operation === 'update') return item;
+    try {
+      item.source.revision = db.find(request.caller)?.revision || '';
+      const accepted = await UpdateFlow.trust(ui, item);
+      if (this.generation !== token || this.disposed) return undefined;
+      const response = new InstallResponse();
+      if (accepted) {
+        UpdateFlow.bind(db, item);
+        response.status = 'installed';
+      }
+      response.version = item.source.current;
+      await this.returnResult(response);
+    } finally { LocalImport.discardPreview(this.context(), job); }
+    return undefined;
+  }
+  private receipt(request: InstallRequest, response: InstallResponse): void {
+    if (!request.operation || request.query) return;
+    const db = new Updates(this.context());
+    let key = '';
+    try { key = this.receiptKey(request); } catch (_) { return; }
+    response.bundleName = request.caller;
+    response.subscribed = !!db.find(request.caller);
+    if (!db.get(key)) db.set(key, JSON.stringify(response));
+  }
   private savedResult?: InstallResponse;
   @State private canCancel: boolean = true;
   @State private layout: InstallerLayout = new InstallerLayout(390, 844);
@@ -98,6 +153,7 @@ struct Installer {
     if (request && this.local) request.id = -1;
     if (!request || this.request || (this.local && !InstallRequests.localPending())) return;
     this.submitting = false; this.approval = undefined; this.updating = false; this.savedResult = undefined;
+    this.releaseText = ''; this.versionText = ''; this.candidate = undefined;
     this.port = ''; this.selected = undefined; this.installed = undefined; this.title = 'HAP 安装包'; this.releasePixels();
     this.request = request; RenewalService.hold('interactive-' + request.id);
     const token = ++this.generation;
@@ -105,7 +161,20 @@ struct Installer {
     try {
       const failure = this.local ? InstallRequests.takeLocalFailure() : '';
       if (failure) throw new Error(failure);
-      const staged = this.local ? InstallRequests.takeLocal() : undefined;
+      if (this.local) {
+        this.candidate = InstallRequests.update;
+        InstallRequests.update = undefined;
+      } else if (request.operation) {
+        const next = await this.external(request, token);
+        if (!next || token !== this.generation) return;
+        this.candidate = next;
+      }
+      const staged = this.local ? InstallRequests.takeLocal() : this.candidate?.job;
+      if (this.candidate) {
+        const item = this.candidate;
+        this.releaseText = '来源：' + item.source.repo + '\n' + (item.warning ? item.warning + '\n' : '') + '\n' + item.notes;
+        this.versionText = (item.version ? item.source.current + ' → ' : '') + item.source.latest;
+      }
       if (!staged && !request.uri.startsWith('file://')) throw new Error('未收到可读取的本地安装包，请重新打开 HAP 文件');
       const previews = staged ? [staged] : await LocalImport.previewsFromUri(this.context(), request.uri);
       if (token !== this.generation || this.disposed) {
@@ -183,6 +252,9 @@ struct Installer {
     try { current = await new HdcDeviceBridge(this.context(), undefined, false).installedVersion(job.bundleName); }
     catch (_) { /* Only an explicit zero means the package is absent. */ }
     if (token !== this.generation || this.closing || this.disposed) return false;
+    if (this.candidate && this.candidate.version > 0 && current === 0) {
+      this.stage = 'blocked'; this.message = '无法更新'; this.detail = '应用已卸载'; return false;
+    }
     const reason = InstallPreflight.versionError(current, job.versionCode);
     if (reason) {
       const known = InstallPreflight.knownVersion(current);
@@ -225,6 +297,12 @@ struct Installer {
       if (token !== this.generation || this.closing || this.disposed) {
         await JobScheduler.cancel(context, store, this.installed); return;
       }
+      if (confirm && this.candidate) {
+        const current = await new HdcDeviceBridge(context, undefined, false).installedState(this.installed.bundleName);
+        if (current.versionCode !== this.candidate.version || current.fingerprint !== this.candidate.source.fingerprint ||
+          this.installed.bundleName !== this.candidate.source.bundle) throw new Error('应用身份或版本已变化，请重新检查');
+        if (this.installed.bundleName === SELF_BUNDLE) new Updates(context).set('selfJob', this.installed.id);
+      }
       const result = confirm && approval ? await InstallCoordinator.confirm(context, approval) :
         await InstallCoordinator.prepare(context, this.installed.id);
       if (token !== this.generation || this.closing || this.disposed) return;
@@ -265,6 +343,12 @@ struct Installer {
     const row = await InstallationHistory.installed(this.context(), job);
     const response = new InstallResponse();
     response.status = 'installed'; response.retained = !!row.originalPath; response.bundleName = job.bundleName;
+    response.version = job.versionName;
+    if (this.candidate?.subscribe) {
+      UpdateFlow.bind(new Updates(this.context()), this.candidate, job);
+      this.candidate.subscribe = false;
+    }
+    if (this.request) this.receipt(this.request, response);
     this.savedResult = response;
   }
   private async finish(open: boolean): Promise<void> {
@@ -305,6 +389,7 @@ struct Installer {
   private async returnResult(result: InstallResponse): Promise<void> {
     const request = this.request;
     if (!request) return;
+    this.receipt(request, result);
     RenewalService.release('interactive-' + request.id);
     this.request = undefined;
     if (this.local) {
@@ -345,6 +430,9 @@ struct Installer {
           Text(this.title).fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.dark() ? '#E6E6E6' : '#191919').textAlign(TextAlign.Center)
             .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).lineHeight('22fp').constraintSize({ maxWidth: '88%' })
             .height('44fp').margin({ top: Math.max(0, this.layout.nameY - this.layout.iconTop - this.layout.icon - 22) })
+          if (this.versionText) {
+            Text(this.versionText).fontSize(14).fontColor(this.dark() ? '#B3B3B3' : '#65676A').maxLines(2).width('86%').textAlign(TextAlign.Center)
+          }
           Row({ space: 10 }) {
             if (this.loading() || this.stage === 'ready' || this.stage === 'success' || this.stage === 'blocked') {
               Stack() {
@@ -358,10 +446,20 @@ struct Installer {
             Text(this.message).fontSize(16).fontWeight(FontWeight.Medium).lineHeight('22fp')
               .fontColor(this.dark() ? '#E6E6E6' : '#181818').textAlign(TextAlign.Center).flexShrink(1)
           }.alignItems(VerticalAlign.Center).justifyContent(FlexAlign.Center).width('91%').constraintSize({ minHeight: 26 })
-            .margin({ top: Math.max(8, this.layout.statusY - this.layout.nameY - 35) })
+            .margin({ top: Math.max(8, this.layout.statusY - this.layout.nameY - (this.versionText ? 55 : 35)) })
           if (this.detail) {
             Text(this.detail).fontSize(13).fontColor(this.dark() ? '#B3B3B3' : '#65676A').textAlign(TextAlign.Center).lineHeight('19fp')
               .width('89%').margin({ top: 4 })
+          }
+          if (this.releaseText) {
+            Column({ space: 8 }) {
+              Text('更新内容').fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.dark() ? '#EEEEEE' : '#191919')
+              Scroll() {
+                Text(this.releaseText).width('100%').fontSize(14).lineHeight('21fp').fontColor(this.dark() ? '#CCCCCC' : '#56585C')
+              }.constraintSize({ maxHeight: Math.min(240, Math.max(72, this.viewportHeight * 0.22)) })
+                .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
+            }.padding(16).width(this.layout.width).alignItems(HorizontalAlign.Start).borderRadius(20)
+              .backgroundColor(this.dark() ? '#191919' : '#FFFFFF').margin({ top: 18 })
           }
           if (this.stage === 'connect') {
             Text('在开发者选项中开启无线调试，按系统提示授权。').width('86%').fontColor(this.dark() ? '#B3B3B3' : '#65676A').fontSize(13).textAlign(TextAlign.Center).margin({ top: 12 })

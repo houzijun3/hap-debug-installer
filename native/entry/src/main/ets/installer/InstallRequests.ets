@@ -1,3 +1,4 @@
+import type { Candidate } from '../updates/UpdateFlow';
 import type { InstallJob } from '../jobs/InstallJob';
 import { Want } from '@kit.AbilityKit';
 
@@ -7,10 +8,19 @@ export class InstallRequest {
   requestId: string = '';
   callerCode: string = '';
   uri: string = '';
+  caller: string = '';
+  operation: string = '';
+  link: string = '';
+  digest: string = '';
+  notes: string = '';
+  preview: boolean = false;
+  query: boolean = false;
 }
 export class InstallResponse {
   status: InstallOutcome = 'cancelled';
   bundleName: string = '';
+  version: string = '';
+  subscribed: boolean = false;
   retained: boolean = false;
   opened: boolean = false;
   message: string = '';
@@ -18,6 +28,7 @@ export class InstallResponse {
 export class InstallRequests {
   // A picker grant belongs to EntryAbility. Keep its sandbox preview separate
   // from exported Want requests, including when both windows are in use.
+  static update?: Candidate;
   private static local?: InstallJob;
   private static failure: string = '';
   static localPending(): boolean { return !!InstallRequests.local || !!InstallRequests.failure; }
@@ -51,6 +62,19 @@ export class InstallRequests {
     request.uri = want.uri || (typeof streams === 'string' ? streams :
       Array.isArray(streams) && streams.length === 1 && typeof streams[0] === 'string' ? streams[0] as string : '');
     request.requestId = typeof want.parameters?.['requestId'] === 'string' ? want.parameters['requestId'] as string : '';
+    if (request.uri === 'hapdebuginstaller://update' || request.uri === 'hapdebuginstaller://subscribe') {
+      request.operation = request.uri.split('//')[1];
+      const param = (key: string): string => {
+        const value = want.parameters?.[key];
+        return typeof value === 'string' ? value : '';
+      };
+      request.caller = param('ohos.aafwk.param.callerBundleName');
+      request.query = want.parameters?.['query'] === true;
+      request.link = param(request.operation === 'subscribe' ? 'repository' : 'url');
+      request.digest = param('sha256');
+      request.notes = (param('version') + '\n' + param('notes')).trim().slice(0, 12000);
+      request.preview = want.parameters?.['preview'] === true;
+    }
     const code = want.parameters?.['ohos.extra.param.key.callerRequestCode'];
     if (typeof code === 'string') request.callerCode = code;
     else if (typeof code === 'number' && Number.isInteger(code)) request.callerCode = String(code);

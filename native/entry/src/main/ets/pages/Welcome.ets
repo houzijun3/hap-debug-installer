@@ -26,6 +26,7 @@ class Credit {
   }
 }
 const credits: Credit[] = [
+  new Credit('HAP调测安装器', 'houzijun3 · 公开接口调用豁免 · SDK 为 MIT', 'AGPL-3.0-only', 'https://github.com/houzijun3/hap-debug-installer'),
   new Credit('QSStore', 'tonghongxiang 和 QuietStart 贡献者', 'MIT', 'https://github.com/thx853068675-dev/QSStore'),
   new Credit('Muka Rust HDC', 'Attect 和 Qingqi 贡献者', 'MIT', 'https://github.com/Attect/muka_rust_hdc'),
   new Credit('hapsigner-rs', 'richerfu', 'MIT', 'https://github.com/harmony-contrib/hapsigner-rs'),
@@ -383,6 +384,7 @@ struct Welcome {
   }
   @Builder private info() {
     if (this.step === GuideStep.Privacy) {
+      this.item('更新与网络', '检查更新会访问 GitHub，外部更新会访问指定下载站。对方可见 IP 和请求路径。订阅、摘要和调用结果保存在本机。仅在你信任仓库后，才会自动下载、签名并更新。')
       this.item('华为账号与签名', '登录和申请调试授权时会访问华为服务，提交公钥、应用包名及设备标识。账号授权和签名私钥保存在本机，请妥善备份原签名材料。')
       this.item('本机无线调试', '通过你授权的本机连接，读取设备和已安装应用信息，用于检查版本、安装、打开和续期。')
       this.item('安装包与记录', '安装历史保存在本机。启用自动续期会保留原包，可在「管理」中删除。安装器会单独保留自身原包，必要时从 GitHub 获取并校验。')

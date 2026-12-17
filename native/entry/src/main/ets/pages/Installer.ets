@@ -469,7 +469,7 @@ struct Installer {
             Text(this.detail).fontSize(13).fontColor(this.dark() ? '#B3B3B3' : '#65676A').textAlign(TextAlign.Center).lineHeight('19fp')
               .width('89%').margin({ top: 4 })
           }
-          if (this.report.summary) {
+          if (this.stage === 'ready' && this.report.summary) {
             Column() {
               PermissionCard({ report: this.report, dark: this.dark() })
             }.width(this.layout.width).margin({ top: 18 })

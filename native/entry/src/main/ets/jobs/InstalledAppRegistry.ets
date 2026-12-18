@@ -519,12 +519,32 @@ export class InstalledAppRegistry {
     return version;
   }
 
+  static observeState(output: string, bundleName: string): InstalledSigningIdentity {
+    const start = output.indexOf('{');
+    if (start < 0 || output.includes('[Fail]')) throw new Error('应用信息不完整');
+    const row = JSON.parse(output.substring(start, output.lastIndexOf('}') + 1)) as Record<string, Object>;
+    InstalledAppRegistry.observeRow(row, bundleName);
+    const state = InstalledAppRegistry.signingIdentityFromRow(row, bundleName, false)!;
+    const permissions = row['reqPermissions'];
+    if (Array.isArray(permissions) && permissions.every((name: Object) => typeof name === 'string')) {
+      state.requested = (permissions as string[]).filter((name: string) => name.startsWith('ohos.permission.'));
+    }
+    return state;
+  }
+
   /** The display scan consumes one validated dump instead of parsing it three times. */
   static observe(output: string, bundleName: string): number {
     const startedAt = Date.now();
     const start = output.indexOf('{');
     if (start < 0 || output.includes('[Fail]')) throw new Error(I18n.t('设备未返回应用版本信息'));
     const row = JSON.parse(output.substring(start)) as Record<string, Object>;
+    const version = InstalledAppRegistry.observeRow(row, bundleName);
+    const elapsed = Date.now() - startedAt;
+    if (elapsed > 8) console.info('InstalledApps observation: bytes=' + output.length + ' elapsedMs=' + elapsed);
+    return version;
+  }
+
+  private static observeRow(row: Record<string, Object>, bundleName: string): number {
     const version = Number(row['versionCode']);
     if (String(row['name'] ?? '') !== bundleName || !Number.isSafeInteger(version) || version <= 0) {
       throw new Error(I18n.t('设备返回的应用身份或版本无效'));
@@ -534,8 +554,6 @@ export class InstalledAppRegistry {
     }
     InstalledAppRegistry.remember(bundleName, version);
     InstalledAppRegistry.rememberLauncherRow(row, bundleName);
-    const elapsed = Date.now() - startedAt;
-    if (elapsed > 8) console.info('InstalledApps observation: bytes=' + output.length + ' elapsedMs=' + elapsed);
     return version;
   }
 
@@ -551,7 +569,7 @@ export class InstalledAppRegistry {
     }
   }
   private static signingIdentityFromRow(row: Record<string, Object>,
-    bundleName: string): InstalledSigningIdentity | undefined {
+    bundleName: string, requireIdentity: boolean = true): InstalledSigningIdentity | undefined {
     const version = Number(row['versionCode'] ?? 0);
     if (String(row['name'] ?? '') !== bundleName || !Number.isSafeInteger(version) || version <= 0) {
       return undefined;
@@ -559,7 +577,7 @@ export class InstalledAppRegistry {
     const app = row['applicationInfo'] as Record<string, Object> | undefined;
     const fingerprint = String(app?.['fingerprint'] ?? '').replace(/[^0-9a-fA-F]/g, '').toUpperCase();
     const appIdentifier = String(row['appIdentifier'] ?? '');
-    if (fingerprint.length !== 64 && appIdentifier.length === 0) return undefined;
+    if (requireIdentity && fingerprint.length !== 64 && appIdentifier.length === 0) return undefined;
     const identity = new InstalledSigningIdentity();
     identity.versionCode = version;
     identity.versionName = String(row['versionName'] ?? '');

@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {loadEts} = require('./load_ets.cjs');
+const {AppQueryError}=loadEts('jobs/HdcDeviceBridge');
 const policy = loadEts('updates/Policy');
 const {Policy, Source} = policy;
 const app = {get:()=>0,setOrCreate(){}};
@@ -59,13 +60,13 @@ function fixture(){
   const core={fileIo:fs,hash:{hash:async()=>f.actual||'a'.repeat(64)},fileUri:{getUriFromPath:s=>s}};
   const storage=loadEts('updates/Updates',{'./Policy':policy,'@kit.ArkData':{preferences:{getPreferencesSync:()=>db}},
     '@kit.NetworkKit':net,'@kit.CoreFileKit':core},{AppStorage:app});
-  const bridge=class {async installedState(){if(f.offline)throw Error('offline');return state}};
+  const bridge=class {async installedState(){if(f.offline)throw new AppQueryError();return state}};
   const task={id:'job',bundleName:'me.demo',expectedSha256:'a'.repeat(64),versionCode:2,versionName:'2',cachePath:'p'};
   const coordinator={prepare:async()=>{f.prepare?.();return {...task,stage:1}},
     confirm:async(c,a)=>{assert.ok(a.valid());f.submits++;if(f.failed) throw Error('failed');
       return {...task,stage:2,installedFingerprint:'signer'}}};
   const {UpdateFlow,Candidate}=loadEts('updates/UpdateFlow',{'./Policy':policy,'./Updates':storage,
-    '@kit.CoreFileKit':core,'../jobs/HdcDeviceBridge':{HdcDeviceBridge:bridge},
+    '@kit.CoreFileKit':core,'../jobs/HdcDeviceBridge':{HdcDeviceBridge:bridge,AppQueryError},
     '../installer/RenewalService':{RenewalService:{paused:()=>false}},
     '../jobs/InstallJob':{InstallStage:{SIGNATURE_VERIFIED:1,INSTALLED:2}},
     '../jobs/InstallCoordinator':{InstallCoordinator:coordinator,InstallApproval:class {constructor(j,r,v){this.valid=v}}},
@@ -170,4 +171,60 @@ test('enabling a channel cannot grant the release permissions before installatio
   assert.deepEqual([...f.read().permissions],['net']);
   assert.equal(f.read().status,'等待权限确认');
   assert.equal(f.read().paused,true);
+});
+
+test('a missed observation does not erase a permission review on reconnect',async()=>{
+  const f=fixture();
+  f.row.status='等待权限确认';f.row.paused=true;f.store.save(f.row);
+  f.offline=true;await f.scan(true);
+  assert.ok(f.read().queryRetryAt>0);
+  assert.equal(f.read().status,'等待权限确认');
+  f.offline=false;await f.UpdateFlow.scan(f.context,false,true);
+  assert.equal(f.read().queryRetryAt,0);
+  assert.equal(f.read().status,'等待权限确认');
+  assert.equal(f.read().paused,true);
+  assert.equal(f.headers.length,0);
+  assert.equal(f.submits,0);
+});
+
+test('failure after preparation preserves the original and never confirms the stale job',async()=>{
+  const f=fixture();f.ready();f.prepare=()=>{f.offline=true};
+  await f.scan();
+  assert.equal(f.submits,0);
+  assert.equal(f.history,0);
+  assert.equal(f.read().installedCode,1);
+  assert.ok(f.read().queryRetryAt>0);
+  f.offline=false;f.prepare=undefined;f.ready();
+  await f.scan(true);
+  assert.equal(f.read().queryRetryAt,0);
+  assert.equal(f.read().status,'有可用更新');
+  assert.equal(f.submits,0);
+});
+
+test('a paused 0.1.11 subscription recovers from a persisted device error without auto-enabling',async()=>{
+  const f=fixture();
+  const legacy=f.read();
+  delete legacy.queryRetryAt;
+  legacy.status='无法核对目标设备上的应用，已保留原应用';
+  legacy.paused=true;
+  legacy.retry=Date.now()+60000;
+  f.store.set('sources',JSON.stringify([legacy]));
+  await f.scan();
+  assert.equal(f.read().paused,true);
+  assert.equal(f.read().queryRetryAt,0);
+  assert.equal(f.read().status,'请重新确认');
+  assert.equal(f.headers.length,0);
+  assert.equal(f.submits,0);
+});
+
+test('a changed signing identity pauses before a repository request even within the six-hour interval',async()=>{
+  const f=fixture();
+  f.row.checked=Date.now();f.store.save(f.row);
+  f.state.fingerprint='replacement';
+  await f.scan();
+  assert.ok(f.read().paused);
+  assert.equal(f.read().status,'身份变化，请重新确认');
+  assert.equal(f.read().fingerprint,'signer');
+  assert.equal(f.headers.length,0);
+  assert.equal(f.submits,0);
 });

@@ -21,7 +21,7 @@ export class InstallerSetup {
   private static loginTask?: Promise<DeveloperAccount>;
   private static preparing?: Promise<void>;
   private static preparedFor: string = '';
-  static async resume(context: common.UIAbilityContext): Promise<void> {
+  static async resume(context: common.UIAbilityContext, restored: boolean = false): Promise<void> {
     if (RenewalService.paused()) return;
     try {
       const db = new Updates(context);
@@ -46,7 +46,7 @@ export class InstallerSetup {
         AppStorage.setOrCreate<string>('selfStatus', '续签检查未完成，请稍后重试');
       });
       try {
-        if (new Updates(context).list().length) await RenewalService.updates(() => UpdateFlow.scan(context));
+        if (new Updates(context).list().length) await RenewalService.updates(() => UpdateFlow.scan(context, false, restored));
       } catch (_) { /* An interactive request owns the queue. */ }
     }
   }

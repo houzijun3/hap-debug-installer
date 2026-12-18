@@ -167,7 +167,7 @@ struct Index {
   private connectionChanged(): void {
     const restored = !this.linked && HdcDeviceBridge.deviceLinked();
     this.linked = HdcDeviceBridge.deviceLinked();
-    if (restored && this.visible && !this.busy) InstallerSetup.resume(this.context());
+    if (restored && this.visible && !this.busy) InstallerSetup.resume(this.context(), true);
   }
   private reload(): void {
     if (!this.visible) return;
@@ -252,7 +252,7 @@ struct Index {
     this.action(async () => {
       AppStorage.setOrCreate<boolean>('deviceAddressEditing', false);
       await InstallerSetup.connect(this.context(), this.port.trim());
-      InstallerSetup.resume(this.context());
+      InstallerSetup.resume(this.context(), true);
     });
   }
   private async importSelf(): Promise<void> {
@@ -514,6 +514,10 @@ struct Index {
         const source = item.source;
         if (source.bundle === SELF_BUNDLE) throw new Error('请在「我的」中检查安装器更新');
         const previous = db.find(source.bundle);
+        if (previous?.queryRetryAt) {
+          previous.queryRetryAt = 0;
+          db.save(previous);
+        }
         source.revision = previous?.revision || '';
         if (previous && item.baseline !== undefined) previous.permissions = item.baseline.slice();
         const reason = previous ? Policy.changes(previous, source) : '';
@@ -572,6 +576,7 @@ struct Index {
         }.width('100%')
         this.note(row.bundle + '\n当前 ' + row.current + '   ·   最新 ' + row.latest)
         Text((row.paused ? '已暂停  ' : '') + row.status).fontSize(14).fontColor(this.palette().accent)
+        if (row.queryRetryAt) { this.note('暂时无法获取应用信息') }
         this.note(row.checked ? '上次检查 ' + new Date(row.checked).toLocaleString() : '等待检查')
         Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
           this.command(row.status === '等待权限确认' ? '查看权限' : row.paused ? '重新确认' : '立即更新', () => { this.resolveUpdate(row); })

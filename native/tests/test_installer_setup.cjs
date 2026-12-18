@@ -166,3 +166,50 @@ test('unsigned installer updates are inspected before signing and only the signe
   await runtime.verifySignature(job);
   assert.deepEqual(calls, ['signed.hap']);
 });
+
+function fitReview(w, h, scale = 1, notes = 900, insets = [32,20,0,0]) {
+  const { InstallerLayout, InstallerMeasurements, InstallerFit } = loadEts('installer/InstallerLayout');
+  const layout = new InstallerLayout(w, h, ...insets);
+  const sizes = Object.assign(new InstallerMeasurements(), {
+    available: h - layout.bottom - layout.button * 2 - layout.gap,
+    title: 62 * scale, status: Math.max(26,22 * scale), permission: 40 + 38 * scale,
+    heading: 20 * scale, notes
+  });
+  const fit = new InstallerFit(layout, sizes, true, true, true);
+  const total = fit.top + fit.icon + fit.nameGap + sizes.title + fit.statusGap + sizes.status +
+    2 * fit.cardGap + sizes.permission + 40 + sizes.heading + Math.min(notes,fit.notesMax) + fit.bottom;
+  return { layout, sizes, fit, total };
+}
+
+test('long notes stay inside the card on phones and tablets, including asymmetric safe areas', () => {
+  for (const [w,h] of [[320,568],[320,600],[360,720],[375,812],[390,844],[443.5,960],[820,1180],[1280,800]]) {
+    for (const inset of [[32,20,0,0],[40,34,12,0]]) {
+      const { layout,sizes,fit,total } = fitReview(w,h,1,900,inset);
+      assert.ok(total <= sizes.available, w+'x'+h+' overflowed by '+(total-sizes.available));
+      assert.ok(fit.top >= inset[0]+6 && fit.icon >= 42 && fit.notesMax >= 63);
+      assert.ok(layout.bottom >= inset[1]+8);
+    }
+  }
+});
+
+test('short notes shrink naturally; a large screen preserves the reference header', () => {
+  const {fit,layout,total,sizes}=fitReview(443.5,960,1,21);
+  assert.equal(fit.top,layout.iconTop);
+  assert.equal(fit.icon,layout.icon);
+  assert.equal(fit.cardGap,18);
+  assert.ok(total < sizes.available-100);
+  const big=fitReview(390,844,1.5);
+  assert.ok(big.total <= big.sizes.available);
+  assert.ok(big.fit.notesMax < fitReview(390,844).fit.notesMax);
+});
+
+test('short landscape and huge type keep a readable body and allow overflow above the actions', () => {
+  for(const [w,h,scale] of [[844,390,1],[640,320,1.5],[320,480,2]]) {
+    const {fit,total,sizes}=fitReview(w,h,scale);
+    assert.ok(total>sizes.available);
+    assert.equal(fit.icon,42);
+    assert.equal(fit.top,38);
+    assert.equal(fit.cardGap,8);
+    assert.ok(fit.notesMax>=63);
+  }
+});

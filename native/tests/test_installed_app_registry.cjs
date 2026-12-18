@@ -572,3 +572,52 @@ test('an official label lookup cannot write its old name into a replacement inst
   await assert.rejects(pending, /应用状态已变化/);
   assert.equal(f.registry.displayName(rockBundle), '米哈游启动器'); assert.equal(f.registry.isAppGallery(rockBundle), false);
 });
+
+function liveQuery(details, list = names, restore = true) {
+  const { loadEts } = require('./load_ets.cjs');
+  const registry = loadEts('jobs/InstalledAppRegistry');
+  const waits = [];
+  const { HdcDeviceBridge } = loadEts('jobs/HdcDeviceBridge', {
+    './InstalledAppRegistry': registry
+  }, { setTimeout: (done, delay) => { waits.push(delay); done(); } });
+  const bridge = new HdcDeviceBridge({}, undefined, restore);
+  bridge.connected = async () => true;
+  bridge.command = async op => {
+    if (op === 6) return list;
+    assert.equal(op, 3);
+    const detail = details.shift();
+    if (detail instanceof Error) throw detail;
+    return detail;
+  };
+  return { bridge, waits, registry: registry.InstalledAppRegistry };
+}
+test('presence without details retries the live query and returns only the recovered snapshot', async () => {
+  const ok = JSON.stringify({ name: bundle, versionCode: 12, reqPermissions: ['ohos.permission.CAMERA'],
+    applicationInfo: { fingerprint: 'cd'.repeat(32) } });
+  const f = liveQuery(['{"name":', 'error: not available', ok]);
+  const result = await f.bridge.installedState(bundle);
+  assert.deepEqual(f.waits, [300, 800]);
+  assert.equal(result.versionCode, 12);
+  assert.equal(result.fingerprint, 'CD'.repeat(32));
+  assert.deepEqual([...result.requested], ['ohos.permission.CAMERA']);
+});
+test('uncertain details never authorize an uninstall or a cached update', async () => {
+  const f = liveQuery([new Error('offline'), '[Fail] closed', ''], 'ID: 100:\ncom.test.another\n');
+  f.registry.remember(bundle, 8);
+  await assert.rejects(f.bridge.installedState(bundle), /暂时无法获取应用信息/);
+  assert.deepEqual(f.waits, [300, 800]);
+  assert.equal(f.registry.version(bundle), 8);
+  const absent = liveQuery(['error: not installed'], 'ID: 100:\n' + end);
+  assert.equal((await absent.bridge.installedState(bundle)).versionCode, 0);
+});
+test('confirmation cannot silently reconnect; preparation can recover after a lost link', async () => {
+  const f = liveQuery([JSON.stringify({name:bundle, versionCode:12})]);
+  let probes = 0;
+  f.bridge.connected = async () => ++probes > 1;
+  assert.equal((await f.bridge.installedState(bundle)).versionCode, 12);
+  assert.deepEqual(f.waits, [300]);
+  const confirm = liveQuery([], names, false);
+  confirm.bridge.connected = async () => false;
+  await assert.rejects(confirm.bridge.installedState(bundle), /暂时无法获取应用信息/);
+  assert.equal(confirm.waits.length, 0);
+});

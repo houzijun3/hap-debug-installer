@@ -30,7 +30,21 @@ export class Updates {
     this.db.putSync(key, value);
     this.db.flushSync();
   }
-  list(): Source[] { return JSON.parse(this.get('sources') || '[]') as Source[]; }
+  list(): Source[] {
+    const rows = JSON.parse(this.get('sources') || '[]') as Source[];
+    for (const row of rows) {
+      // 0.1.11 could overwrite the pause reason with the last failed observation.
+      if (row.queryRetryAt === undefined &&
+        (row.status === '无法核对目标设备上的应用，已保留原应用' || row.status === '目标设备已断开' ||
+          row.status === 'The target device is disconnected' ||
+          row.status === 'Could not verify the app on the target device; the original app was kept')) {
+        row.status = row.paused ? '请重新确认' : '';
+        row.queryRetryAt = 1;
+        row.retry = 0;
+      }
+    }
+    return rows;
+  }
   find(bundle: string): Source | undefined { return this.list().find((s: Source) => s.bundle === bundle); }
   save(row: Source, remove: boolean = false): void {
     const rows = this.list();

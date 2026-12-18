@@ -10,6 +10,10 @@ import { PrivacyConsent } from '../data/PrivacyConsent';
 import { DeviceInstallTarget } from './DeviceInstallTarget';
 import { I18n } from '../data/I18n';
 
+export class AppQueryError extends Error {
+  constructor() { super('暂时无法获取应用信息'); }
+}
+
 export interface FixedPortSettings { enabled: boolean; port: number; resetPending?: boolean; }
 
 // One embedded host, independent command lanes per authenticated device.
@@ -478,35 +482,39 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
     return this.readInstalledVersion(bundleName, persistResult);
   }
 
-  /** A version observation is usable even when privileged signing details are unavailable. */
-  async installedState(bundleName:string):Promise<InstalledSigningIdentity>{
-    if(!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(bundleName))throw new Error(I18n.t('应用包名无效'));
-    if(!await this.connected())throw new Error(I18n.t('目标设备已断开'));
-    const output=await this.command(3,bundleName);
-    try{
-      const row=JSON.parse(output.substring(output.indexOf('{'),output.lastIndexOf('}')+1)) as Record<string,Object>;
-      const code=Number(row['versionCode']);
-      if(row['name']!==bundleName||!Number.isSafeInteger(code)||code<=0)throw new Error(I18n.t('版本信息无效'));
-      const state=InstalledAppRegistry.parseSigningIdentity(output,bundleName)??new InstalledSigningIdentity();
-      const permissions = row['reqPermissions'];
-      if (Array.isArray(permissions) && permissions.every((name: Object) => typeof name === 'string')) {
-        state.requested = (permissions as string[]).filter((name: string) => name.startsWith('ohos.permission.'));
+  /** Only a completed inventory can prove absence. Retry reads, never installation. */
+  async installedState(bundleName: string): Promise<InstalledSigningIdentity> {
+    if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(bundleName)) {
+      throw new Error(I18n.t('应用包名无效'));
+    }
+    await InstalledAppRegistry.load(this.context);
+    for (const delay of [0, 300, 800]) {
+      if (delay) await new Promise<void>((resolve: () => void) => setTimeout(resolve, delay));
+      PrivacyConsent.assertBusinessAllowed();
+      try {
+        if (!await this.connected()) {
+          if (!this.restoreLink) break;
+          continue;
+        }
+        const revision = InstalledAppRegistry.observationRevision(bundleName);
+        const output = await this.command(3, bundleName);
+        if (revision !== InstalledAppRegistry.observationRevision(bundleName) || output.includes('[Fail]')) continue;
+        if (output.includes('{')) {
+          const state = InstalledAppRegistry.observeState(output, bundleName);
+          const observed = InstalledAppRegistry.observationRevision(bundleName);
+          await InstalledAppRegistry.persist(this.context).catch(() => {});
+          if (observed === InstalledAppRegistry.observationRevision(bundleName)) return state;
+          continue;
+        }
+        const names = InstalledAppRegistry.parseNames(await this.command(6));
+        if (names && !names.has(bundleName) && revision === InstalledAppRegistry.observationRevision(bundleName)) {
+          return new InstalledSigningIdentity();
+        }
+      } catch (_) {
+        PrivacyConsent.assertBusinessAllowed();
       }
-      state.versionCode=code;state.versionName=String(row['versionName']??'');
-      state.updateTime=Number(row['updateTime']??0);
-      if(!Number.isSafeInteger(state.updateTime)||state.updateTime<0)state.updateTime=0;
-      const app=row['applicationInfo'] as Record<string,Object>|undefined;
-      const source=String(app?.['installSource']??row['installSource']??'').toLowerCase();
-      state.appGallery=String(app?.['appProvisionType']??'').toLowerCase()!=='debug'&&
-        (String(app?.['appDistributionType']??'').toLowerCase()==='app_gallery'||
-          source==='com.huawei.hmsapp.appgallery'||source==='com.huawei.appmarket');
-      state.displayName=String(row['displayName']??'');
-      if(!this.target)try{InstalledAppRegistry.observe(output,bundleName);await InstalledAppRegistry.persist(this.context);}catch(_){}
-      return state;
-    }catch(_){}
-    const names=InstalledAppRegistry.parseNames(await this.command(6));
-    if(names&&!names.has(bundleName))return new InstalledSigningIdentity();
-    throw new Error(I18n.t('无法核对目标设备上的应用，已保留原应用'));
+    }
+    throw new AppQueryError();
   }
 
   /** 批量扫描已经核过链路，不为每个包重复读取 UDID 或重连。 */

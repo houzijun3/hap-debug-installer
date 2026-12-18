@@ -2,7 +2,7 @@ import { promptAction } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { fileUri, fileIo } from '@kit.CoreFileKit';
 import { AccountService } from '../data/AccountService';
-import { HdcDeviceBridge } from '../jobs/HdcDeviceBridge';
+import { AppQueryError, HdcDeviceBridge } from '../jobs/HdcDeviceBridge';
 import { InstallDeviceCompatibility } from '../jobs/InstallDeviceCompatibility';
 import { InstallJob, InstallStage } from '../jobs/InstallJob';
 import { LocalImport } from '../jobs/LocalImport';
@@ -159,7 +159,9 @@ export class UpdateFlow {
       job.versionCode <= item.version || UpdateFlow.reviewPermissions(item) || Policy.changes(row, item.source)) throw new Error('需要手动确认');
     const store = await JobStore.open(context);
     const revision = AppStorage.get<number>('accountRevision') ?? 0;
-    const valid = (): boolean => !RenewalService.paused() && !row.paused && db.find(row.bundle)?.revision === row.revision;
+    const link = AppStorage.get<number>('wirelessLinkRevision') ?? 0;
+    const valid = (): boolean => (AppStorage.get<number>('wirelessLinkRevision') ?? 0) === link &&
+      !RenewalService.paused() && !row.paused && db.find(row.bundle)?.revision === row.revision;
     if (!valid()) throw new Error('等待安装队列空闲');
     let task = await LocalImport.commitPreview(context, store, job, false, '');
     try {
@@ -190,22 +192,32 @@ export class UpdateFlow {
       if (task.stage !== InstallStage.INSTALLED) await JobScheduler.cancel(context, store, task).catch(() => {});
     }
   }
-  static async scan(context: common.UIAbilityContext, manual: boolean = false): Promise<void> {
+  static async scan(context: common.UIAbilityContext, manual: boolean = false, restored: boolean = false): Promise<void> {
     const db = new Updates(context);
     const bridge = new HdcDeviceBridge(context);
     for (const row of db.list()) {
       if (RenewalService.paused()) break;
-      if (!manual && row.retry > Date.now()) continue;
+      const recovering = !!row.queryRetryAt;
+      if (!manual && (recovering ? !restored && row.queryRetryAt > Date.now() : row.retry > Date.now())) continue;
+      const lastCheck = row.checked;
       let item: Candidate | undefined;
       try {
         const state = await bridge.installedState(row.bundle);
+        if (RenewalService.paused() || db.find(row.bundle)?.revision !== row.revision) continue;
         if (state.versionCode === 0) { db.save(row, true); continue; }
+        row.queryRetryAt = 0;
         const changed = row.installedCode !== state.versionCode;
         if (changed) row.seen = '';
         row.installedCode = state.versionCode;
         row.current = state.versionName || String(state.versionCode);
-        if (row.paused || (!changed && !manual && row.checked + PERIOD > Date.now() && !row.retry)) {
-          if (changed) db.save(row);
+        if (!row.paused && state.fingerprint && state.fingerprint !== row.fingerprint) {
+          row.paused = true;
+          row.status = '身份变化，请重新确认';
+          db.save(row);
+          continue;
+        }
+        if (row.paused || (!changed && !manual && !recovering && row.checked + PERIOD > Date.now() && !row.retry)) {
+          if (changed || recovering) db.save(row);
           continue;
         }
         row.retry = 0;
@@ -248,9 +260,14 @@ export class UpdateFlow {
           }
         }
       } catch (error) {
-        row.status = String(error).replace(/^Error: /, '').slice(0, 240);
-        if (/请选择|手动选择|仓库已转移/.test(row.status)) row.paused = true;
-        row.retry = Date.now() + 60000;
+        if (error instanceof AppQueryError) {
+          row.checked = lastCheck;
+          row.queryRetryAt = Date.now() + 60000;
+        } else {
+          row.status = String(error).replace(/^Error: /, '').slice(0, 240);
+          if (/请选择|手动选择|仓库已转移/.test(row.status)) row.paused = true;
+          row.retry = Date.now() + 60000;
+        }
       } finally {
         if (item?.job) LocalImport.discardPreview(context, item.job);
       }

@@ -34,6 +34,7 @@ export class Source {
   tag: string = '';
   checked: number = 0;
   retry: number = 0;
+  queryRetryAt: number = 0;
   paused: boolean = false;
   status: string = '';
   seen: string = '';

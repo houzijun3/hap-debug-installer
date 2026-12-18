@@ -5,7 +5,7 @@ import { Updates } from '../updates/Updates';
 import { SELF_BUNDLE } from '../updates/Policy';
 import { InstallerWindow } from '../theme/InstallerWindow';
 import { window } from '@kit.ArkUI';
-import { InstallerLayout } from '../installer/InstallerLayout';
+import { InstallerFit, InstallerLayout, InstallerMeasurements } from '../installer/InstallerLayout';
 import { InstallerRuntime } from '../installer/InstallerRuntime';
 import { InstallerSetup } from '../installer/InstallerSetup';
 import { BackgroundInstallTask } from '../jobs/BackgroundInstallTask';
@@ -22,7 +22,7 @@ import { JobScheduler } from '../jobs/JobScheduler';
 import { InstallApproval, InstallCoordinator } from '../jobs/InstallCoordinator';
 import { InstallTaskState, InstallTaskSnapshot } from '../jobs/InstallTaskState';
 import { InstallPreflight } from '../jobs/InstallPreflight';
-import { HdcDeviceBridge } from '../jobs/HdcDeviceBridge';
+import { AppQueryError, HdcDeviceBridge } from '../jobs/HdcDeviceBridge';
 import { AccountService } from '../data/AccountService';
 import { InstallDeviceCompatibility } from '../jobs/InstallDeviceCompatibility';
 
@@ -105,6 +105,11 @@ struct Installer {
   private savedResult?: InstallResponse;
   @State private canCancel: boolean = true;
   @State private layout: InstallerLayout = new InstallerLayout(390, 844);
+  private sizes: InstallerMeasurements = new InstallerMeasurements();
+  @State private fit: InstallerFit = new InstallerFit(this.layout, this.sizes, false, false, false);
+  @State private scrollHeight: number = 0;
+  @State private contentHeight: number = 0;
+  @State private notesHeight: number = 0;
   @State private port: string = '';
   private local: boolean = false;
   private selected: InstallJob | undefined;
@@ -157,11 +162,13 @@ struct Installer {
     if (!request || this.request || (this.local && !InstallRequests.localPending())) return;
     this.submitting = false; this.approval = undefined; this.updating = false; this.savedResult = undefined;
     this.report = new PermissionReport();
+    this.sizes.permission = 0; this.sizes.notes = 0; this.notesHeight = 0;
     this.releaseText = ''; this.versionText = ''; this.candidate = undefined;
     this.port = ''; this.selected = undefined; this.installed = undefined; this.title = 'HAP 安装包'; this.releasePixels();
     this.request = request; RenewalService.hold('interactive-' + request.id);
     const token = ++this.generation;
     this.stage = 'checking'; this.message = '正在检查'; this.detail = ''; this.canCancel = true;
+    this.refit();
     try {
       const failure = this.local ? InstallRequests.takeLocalFailure() : '';
       if (failure) throw new Error(failure);
@@ -245,6 +252,29 @@ struct Installer {
       const safe = InstallerWindow.insets(this.getUIContext());
       this.layout = new InstallerLayout(width, height, safe.top, safe.bottom, safe.left, safe.right);
     } catch (_) { this.layout = new InstallerLayout(width, height); }
+    this.refit();
+  }
+
+  private refit(): void {
+    if (this.sizes.available <= 0) return;
+    // Keep the header aligned while the cards disappear on submission.
+    const review = this.stage === 'ready' || this.stage === 'installing' || this.stage === 'success';
+    this.fit = new InstallerFit(this.layout, this.sizes, !!this.versionText,
+      review && !!this.report.summary, review && !!this.releaseText);
+  }
+
+  private measured(part: string, area: SizeOptions): void {
+    const h = Number(area.height);
+    if (!Number.isFinite(h) || h <= 0) return;
+    switch (part) {
+      case 'available': this.sizes.available = h; this.scrollHeight = h; break;
+      case 'title': this.sizes.title = h; break;
+      case 'status': this.sizes.status = h; break;
+      case 'permission': this.sizes.permission = h; break;
+      case 'heading': this.sizes.heading = h; break;
+      case 'notes': this.sizes.notes = h; this.notesHeight = h; break;
+    }
+    this.refit();
   }
   private progress(rows: InstallTaskSnapshot[]): void {
     if (!this.installed || this.disposed || this.stage !== 'preparing') return;
@@ -255,11 +285,12 @@ struct Installer {
     this.detail = row.waitingFor || (row.phase === 'transfer' && row.total > 0 ?
       '正在传输 ' + Math.round(100 * row.received / row.total) + '%' : '');
   }
-  private async checkVersion(job: InstallJob, token: number): Promise<boolean> {
+  private async checkVersion(job: InstallJob, token: number, restoreLink: boolean = false): Promise<boolean> {
     let current = -1;
+    let unavailable = false;
     try {
       const context = this.context();
-      const state = await new HdcDeviceBridge(context, undefined, false).installedState(job.bundleName);
+      const state = await new HdcDeviceBridge(context, undefined, restoreLink).installedState(job.bundleName);
       current = state.versionCode;
       const previous = current > 0 ? await InstallationHistory.baseline(context, job.bundleName, state).catch(() => undefined) : undefined;
       if (token !== this.generation || this.closing || this.disposed) return false;
@@ -268,12 +299,12 @@ struct Installer {
       compared.compare(current > 0, previous);
       this.report = compared;
     }
-    catch (_) { /* Only an explicit zero means the package is absent. */ }
+    catch (error) { unavailable = error instanceof AppQueryError; }
     if (token !== this.generation || this.closing || this.disposed) return false;
     if (this.candidate && this.candidate.version > 0 && current === 0) {
       this.stage = 'blocked'; this.message = '无法更新'; this.detail = '应用已卸载'; return false;
     }
-    const reason = InstallPreflight.versionError(current, job.versionCode);
+    const reason = unavailable ? '暂时无法获取应用信息' : InstallPreflight.versionError(current, job.versionCode);
     if (reason) {
       const known = InstallPreflight.knownVersion(current);
       this.stage = known ? 'blocked' : 'retry';
@@ -296,13 +327,14 @@ struct Installer {
     const token = this.generation;
     const revision = AppStorage.get<number>('accountRevision') ?? 0;
     const context = this.context();
+    let recheck = false;
     this.submitting = true; this.canCancel = !confirm;
     this.stage = confirm ? 'installing' : 'preparing';
     this.message = confirm ? (this.updating ? '正在更新' : '正在安装') : '正在检查'; this.detail = '';
     try {
       await RenewalService.waitForCurrent();
       if (token !== this.generation || this.closing || this.disposed) return;
-      if (!confirm && this.selected && !await this.checkVersion(this.selected, token)) return;
+      if (!confirm && this.selected && !await this.checkVersion(this.selected, token, true)) return;
       const store = await JobStore.open(context);
       if (token !== this.generation || this.closing || this.disposed) return;
       if (!confirm && this.selected) {
@@ -319,7 +351,14 @@ struct Installer {
         const current = await new HdcDeviceBridge(context, undefined, false).installedState(this.installed.bundleName);
         if (current.versionCode !== this.candidate.version || current.fingerprint !== this.candidate.source.fingerprint ||
           this.installed.bundleName !== this.candidate.source.bundle) throw new Error('应用身份或版本已变化，请重新检查');
-        if (this.installed.bundleName === SELF_BUNDLE) new Updates(context).set('selfJob', this.installed.id);
+      }
+      if (token !== this.generation || this.closing || this.disposed) return;
+      if (confirm && (!approval?.current() || !HdcDeviceBridge.deviceLinked())) {
+        recheck = true;
+        return;
+      }
+      if (confirm && this.candidate && this.installed.bundleName === SELF_BUNDLE) {
+        new Updates(context).set('selfJob', this.installed.id);
       }
       const result = confirm && approval ? await InstallCoordinator.confirm(context, approval) :
         await InstallCoordinator.prepare(context, this.installed.id);
@@ -332,7 +371,7 @@ struct Installer {
           this.stage = 'retry'; this.message = '安装环境已变化'; this.detail = '请重新检查'; return;
         }
         this.approval = prepared;
-        this.stage = 'ready'; this.message = '安装包检查通过'; this.detail = ''; return;
+        this.stage = 'ready'; this.message = '安装包检查通过'; this.detail = ''; this.refit(); return;
       }
       if (result.stage === InstallStage.WAITING_ACCOUNT || result.stage === InstallStage.WAITING_DEVICE ||
         result.stage === InstallStage.WAITING_NETWORK || result.stage === InstallStage.RETRYABLE_ERROR) {
@@ -347,12 +386,20 @@ struct Installer {
         this.stage = 'success'; this.message = this.updating ? '更新完成' : '安装完成';
       }
     } catch (error) {
-      if (token === this.generation && !this.closing && !this.disposed) { this.stage = 'blocked'; this.message = '无法安装'; this.detail = String(error).replace(/^(Error: )+/, ''); }
+      if (token === this.generation && !this.closing && !this.disposed) {
+        if (error instanceof AppQueryError) {
+          recheck = confirm && (!approval?.current() || !HdcDeviceBridge.deviceLinked());
+          this.stage = 'retry'; this.message = '安装已暂停'; this.detail = error.message;
+        } else {
+          this.stage = 'blocked'; this.message = '无法安装'; this.detail = String(error).replace(/^(Error: )+/, '');
+        }
+      }
     } finally {
       if (token === this.generation) {
         if (confirm) this.approval = undefined;
         this.submitting = false; this.canCancel = true;
         this.requestChanged();
+        if (recheck && this.request) await this.checkSetup(token);
       }
     }
   }
@@ -443,14 +490,17 @@ struct Installer {
     Column() {
       Scroll() {
         Column() {
-          Image(this.pixels ?? $r('app.media.app_icon')).width(this.layout.icon).height(this.layout.icon)
-            .objectFit(ImageFit.Contain).borderRadius(this.layout.icon * 0.17).margin({ top: this.layout.iconTop })
-          Text(this.title).fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.dark() ? '#E6E6E6' : '#191919').textAlign(TextAlign.Center)
-            .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).lineHeight('22fp').constraintSize({ maxWidth: '88%' })
-            .height('44fp').margin({ top: Math.max(0, this.layout.nameY - this.layout.iconTop - this.layout.icon - 22) })
-          if (this.versionText) {
-            Text(this.versionText).fontSize(14).fontColor(this.dark() ? '#B3B3B3' : '#65676A').maxLines(2).width('86%').textAlign(TextAlign.Center)
-          }
+          Image(this.pixels ?? $r('app.media.app_icon')).width(this.fit.icon).height(this.fit.icon)
+            .objectFit(ImageFit.Contain).borderRadius(this.fit.icon * 0.17).margin({ top: this.fit.top })
+          Column() {
+            Text(this.title).fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.dark() ? '#E6E6E6' : '#191919').textAlign(TextAlign.Center)
+              .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).lineHeight('22fp').constraintSize({ maxWidth: '88%' })
+              .height('44fp')
+            if (this.versionText) {
+              Text(this.versionText).fontSize(14).fontColor(this.dark() ? '#B3B3B3' : '#65676A').maxLines(2).width('86%').textAlign(TextAlign.Center)
+            }
+          }.width('100%').margin({ top: this.fit.nameGap })
+            .onSizeChange((_old: SizeOptions, area: SizeOptions) => this.measured('title', area))
           Row({ space: 10 }) {
             if (this.loading() || this.stage === 'ready' || this.stage === 'success' || this.stage === 'blocked') {
               Stack() {
@@ -464,7 +514,8 @@ struct Installer {
             Text(this.message).fontSize(16).fontWeight(FontWeight.Medium).lineHeight('22fp')
               .fontColor(this.dark() ? '#E6E6E6' : '#181818').textAlign(TextAlign.Center).flexShrink(1)
           }.alignItems(VerticalAlign.Center).justifyContent(FlexAlign.Center).width('91%').constraintSize({ minHeight: 26 })
-            .margin({ top: Math.max(8, this.layout.statusY - this.layout.nameY - (this.versionText ? 55 : 35)) })
+            .margin({ top: this.fit.statusGap })
+            .onSizeChange((_old: SizeOptions, area: SizeOptions) => this.measured('status', area))
           if (this.detail) {
             Text(this.detail).fontSize(13).fontColor(this.dark() ? '#B3B3B3' : '#65676A').textAlign(TextAlign.Center).lineHeight('19fp')
               .width('89%').margin({ top: 4 })
@@ -472,25 +523,34 @@ struct Installer {
           if (this.stage === 'ready' && this.report.summary) {
             Column() {
               PermissionCard({ report: this.report, dark: this.dark() })
-            }.width(this.layout.width).margin({ top: 18 })
+            }.width(this.layout.width).margin({ top: this.fit.cardGap })
+              .onSizeChange((_old: SizeOptions, area: SizeOptions) => this.measured('permission', area))
           }
           if (this.stage === 'ready' && this.releaseText) {
             Column({ space: 8 }) {
               Text('更新内容').fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.dark() ? '#EEEEEE' : '#191919')
+                .onSizeChange((_old: SizeOptions, area: SizeOptions) => this.measured('heading', area))
               Scroll() {
                 Text(this.releaseText).width('100%').fontSize(14).lineHeight('21fp').fontColor(this.dark() ? '#CCCCCC' : '#56585C')
-              }.constraintSize({ maxHeight: Math.min(240, Math.max(72, this.viewportHeight * 0.22)) })
-                .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
+                  .onSizeChange((_old: SizeOptions, area: SizeOptions) => this.measured('notes', area))
+              }.constraintSize({ maxHeight: this.fit.notesMax })
+                .enableScrollInteraction(this.notesHeight > this.fit.notesMax)
+                .edgeEffect(EdgeEffect.None)
+                .nestedScroll({ scrollForward: NestedScrollMode.SELF_ONLY, scrollBackward: NestedScrollMode.SELF_ONLY })
             }.padding(16).width(this.layout.width).alignItems(HorizontalAlign.Start).borderRadius(20)
-              .backgroundColor(this.dark() ? '#191919' : '#FFFFFF').margin({ top: 18 })
+              .backgroundColor(this.dark() ? '#191919' : '#FFFFFF').margin({ top: this.fit.cardGap })
           }
           if (this.stage === 'connect') {
             Text('在开发者选项中开启无线调试，按系统提示授权。').width('86%').fontColor(this.dark() ? '#B3B3B3' : '#65676A').fontSize(13).textAlign(TextAlign.Center).margin({ top: 12 })
             TextInput({ text: this.port, placeholder: '本机端口，留空自动恢复' }).type(InputType.Number).maxLength(5)
               .fontColor(this.dark() ? '#E6E6E6' : '#191919').backgroundColor(this.dark() ? '#191919' : '#FFFFFF').width(this.layout.width).margin({ top: 12 }).onChange((value: string) => { this.port = value; })
           }
-        }.width(this.layout.contentWidth).padding({ bottom: 20 })
+        }.width(this.layout.contentWidth).padding({ bottom: this.fit.bottom })
+          .onSizeChange((_old: SizeOptions, area: SizeOptions) => { this.contentHeight = Number(area.height); })
       }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+        .onSizeChange((_old: SizeOptions, area: SizeOptions) => this.measured('available', area))
+        .enableScrollInteraction(this.scrollHeight > 0 && this.contentHeight > this.scrollHeight + 0.5)
+        .edgeEffect(EdgeEffect.None)
         .linearGradientBlur(this.layout.topInset > 0 ? 34 : 0, InstallerWindow.statusBlur(this.layout.topInset, this.viewportHeight))
       Column({ space: this.layout.gap }) {
           if (this.stage === 'ready' || this.stage === 'installing') {

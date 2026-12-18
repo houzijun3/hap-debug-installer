@@ -474,7 +474,7 @@ struct Installer {
               PermissionCard({ report: this.report, dark: this.dark() })
             }.width(this.layout.width).margin({ top: 18 })
           }
-          if (this.releaseText) {
+          if (this.stage === 'ready' && this.releaseText) {
             Column({ space: 8 }) {
               Text('更新内容').fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.dark() ? '#EEEEEE' : '#191919')
               Scroll() {

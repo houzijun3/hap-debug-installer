@@ -1,7 +1,7 @@
 {
   "modelVersion": "26.0.0",
   "name": "hap-debug-installer",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "dependencies": {},
   "devDependencies": {}
 }

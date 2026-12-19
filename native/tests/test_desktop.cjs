@@ -68,10 +68,10 @@ test('single file grants enter preview; multiple items, text and web links do no
   }
 });
 
-test('seven window sizes: all panes fit and the independent installer stays bounded', () => {
+test('resizing and larger fonts keep the list at the rail and centre only the reading pane', () => {
   const {AdaptiveLayout}=loadEts('theme/AdaptiveLayout');
   const {InstallerLayout}=loadEts('installer/InstallerLayout');
-  for(const [w,h,rail] of [[360,780,0],[540,720,0],[768,600,72],[960,640,144],
+  for(const [w,h,rail] of [[360,780,0],[800,1280,72],[540,720,0],[768,600,72],[960,640,144],
     [1280,800,213],[1440,900,232],[1920,1080,232]]) {
     assert.equal(new AdaptiveLayout(w,1).rail,rail);
     const view = new InstallerLayout(w,h);
@@ -81,7 +81,29 @@ test('seven window sizes: all panes fit and the independent installer stays boun
     const v=new AdaptiveLayout(w,scale);
     assert.equal(v.split,w/scale>=960);
     assert.ok(v.listX>=v.rail && v.detailX>=v.rail && v.detailX+v.detail<=w);
-    if(v.split) assert.ok(v.list>=320 && v.list<=420 && v.detail>=420 && v.detail<=760 && v.listX+v.list<=v.detailX);
+    if(v.split) {
+      assert.equal(v.listX,v.rail);
+      assert.ok(v.list>=320 && v.list<=480 && v.detail>=420 && v.detail-2*v.inset<=840);
+      const before=v.detailX-v.listX-v.list;
+      const after=w-v.detailX-v.detail;
+      assert.ok(before>=0 && Math.abs(before-after)<=1);
+    } else {
+      assert.ok(Math.abs(v.listX-v.rail-(w-v.listX-v.list))<=1);
+    }
+  }
+});
+
+test('desktop installer reserves a fixed footer even for short and narrow windows', () => {
+  const {DesktopInstallLayout}=loadEts('theme/AdaptiveLayout');
+  for(const width of [320,360,480,540,768,960,1280,1440,1920]) {
+    for(const height of [240,320,440,600,720,800,1080]) {
+      const v=new DesktopInstallLayout(width,height);
+      assert.ok(v.width<=640 && v.width<=width-24);
+      assert.ok(v.button>=100 && v.button*2+12+2*v.padding<=v.width);
+      assert.ok(v.icon>=64 && v.icon<=80 && v.icon+18+2*v.padding+120<=v.width);
+      assert.ok(v.bodyMax+20+44+2*v.padding<=height-24);
+      assert.ok(v.notesMax>=72 && v.notesMax<=240);
+    }
   }
 });
 

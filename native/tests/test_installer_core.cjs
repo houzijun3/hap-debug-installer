@@ -428,3 +428,53 @@ test('lost renewal response is probed without resubmitting a same-version instal
   await assert.rejects(f.runtime.installWithRecovery(f.job,f.job.signedPath,()=>{}),/channel closed/);
   assert.equal(f.installs,1);assert.equal(probes,3);assert.equal(f.uninstalls,0);
 });
+
+test('SDK rejection wins over a lost link; real connection loss still requests reconnection', async () => {
+  const {stageForFailure}=loadEts('jobs/RecoveryPlanner',{'./InstallJob':jobs});
+  for (const reason of ['[Fail]App install failed: error: failed to install bundle. code:9568297 error: install failed due to older sdk version in the device.',
+    'code: 9568297','Install failed due to older SDK version in the device','connection reset']) {
+    const f=nativeRuntime();
+    let checks=0;
+    f.runtime.assertSourceDeviceCompatibility=async()=>{};
+    f.runtime.device.connected=async()=>{checks++; return false;};
+    f.runtime.device.install=async()=>{f.installs++;throw Error(reason);};
+    f.job.versionCode=8;
+    const disconnected=reason==='connection reset';
+    await assert.rejects(f.runtime.install(f.job), error=>{
+      assert.equal(stageForFailure(error.kind),disconnected ? jobs.InstallStage.WAITING_DEVICE : jobs.InstallStage.TERMINAL_ERROR);
+      assert.match(error.message,disconnected ? /调试已断开/ : /系统版本过低/);
+      return true;
+    });
+    if (!disconnected) assert.equal(checks,0);
+    assert.equal(f.installs,1);
+    assert.equal(f.uninstalls,0);
+  }
+});
+
+test('HAP minimum API is checked separately from target API, including HarmonyOS encoded versions', () => {
+  const deviceInfo={sdkApiVersion:26,sdkMinorApiVersion:0,sdkPatchApiVersion:1};
+  const {DeviceEnvironment:E}=loadEts('jobs/DeviceEnvironment',{'@kit.BasicServicesKit':{deviceInfo}});
+  const app={bundleName:'com.example.browser',versionCode:158,targetAPIVersion:270000027};
+  const {inspectPackage}=loadEts('jobs/PackageInspector',{
+    'libhap_core.so':{readModuleJson:()=>JSON.stringify({app,module:{deviceTypes:['2in1']}}),readPackInfo:()=>''},
+    './PackagePresentation':{PackagePresentation:{label:()=>''}}
+  });
+  const check=()=>E.requireSystem(inspectPackage('browser.hap'));
+  for (const required of [undefined,0,24,60101024,260000026]) {
+    app.minAPIVersion=required;
+    assert.doesNotThrow(check);
+  }
+  for (const required of [27,270000027]) {
+    app.minAPIVersion=required;
+    assert.throws(check,/系统版本过低/);
+  }
+  app.minAPIVersion=26;
+  app.minPatchAPIVersion=1;
+  assert.doesNotThrow(check);
+  app.minPatchAPIVersion=2;
+  assert.throws(check,/系统版本过低/);
+  deviceInfo.sdkMinorApiVersion=1;
+  assert.doesNotThrow(check);
+  deviceInfo.sdkApiVersion=24;
+  assert.throws(check,/系统版本过低/);
+});

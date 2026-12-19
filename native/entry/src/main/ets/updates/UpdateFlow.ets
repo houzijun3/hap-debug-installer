@@ -94,6 +94,7 @@ export class UpdateFlow {
         (job.bundleName === SELF_BUNDLE && item.source.repo !== SELF_REPO)) throw new Error('安装包与目标应用不一致');
       if (item.digest && item.digest !== job.expectedSha256) throw new Error('文件校验失败');
       const info = await PackageArchive.inspect(job.cachePath);
+      DeviceEnvironment.requireSystem(info);
       await InstallDeviceCompatibility.confirmPackage(job, info.deviceTypes, info.displayName);
       const source = item.source;
       source.bundle = job.bundleName;

@@ -453,10 +453,10 @@ struct Welcome {
             this.lights.center = Number(area.globalPosition.y) + Number(area.height) / 2; this.lights.draw();
           })
         Text(titles.get(this.step) || '').fontSize(this.compact() ? 29 : 36).fontWeight(FontWeight.Bold).fontColor(this.colors().text)
-          .margin({ top: this.compact() ? 46 : 86 }).textAlign(TextAlign.Center)
+          .margin({ top: DeviceEnvironment.desktop() ? (this.compact() ? 20 : 42) : this.compact() ? 46 : 86 }).textAlign(TextAlign.Center)
         Text('HAP调测安装器').fontSize(21).fontWeight(FontWeight.Medium).fontColor(this.colors().text)
-        this.textLine(this.step === GuideStep.Ready ? '轻触屏幕，开始体验' : '安装、管理和续期，都在这台设备上完成。')
-      }.width('100%').padding({ top: Math.max(56, this.viewHeight * 0.23), bottom: 24 })
+        this.textLine(this.step === GuideStep.Ready ? (DeviceEnvironment.desktop() ? '点击窗口，开始体验' : '轻触屏幕，开始体验') : '安装、管理和续期，都在这台设备上完成。')
+      }.width('100%').padding({ top: DeviceEnvironment.desktop() ? Math.max(12, (this.viewHeight - 456) / 2) : Math.max(56, this.viewHeight * 0.23), bottom: 24 })
     } else {
       Stack() { this.surface(); this.illustration() }.width(56).height(56).margin({ top: 6 })
       Text(titles.get(this.step) || '').fontSize(26).fontWeight(FontWeight.Bold).fontColor(this.colors().text).textAlign(TextAlign.Center)
@@ -493,7 +493,7 @@ struct Welcome {
                     .opacity(this.step === id ? 1 : 0.38)
                 }
               })
-            }.margin({ top: 10, bottom: 20 })
+            }.margin({ top: 10, bottom: DeviceEnvironment.desktop() && this.compact() ? 8 : 20 })
           }
           if (this.step !== GuideStep.Ready || this.work) {
             // Reserve the optional second row even when only the primary action is visible.

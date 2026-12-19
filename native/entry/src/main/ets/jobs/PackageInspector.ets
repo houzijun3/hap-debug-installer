@@ -19,6 +19,9 @@ export class PackageIdentity {
   mainAbility: string = '';
   /** Actual module.json declaration; absent or malformed declarations remain unknown. */
   deviceTypes: string[] = [];
+  minApi: number = 0;
+  minMinor: number = 0;
+  minPatch: number = 0;
 }
 
 // The HAP is authoritative; catalog fields are never package identity.
@@ -30,6 +33,13 @@ export function inspectPackage(path: string): PackageIdentity {
     const app = manifest['app'] as Record<string, Object> | undefined;
     const identity = new PackageIdentity();
     identity.bundleName = String(app?.['bundleName'] ?? '');
+    // HarmonyOS may prefix the API level with the distribution version (60101024 = API 24).
+    const raw = Number(app?.['minAPIVersion']);
+    if (Number.isSafeInteger(raw) && raw > 0) identity.minApi = raw % 1000;
+    const minor = Number(app?.['minMinorAPIVersion']);
+    const patch = Number(app?.['minPatchAPIVersion']);
+    if (Number.isSafeInteger(minor) && minor > 0) identity.minMinor = minor;
+    if (Number.isSafeInteger(patch) && patch > 0) identity.minPatch = patch;
     identity.displayName = PackagePresentation.label(path);
     identity.versionCode = Number(app?.['versionCode'] ?? 0);
     // 版本名要一起取出来。界面上显示 versionCode 会得到 2026092910 这种

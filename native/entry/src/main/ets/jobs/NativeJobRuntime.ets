@@ -670,6 +670,8 @@ export class NativeJobRuntime implements JobRuntime {
   }
 
   private async assertPackageDeviceCompatibility(job: InstallJob, parsed: InspectedIdentity): Promise<void> {
+    try { DeviceEnvironment.requireSystem(parsed); }
+    catch (error) { throw new JobFailure(FailureKind.INVALID_PACKAGE, (error as Error).message); }
     try { DeviceEnvironment.requireCompatible(parsed.deviceTypes ?? []); }
     catch (error) { throw new JobFailure(FailureKind.COMPATIBILITY, (error as Error).message); }
     if (!(parsed.deviceTypes?.length > 0)) return;
@@ -758,6 +760,10 @@ export class NativeJobRuntime implements JobRuntime {
       PrivacyConsent.assertBusinessAllowed();
       if (error instanceof JobFailure) throw error;
       const reason = String(error);
+      // A package manager rejection is final even if the transport closes afterwards.
+      if (/\bcode\s*[:=]\s*9568297\b|older\s+sdk\s+version\s+in\s+the\s+device/i.test(reason)) {
+        throw new JobFailure(FailureKind.INVALID_PACKAGE, '本机系统版本过低，请升级系统或选择兼容的安装包');
+      }
       if (!job.allowDataLoss && /9568264/.test(reason)) {
         const installed=await this.device.installedSigningIdentity(job.bundleName);
         if(installed)InstallPreflight.wait(job,'signature',installed);
@@ -766,9 +772,9 @@ export class NativeJobRuntime implements JobRuntime {
         throw new JobFailure(FailureKind.CONFIRMATION,
           I18n.t('系统拒绝覆盖安装：签名身份不一致，原应用已保留。'));
       }
+      if (/\bcode\s*[:=]\s*95\d{5}\b/i.test(reason)) throw error as Error;
       if (!await this.device.connected()) {
-        throw new JobFailure(FailureKind.DEVICE,
-          I18n.t('无线调试已断开，安装结果尚未确认：') + String(error));
+        throw new JobFailure(FailureKind.DEVICE, '本机调试已断开，安装结果尚未确认');
       }
       throw new Error(String(error));
     }

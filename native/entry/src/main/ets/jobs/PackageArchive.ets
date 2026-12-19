@@ -61,6 +61,11 @@ export class PackageArchive {
       // declaration makes that APP unknown. Without an entry, only agreement
       // across every module provides a usable declaration.
       identity.deviceTypes = PackageArchive.deviceTypes(identities);
+      // Never infer a higher requirement from an entry built for another device.
+      // Let the platform decide when entry declarations disagree.
+      if (identities.some((other: PackageIdentity) => other.moduleType === 'entry' &&
+        (other.minApi !== identity.minApi || other.minMinor !== identity.minMinor ||
+        other.minPatch !== identity.minPatch))) identity.minApi = 0;
       if (PackageArchive.fingerprint(path) !== fingerprint) throw new PackageInspectError(I18n.t('APP 文件在解析期间发生变化'));
       const result = new PreparedApp(identity);
       result.paths = paths; result.primary = paths[index]; result.fingerprint = fingerprint;

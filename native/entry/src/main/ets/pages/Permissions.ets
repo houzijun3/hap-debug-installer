@@ -1,3 +1,4 @@
+import { Palette } from '../theme/Palette';
 import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { KeyCode } from '@kit.InputKit';
 import { PermissionEntry } from '../installer/PermissionReport';
@@ -27,10 +28,10 @@ struct Permissions {
   onPageHide(): void { this.frame.stop(); }
   aboutToDisappear(): void { this.frame.stop(); }
 
-  private ink(): string { return this.dark ? '#EBEBEB' : '#191919'; }
-  private sub(): string { return this.dark ? '#BDBDBD' : '#626569'; }
-  private cardBackground(): string { return this.dark ? '#191919' : '#FFFFFF'; }
-  private accent(): string { return this.dark ? '#75ACFF' : '#0A59F7'; }
+  private ink(): string { return DeviceEnvironment.desktop() ? Palette.forMode(this.dark).text : this.dark ? '#EBEBEB' : '#191919'; }
+  private sub(): string { return DeviceEnvironment.desktop() ? Palette.forMode(this.dark).textSecondary : this.dark ? '#BDBDBD' : '#626569'; }
+  private cardBackground(): string { return DeviceEnvironment.desktop() ? Palette.forMode(this.dark).surface : this.dark ? '#191919' : '#FFFFFF'; }
+  private accent(): string { return DeviceEnvironment.desktop() ? Palette.forMode(this.dark).accent : this.dark ? '#75ACFF' : '#0A59F7'; }
   private icon(entry: PermissionEntry): Resource {
     if (entry.key.endsWith('.CAMERA')) return $r('sys.symbol.camera_fill');
     if (entry.key.endsWith('.MICROPHONE')) return $r('sys.symbol.mic_fill');
@@ -68,18 +69,18 @@ struct Permissions {
         }.width(44).height(44).backgroundColor(this.cardBackground()).accessibilityText('返回')
           .onClick(() => { this.getUIContext().getRouter().back(); })
         Text('应用权限').fontSize(22).fontWeight(FontWeight.Bold).fontColor(this.ink())
-      }.width('100%').constraintSize({ maxWidth: DeviceEnvironment.desktop() ? 620 : '100%' }).padding({ top: 8, bottom: 16 })
+      }.width('100%').constraintSize({ maxWidth: DeviceEnvironment.desktop() ? 640 : '100%' }).padding({ top: DeviceEnvironment.desktop() ? 20 : 8, bottom: 16 })
       List() {
         ForEach(this.entries, (entry: PermissionEntry) => {
           ListItem() {
             this.line(entry)
           }.padding({ left: 18, right: 18 }).backgroundColor(this.cardBackground())
         }, (entry: PermissionEntry) => entry.key)
-      }.width('100%').constraintSize({ maxWidth: DeviceEnvironment.desktop() ? 620 : '100%' }).layoutWeight(1).borderRadius(22).clip(true).scrollBar(BarState.Auto)
+      }.width('100%').constraintSize({ maxWidth: DeviceEnvironment.desktop() ? 640 : '100%' }).layoutWeight(1).borderRadius(22).clip(true).scrollBar(BarState.Auto)
         .divider({ strokeWidth: 0.5, color: this.dark ? '#333333' : '#EDEEF0', startMargin: 76, endMargin: 18 })
         .backgroundColor(this.cardBackground())
     }.padding({ top: this.safe.top, bottom: this.safe.bottom + 12, left: this.safe.left + 16, right: this.safe.right + 16 })
-      .width('100%').height('100%').backgroundColor(InstallerWindow.background(this.dark))
+      .width('100%').height('100%').backgroundColor(DeviceEnvironment.desktop() ? Palette.forMode(this.dark).bg : InstallerWindow.background(this.dark))
       .onKeyEvent((event: KeyEvent) => {
         if (DeviceEnvironment.desktop() && event.type === KeyType.Down && event.keyCode === KeyCode.KEYCODE_ESCAPE) {
           event.stopPropagation();

@@ -13,6 +13,7 @@ export struct HistoryIcon {
   @Prop @Watch('refresh') bundleName: string = '';
   @Prop @Watch('refresh') version: number = 0;
   @Prop abilityName: string = '';
+  @Prop iconSize: number = 46;
   @State private pixels: image.PixelMap | undefined = undefined;
   private generation: number = 0;
   aboutToAppear(): void { this.refresh(); }
@@ -34,9 +35,10 @@ export struct HistoryIcon {
   aboutToDisappear(): void { this.generation++; this.pixels?.release(); this.pixels = undefined; }
   build() {
     if (this.pixels || this.bundleName === SelfRenewal.BUNDLE) {
-      Image(this.pixels ?? $r('app.media.app_icon')).width(46).height(46).borderRadius(12)
+      Image(this.pixels ?? $r('app.media.app_icon')).width(this.iconSize).height(this.iconSize).borderRadius(this.iconSize * 12 / 46)
     } else {
-      SymbolGlyph($r('sys.symbol.square_stack_3d_fill')).fontSize(28).fontColor(['#6788C6']).width(46).height(46)
+      SymbolGlyph($r('sys.symbol.square_stack_3d_fill')).fontSize(this.iconSize * 28 / 46).fontColor(['#6788C6'])
+        .width(this.iconSize).height(this.iconSize)
     }
   }
 }
@@ -63,6 +65,7 @@ export struct OptionStrip {
 
 @Component
 export struct RecordList {
+  @Prop desktop: boolean = false;
   @Prop leadDays: number = 7;
   @Prop rows: InstallationRecord[] = [];
   @Prop dark: boolean = false;
@@ -91,17 +94,19 @@ export struct RecordList {
           }.layoutWeight(1).alignItems(HorizontalAlign.Start)
           if (!this.compact) { this.expiry(row) }
           SymbolGlyph($r('sys.symbol.chevron_right')).fontColor([this.colors().textTertiary]).fontSize(14)
-        }.width('100%').padding(16)
+        }.width('100%').padding(this.desktop ? { top: 12, bottom: 12, left: 14, right: 14 } : 16)
+          .accessibilitySelected(this.selected === row.bundleName)
           .backgroundColor(this.selected === row.bundleName ? this.colors().accentSoft : Color.Transparent)
           .focusable(true).hoverEffect(HoverEffect.Highlight).onClick(() => this.show(row.bundleName))
       }, (row: InstallationRecord, i: number) => [row.bundleName, row.name, row.versionName, row.mainAbility,
         HomeModel.retention(row), HomeModel.remaining(row), String(row.installedAt), String(i)].join(':'))
-    }.width('100%').backgroundColor(this.colors().surface).borderRadius(22).clip(true)
+    }.width('100%').backgroundColor(this.colors().surface).borderRadius(this.desktop ? 18 : 22).clip(true)
   }
 }
 
 @Component
 export struct SubscriptionList {
+  @Prop desktop: boolean = false;
   @Prop records: InstallationRecord[] = [];
   private record(bundle: string): InstallationRecord | undefined {
     return this.records.find((item: InstallationRecord) => item.bundleName === bundle);
@@ -137,7 +142,8 @@ export struct SubscriptionList {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-      }.layoutWeight(1).padding({ top: 14, bottom: 14 }).focusable(true).hoverEffect(HoverEffect.Highlight).onClick(() => this.show(row.bundle))
+      }.layoutWeight(1).padding({ top: this.desktop ? 9 : 14, bottom: this.desktop ? 9 : 14 })
+        .accessibilitySelected(this.selected === row.bundle).focusable(true).hoverEffect(HoverEffect.Highlight).onClick(() => this.show(row.bundle))
       if (this.checking === row.bundle) {
         LoadingProgress().width(26).height(26).color(this.colors().accent)
       } else if (HomeModel.shortcut(row)) {
@@ -164,7 +170,7 @@ export struct SubscriptionList {
                 if (index) { Divider().color(this.colors().border).padding({ left: 74, right: 16 }) }
                 this.entry(row)
               }, (row: Source, i: number) => row.bundle + ':' + row.revision + ':' + i)
-            }.width('100%').backgroundColor(this.colors().surface).borderRadius(22).clip(true)
+            }.width('100%').backgroundColor(this.colors().surface).borderRadius(this.desktop ? 18 : 22).clip(true)
           }.width('100%')
         }
       }, (label: string) => label)

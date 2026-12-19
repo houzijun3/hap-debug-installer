@@ -139,6 +139,27 @@ export class InstallationHistory {
       }
       row.autoRenew = enabled;
       row.retryAfter = 0;
+      if (!enabled) row.lastError = '';
+      await InstallationHistory.save(context, rows);
+    });
+  }
+
+  /** Clear a failed renewal receipt without deleting the installation history or retained package. */
+  static async clearRenewalFailure(context: common.UIAbilityContext, expected: InstallationRecord,
+    clearPending: boolean = false): Promise<void> {
+    await InstallationHistory.serial(async () => {
+      const rows = await InstallationHistory.list(context);
+      const row = rows.find((item: InstallationRecord) => item.bundleName === expected.bundleName);
+      if (!row || row.versionCode !== expected.versionCode || row.installedAt !== expected.installedAt ||
+        row.fingerprint !== expected.fingerprint || row.sha256 !== expected.sha256 ||
+        row.account !== expected.account || row.autoRenew !== expected.autoRenew ||
+        row.originalPath !== expected.originalPath || row.pendingJobId !== expected.pendingJobId) {
+        throw new Error('安装记录已更新，请重新确认');
+      }
+      if (!clearPending && row.pendingJobId) throw new Error('请先核对当前续签任务');
+      row.lastError = '';
+      row.retryAfter = 0;
+      if (clearPending) row.pendingJobId = '';
       await InstallationHistory.save(context, rows);
     });
   }

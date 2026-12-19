@@ -112,7 +112,9 @@ function renewalFixture() {
   '@kit.CoreFileKit':{fileUri:{getUriFromPath:x=>x}},'./RenewalPolicy':{RenewalPolicy,RenewalProof},
   './InstallationHistory':{InstallationHistory:{setRenewalState:async(_c,r,id,message,retry,expiry=r.expiresAt)=>{
     Object.assign(r,{pendingJobId:id,lastError:message,retryAfter:retry,expiresAt:expiry});
-  },remove:async(_c,r)=>{r.autoRenew=false;r.uninstalled=true;},list:async()=>f.rows,update:async(_c,r)=>{const i=f.rows.findIndex(x=>x.bundleName===r.bundleName);f.rows[i]=r;},validOriginal:async()=>!f.corrupt,installed:async(_c,j)=>{f.calls.push('saved:'+j.bundleName);}}},
+  },clearRenewalFailure:async(_c,r,clearPending=false)=>{r.lastError='';r.retryAfter=0;if(clearPending)r.pendingJobId='';},
+  setAutoRenew:async(_c,r,enabled)=>{r.autoRenew=enabled;if(!enabled){r.lastError='';r.retryAfter=0;}},
+  remove:async(_c,r)=>{r.autoRenew=false;r.uninstalled=true;},list:async()=>f.rows,update:async(_c,r)=>{const i=f.rows.findIndex(x=>x.bundleName===r.bundleName);f.rows[i]=r;},validOriginal:async()=>!f.corrupt,installed:async(_c,j)=>{f.calls.push('saved:'+j.bundleName);}}},
   './InstallRequests':{InstallRequests:{pending:()=>f.interactive,localPending:()=>!!f.local}},'./SelfRenewal':{SelfRenewal:{BUNDLE:self}},
   '../data/AccountService':{AccountService:{current:async()=>f.account}},
   '../jobs/JobStore':{JobStore:{open:async()=>store}},'../jobs/SelfInstallRecovery':{SelfInstallRecovery:{reconcile:async()=>{},confirmed:async()=>!!f.confirmed}},
@@ -150,6 +152,22 @@ test('upgrade releases a rejected renewal offline without deleting the retained 
   assert.equal(f.pending.size,0);assert.equal(job.stage,jobs.InstallStage.TERMINAL_ERROR);assert.equal(f.limit,true);
   assert.equal(row.autoRenew,true);assert.equal(row.originalPath,f.make(f.self).originalPath);assert.deepEqual(f.calls,[]);
  }
+});
+test('disabling renewal clears an unsubmitted terminal task after automatic reconciliation', async()=>{
+ const f=renewalFixture(), row=f.make('com.example.app'); row.pendingJobId='pending'; row.lastError='续签失败'; f.rows=[row];
+ f.pending.set('pending',{id:'pending',bundleName:row.bundleName,versionCode:row.versionCode,expectedSha256:row.sha256,
+   renewalRequestedAt:1,sourceUrl:'local',stage:jobs.InstallStage.TERMINAL_ERROR,lastError:'续签失败'});
+ await f.R.disableAutoRenew({},row);
+ assert.equal(row.autoRenew,false); assert.equal(row.pendingJobId,''); assert.equal(row.lastError,'');
+ assert.equal(f.pending.size,0); assert.equal(row.originalPath,f.make(row.bundleName).originalPath);
+});
+test('disabling renewal never clears a submitted task that still needs reconciliation', async()=>{
+ const f=renewalFixture(), row=f.make('com.example.app'); row.pendingJobId='pending'; f.rows=[row];
+ f.pending.set('pending',{id:'pending',bundleName:row.bundleName,versionCode:row.versionCode,expectedSha256:row.sha256,
+   renewalRequestedAt:1,sourceUrl:'local',stage:jobs.InstallStage.INSTALLING,renewalInstallBaseline:row.installedAt,
+   lastError:'续签失败',stageHistory:[{stage:jobs.InstallStage.INSTALLING,at:101}]});
+ await assert.rejects(f.R.disableAutoRenew({},row),/仍可能恢复|仍在处理中/);
+ assert.equal(row.autoRenew,true); assert.equal(row.pendingJobId,'pending'); assert.equal(f.pending.size,1);
 });
 test('submitted renewal only reconciles receipts, even when a previous failure mentions quota',async()=>{
  const f=renewalFixture(); const j=interruptedRenewal(f,jobs.InstallStage.RETRYABLE_ERROR);
@@ -236,6 +254,29 @@ test('stale toggle cannot replace a pending receipt or an updated installation',
     await assert.rejects(f.H.setAutoRenew(f.context, row, false), /已更新/);
     assert.equal((await f.H.list(f.context))[0].autoRenew, true);
   }
+});
+test('disabling automatic renewal clears a failed warning but keeps the installation record', async () => {
+  const f = historyFixture();
+  const row = await f.H.installed(f.context, f.job, true);
+  row.lastError = '续签失败'; row.retryAfter = 12345;
+  await f.H.update(f.context, row);
+  await f.H.setAutoRenew(f.context, row, false);
+  const saved = (await f.H.list(f.context))[0];
+  assert.equal(saved.autoRenew, false);
+  assert.equal(saved.lastError, '');
+  assert.equal(saved.retryAfter, 0);
+  assert.equal(saved.originalPath, row.originalPath);
+});
+test('a legacy disabled record can clear its stale renewal warning without deleting history', async () => {
+  const f = historyFixture();
+  const row = await f.H.installed(f.context, f.job, true);
+  row.autoRenew = false; row.lastError = '旧续签失败'; row.retryAfter = 99;
+  await f.H.update(f.context, row);
+  await f.H.clearRenewalFailure(f.context, row);
+  const saved = (await f.H.list(f.context))[0];
+  assert.equal(saved.lastError, '');
+  assert.equal(saved.retryAfter, 0);
+  assert.equal(saved.originalPath, row.originalPath);
 });
 test('invalid local file is shown once and never consumes an external request', () => {
   const { InstallRequests: requests } = loadEts('installer/InstallRequests', {}, { AppStorage: storage() });

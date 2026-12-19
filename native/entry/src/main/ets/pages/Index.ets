@@ -407,7 +407,8 @@ struct Index {
     await this.action(async () => {
       if (RenewalService.busy()) throw new Error('请等待当前续签结束');
       if (enabled && !await InstallationHistory.validOriginal(this.context(), row)) throw new Error('请先安装并保留原始安装包');
-      await InstallationHistory.setAutoRenew(this.context(), row, enabled);
+      if (enabled) await InstallationHistory.setAutoRenew(this.context(), row, true);
+      else await RenewalService.disableAutoRenew(this.context(), row);
       if (row.bundleName === SelfRenewal.BUNDLE) {
         AppStorage.setOrCreate<string>('selfStatus', enabled ? row.lastError || '自身续签已就绪' : '自动续签已关闭');
       }
@@ -744,7 +745,7 @@ struct Index {
       if (row.originalPath) {
         this.line()
         this.setting(RenewalPolicy.label(row.expiresAt, row.installedAt, this.leadDays), row.autoRenew, (on: boolean) => { this.toggle(row, on); },
-          !!row.pendingJobId || this.scanning)
+          this.scanning || (!!row.pendingJobId && !row.autoRenew))
         if (!row.expiresAt && !row.pendingJobId) {
           this.line()
           this.command('核对有效期', () => {
@@ -765,6 +766,14 @@ struct Index {
         }
       }
     }.group()
+    if (!row.autoRenew && row.lastError && !row.pendingJobId) {
+      this.command('清除续签提示', () => {
+        this.action(async () => {
+          await InstallationHistory.clearRenewalFailure(this.context(), row);
+          this.toast('已清除续签提示');
+        });
+      })
+    }
     if (row.lastError || row.pendingJobId) { this.note(cleanFailure(row.lastError) || '等待核对上次续签') }
   }
   @Builder private subscription(row: Source) {

@@ -59,6 +59,61 @@ export class RenewalService {
     });
   }
 
+  /**
+   * Clear a pending renewal only after its job has been checked and proven to be
+   * missing or terminal before submission. Submitted installs remain protected.
+   */
+  static async clearUnrecoverable(context: common.UIAbilityContext, bundle: string,
+    expected: InstallationRecord): Promise<void> {
+    await RenewalService.updates(async () => {
+      const row = (await InstallationHistory.list(context)).find((item: InstallationRecord) => item.bundleName === bundle);
+      if (!row) throw new Error('请先安装并保留原包');
+      if (row.versionCode !== expected.versionCode || row.installedAt !== expected.installedAt ||
+        row.fingerprint !== expected.fingerprint || row.sha256 !== expected.sha256 ||
+        row.account !== expected.account || row.autoRenew !== expected.autoRenew ||
+        row.originalPath !== expected.originalPath || row.pendingJobId !== expected.pendingJobId) {
+        throw new Error('安装记录已更新，请重新确认');
+      }
+      if (!row.pendingJobId) {
+        await InstallationHistory.clearRenewalFailure(context, row);
+        return;
+      }
+      const store = await JobStore.open(context);
+      const job = await store.get(row.pendingJobId);
+      if (!job) {
+        await InstallationHistory.clearRenewalFailure(context, row, true);
+        return;
+      }
+      if (RenewalService.submitted(job)) throw new Error('上次续签任务仍可能恢复，请稍后核对');
+      const clearable = job.stage === InstallStage.TERMINAL_ERROR || job.stage === InstallStage.SKIPPED ||
+        (!!job.lastError && [InstallStage.RETRYABLE_ERROR, InstallStage.WAITING_ACCOUNT,
+          InstallStage.WAITING_NETWORK, InstallStage.WAITING_DEVICE, InstallStage.WAITING_CONFIRMATION,
+          InstallStage.WAITING_COMPATIBILITY].includes(job.stage));
+      if (!clearable) throw new Error('续签任务状态未确认，暂时无法清除');
+      await store.forget(job.id).catch(() => {});
+      await InstallationHistory.clearRenewalFailure(context, row, true);
+    });
+  }
+
+  /** Disable renewal after reconciling any outstanding task. */
+  static async disableAutoRenew(context: common.UIAbilityContext, expected: InstallationRecord): Promise<void> {
+    const current = (await InstallationHistory.list(context)).find((item: InstallationRecord) =>
+      item.bundleName === expected.bundleName);
+    if (!current) throw new Error('安装记录已移除，请重新打开');
+    if (current.pendingJobId) {
+      try {
+        await RenewalService.checkResult(context, current.bundleName);
+      } catch (_) {
+        await RenewalService.clearUnrecoverable(context, current.bundleName, current);
+      }
+    }
+    const latest = (await InstallationHistory.list(context)).find((item: InstallationRecord) =>
+      item.bundleName === expected.bundleName);
+    if (!latest) throw new Error('安装记录已移除，请重新打开');
+    if (latest.pendingJobId) throw new Error('上次续签仍在处理中，请稍后核对');
+    await InstallationHistory.setAutoRenew(context, latest, false);
+  }
+
   static run(context: common.UIAbilityContext): Promise<void> {
     if (RenewalService.pending) return RenewalService.pending;
     RenewalService.pending = RenewalService.runLocked(context)

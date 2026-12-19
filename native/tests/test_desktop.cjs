@@ -93,16 +93,22 @@ test('resizing and larger fonts keep the list at the rail and centre only the re
   }
 });
 
-test('desktop installer reserves a fixed footer even for short and narrow windows', () => {
-  const {DesktopInstallLayout}=loadEts('theme/AdaptiveLayout');
-  for(const width of [320,360,480,540,768,960,1280,1440,1920]) {
-    for(const height of [240,320,440,600,720,800,1080]) {
-      const v=new DesktopInstallLayout(width,height);
-      assert.ok(v.width<=640 && v.width<=width-24);
-      assert.ok(v.button>=100 && v.button*2+12+2*v.padding<=v.width);
-      assert.ok(v.icon>=64 && v.icon<=80 && v.icon+18+2*v.padding+120<=v.width);
-      assert.ok(v.bodyMax+20+44+2*v.padding<=height-24);
-      assert.ok(v.notesMax>=72 && v.notesMax<=240);
+test('vertical installer keeps both actions below the scrolling review in short and wide windows', () => {
+  const {InstallerLayout,InstallerMeasurements,InstallerFit}=loadEts('installer/InstallerLayout');
+  for(const [w,h] of [[320,240],[540,720],[768,360],[960,640],[1280,800],[1920,1080]]) {
+    const view=new InstallerLayout(w,h);
+    const sizes=new InstallerMeasurements();
+    sizes.available=h-view.bottom-2*view.button-view.gap;
+    sizes.title=64;
+    sizes.permission=62;
+    sizes.notes=1500;
+    const fit=new InstallerFit(view,sizes,true,true,true);
+    assert.ok(sizes.available>0 && view.width<=view.contentWidth && view.contentWidth<=w);
+    assert.ok(fit.icon>=42 && fit.notesMax>=63 && fit.notesMax<sizes.notes);
+    if(h>=640) {
+      const header=fit.top+fit.icon+fit.nameGap+sizes.title+fit.statusGap+sizes.status;
+      const cards=2*fit.cardGap+sizes.permission+40+sizes.heading+fit.notesMax;
+      assert.ok(header+cards+fit.bottom<=sizes.available);
     }
   }
 });

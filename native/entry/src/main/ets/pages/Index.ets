@@ -705,8 +705,9 @@ struct Index {
   }
   @Builder private desktopImport() {
     Column({ space: 16 }) {
-      SymbolGlyph($r('sys.symbol.folder_fill')).fontColor([this.palette().accent]).fontSize(48)
-        .width(80).height(80).backgroundColor(this.palette().accentSoft).borderRadius(24)
+      Stack({ alignContent: Alignment.Center }) {
+        SymbolGlyph($r('sys.symbol.folder_fill')).fontColor([this.palette().accent]).fontSize(48)
+      }.width(80).height(80).backgroundColor(this.palette().accentSoft).borderRadius(24)
       Text(this.dragging ? '松开以检查安装包' : '拖入 HAP 或 APP 文件').fontColor(this.palette().text)
         .fontSize(18).fontWeight(FontWeight.Medium).textAlign(TextAlign.Center)
       Button('选择安装包').height(46).width('100%').constraintSize({ maxWidth: 240 })

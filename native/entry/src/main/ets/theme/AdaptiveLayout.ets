@@ -26,23 +26,3 @@ export class AdaptiveLayout {
     this.detailX = w - remaining + Math.floor((remaining - this.detail) / 2);
   }
 }
-
-// Desktop only. Resize the body independently from its fixed action row.
-export class DesktopInstallLayout {
-  width: number;
-  padding: number;
-  icon: number;
-  bodyMax: number;
-  notesMax: number;
-  button: number;
-
-  constructor(width: number, height: number) {
-    const margin = width < 480 || height < 440 ? 12 : 24;
-    this.width = Math.max(1, Math.min(640, width - 2 * margin));
-    this.padding = this.width < 420 || height < 440 ? 16 : 24;
-    this.icon = this.width < 480 || height < 520 ? 64 : 80;
-    this.button = Math.max(1, Math.min(144, Math.floor((this.width - 2 * this.padding - 12) / 2)));
-    this.bodyMax = Math.max(1, height - 2 * margin - 2 * this.padding - 44 - 20);
-    this.notesMax = Math.max(72, Math.min(240, this.bodyMax - this.icon - 226));
-  }
-}

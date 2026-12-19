@@ -1,5 +1,3 @@
-import { DesktopInstallLayout } from '../theme/AdaptiveLayout';
-import { Palette } from '../theme/Palette';
 import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { KeyCode } from '@kit.InputKit';
 import { PermissionCard } from '../components/PermissionCard';
@@ -36,9 +34,6 @@ struct Installer {
   @StorageProp('installerRequestRevision') @Watch('requestChanged') private requestRevision: number = 0;
   @StorageProp('installerSystemDark') @Watch('paint') private systemDark: boolean = false;
   @StorageProp('installerAppearance') @Watch('paint') private mode: number = 0;
-  private readonly desktop: boolean = DeviceEnvironment.desktop();
-  @State private panel: DesktopInstallLayout = new DesktopInstallLayout(640, 720);
-  private colors(): Palette { return Palette.forMode(this.dark()); }
   private frame: InstallerWindow = new InstallerWindow();
   private viewportWidth: number = 0;
   @State private viewportHeight: number = 0;
@@ -256,10 +251,6 @@ struct Installer {
   private geometry(width: number, height: number): void {
     if (width <= 0 || height <= 0) return;
     this.viewportWidth = width; this.viewportHeight = height;
-    if (this.desktop) {
-      this.panel = new DesktopInstallLayout(width, height);
-      return;
-    }
     try {
       const safe = InstallerWindow.insets(this.getUIContext());
       this.layout = new InstallerLayout(width, height, safe.top, safe.bottom, safe.left, safe.right);
@@ -503,94 +494,8 @@ struct Installer {
       .enabled(label === '取消' ? this.canCancel : !this.submitting).onClick(handler)
   }
   private loading(): boolean { return this.stage === 'checking' || this.stage === 'preparing' || this.stage === 'installing'; }
-  @Builder private desktopButton(label: string, primary: boolean, handler: () => void) {
-    Button(label).labelStyle({ maxLines: 1, minFontSize: 11, maxFontSize: 16 })
-      .height(44).width(this.panel.button).padding({ left: 6, right: 6 }).borderRadius(22)
-      .fontWeight(FontWeight.Medium).fontColor(primary ? this.colors().onAccent : this.colors().text)
-      .backgroundColor(primary ? this.colors().accent : this.colors().fill)
-      .enabled(label === '取消' ? this.canCancel : !this.submitting).onClick(handler)
-  }
-  @Builder private desktopActions() {
-    Row({ space: 12 }) {
-      if (this.stage === 'success') {
-        this.desktopButton('完成', false, () => { this.finish(false); })
-        this.desktopButton('打开', true, () => { this.finish(true); })
-      } else {
-        this.desktopButton('取消', false, () => { this.cancel(); })
-        if (this.stage === 'ready') {
-          this.desktopButton(this.updating ? '更新' : '继续安装', true, () => { this.execute(true); })
-        } else if (this.stage === 'retry') {
-          this.desktopButton('重新检查', true, () => { this.checkSetup(this.generation); })
-        } else if (this.stage === 'login' || this.stage === 'connect') {
-          this.desktopButton(this.stage === 'login' ? '登录开发者账号' : '重新连接', true,
-            () => { this.checkSetup(this.generation, this.stage); })
-        }
-      }
-    }.width('100%').justifyContent(FlexAlign.End)
-  }
-  @Builder private desktopBody() {
-    Row({ space: 18 }) {
-      Image(this.pixels ?? $r('app.media.app_icon')).width(this.panel.icon).height(this.panel.icon)
-        .objectFit(ImageFit.Contain).borderRadius(this.panel.icon * 0.2)
-      Column({ space: 6 }) {
-        Text(this.title).fontSize(24).fontWeight(FontWeight.Bold).fontColor(this.colors().text)
-          .wordBreak(WordBreak.BREAK_ALL)
-        if (this.versionText) {
-          Text(this.versionText).fontSize(15).fontColor(this.colors().textSecondary).wordBreak(WordBreak.BREAK_ALL)
-        }
-      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-    }.width('100%')
-    Column({ space: 4 }) {
-      Row({ space: 10 }) {
-        if (this.loading()) {
-          LoadingProgress().width(22).height(22).color(this.colors().accent)
-        } else if (this.stage === 'ready' || this.stage === 'success' || this.stage === 'blocked') {
-          Image(this.stage === 'blocked' ? $r('app.media.install_blocked') : $r('app.media.install_ok')).width(21).height(23)
-        }
-        Text(this.message).fontSize(16).fontWeight(FontWeight.Medium).layoutWeight(1)
-          .fontColor(this.stage === 'blocked' ? this.colors().danger : this.colors().text)
-      }.width('100%').constraintSize({ minHeight: 32 })
-      if (this.detail) {
-        Text(this.detail).fontSize(14).lineHeight('21fp').fontColor(this.colors().textBody).width('100%')
-          .wordBreak(WordBreak.BREAK_ALL)
-      }
-    }.width('100%')
-    if (this.stage === 'ready' && this.report.summary) {
-      PermissionCard({ report: this.report, dark: this.dark(), desktop: true })
-    }
-    if (this.stage === 'ready' && this.releaseText) {
-      Column({ space: 8 }) {
-        Text('更新内容').fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.colors().text)
-        Scroll() {
-          Text(this.releaseText).fontSize(14).lineHeight('21fp').fontColor(this.colors().textBody)
-            .wordBreak(WordBreak.BREAK_ALL).width('100%').copyOption(CopyOptions.LocalDevice)
-        }.width('100%').constraintSize({ maxHeight: this.panel.notesMax }).scrollBar(BarState.Off)
-          .nestedScroll({ scrollForward: NestedScrollMode.SELF_FIRST, scrollBackward: NestedScrollMode.SELF_FIRST })
-          .edgeEffect(EdgeEffect.None)
-      }.width('100%').alignItems(HorizontalAlign.Start).padding(16).borderRadius(16).backgroundColor(this.colors().fill)
-    }
-    if (this.stage === 'connect') {
-      Text('在开发者选项中开启本机调试，按系统提示授权。').width('100%').fontSize(14).fontColor(this.colors().textBody)
-      TextInput({ text: this.port, placeholder: '本机端口，留空自动恢复' }).type(InputType.Number).maxLength(5)
-        .fontColor(this.colors().text).backgroundColor(this.colors().fill).width('100%').height(44)
-        .onChange((value: string) => { this.port = value; })
-    }
-  }
-  @Builder private desktopPanel() {
-    Stack() {
-      Column({ space: 20 }) {
-        Scroll() {
-          Column({ space: 16 }) {
-            this.desktopBody()
-          }.width('100%')
-        }.width('100%').constraintSize({ maxHeight: this.panel.bodyMax })
-          .scrollBar(BarState.Auto).edgeEffect(EdgeEffect.None)
-        this.desktopActions()
-      }.width(this.panel.width).padding(this.panel.padding).borderRadius(20).backgroundColor(this.colors().surface)
-        .shadow({ radius: 24, color: this.dark() ? '#30000000' : '#0F203050', offsetY: 6 })
-    }.width('100%').height('100%').backgroundColor(this.colors().bg)
-  }
-  @Builder private mobilePanel() {
+  build() {
+    Column() {
       Scroll() {
         Column() {
           Image(this.pixels ?? $r('app.media.app_icon')).width(this.fit.icon).height(this.fit.icon)
@@ -669,12 +574,7 @@ struct Installer {
             this.action('打开', () => { this.finish(true); })
           } else { this.action('取消', () => { this.cancel(); }) }
         }.width(this.layout.width).margin({ bottom: this.layout.bottom })
-  }
-  build() {
-    Column() {
-      if (this.desktop) { this.desktopPanel() }
-      else { this.mobilePanel() }
-    }.padding({ left: this.desktop ? 0 : this.layout.left, right: this.desktop ? 0 : this.layout.right })
+    }.padding({ left: this.layout.left, right: this.layout.right })
       .width('100%').height('100%').backgroundColor(InstallerWindow.background(this.dark()))
       .expandSafeArea(DeviceEnvironment.desktop() ? [] : [SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
       .ignoreLayoutSafeArea(DeviceEnvironment.desktop() ? [] : [LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM, LayoutSafeAreaEdge.START, LayoutSafeAreaEdge.END])

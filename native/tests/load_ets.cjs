@@ -22,6 +22,13 @@ function publicConsentModule(name) {
       '../data/DisplayVersion':loadEts('data/DisplayVersion'),'../data/ReleaseInfo':loadEts('data/ReleaseInfo'),'./InstallJob':loadEts('jobs/InstallJob')
     })
   });
+  if (name.endsWith('/DeviceEnvironment')) {
+    const environment = loadEts('jobs/DeviceEnvironment', {
+      '@kit.BasicServicesKit': {deviceInfo: {deviceType:'phone'}}
+    });
+    environment.DeviceEnvironment.initialize();
+    return environment;
+  }
   if (name.endsWith('/DeviceInstallTarget')) return loadEts('jobs/DeviceInstallTarget');
   if (name.endsWith('/HuaweiSite')) return loadEts('data/HuaweiSite');
   if (name.endsWith('/DeviceInstallGroup')) return loadEts('jobs/DeviceInstallGroup',{'./InstallJob':loadEts('jobs/InstallJob')});

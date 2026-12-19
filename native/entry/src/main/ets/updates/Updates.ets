@@ -1,3 +1,4 @@
+import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { connection, http } from '@kit.NetworkKit';
@@ -61,7 +62,9 @@ export class Updates {
   }
   async network(): Promise<boolean> {
     const net = await connection.getNetCapabilities(await connection.getDefaultNet());
-    return net.bearerTypes.includes(connection.NetBearType.BEARER_WIFI) || this.get('mobile') === 'yes';
+    return net.bearerTypes.includes(connection.NetBearType.BEARER_WIFI) ||
+      (DeviceEnvironment.desktop() && net.bearerTypes.includes(connection.NetBearType.BEARER_ETHERNET)) ||
+      (this.get('mobile') === 'yes' && net.bearerTypes.includes(connection.NetBearType.BEARER_CELLULAR));
   }
   cleanup(): void {
     const dir = this.context.cacheDir;

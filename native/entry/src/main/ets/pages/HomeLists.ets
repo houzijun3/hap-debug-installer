@@ -93,7 +93,7 @@ export struct RecordList {
           SymbolGlyph($r('sys.symbol.chevron_right')).fontColor([this.colors().textTertiary]).fontSize(14)
         }.width('100%').padding(16)
           .backgroundColor(this.selected === row.bundleName ? this.colors().accentSoft : Color.Transparent)
-          .onClick(() => this.show(row.bundleName))
+          .focusable(true).hoverEffect(HoverEffect.Highlight).onClick(() => this.show(row.bundleName))
       }, (row: InstallationRecord, i: number) => [row.bundleName, row.name, row.versionName, row.mainAbility,
         HomeModel.retention(row), HomeModel.remaining(row), String(row.installedAt), String(i)].join(':'))
     }.width('100%').backgroundColor(this.colors().surface).borderRadius(22).clip(true)
@@ -137,7 +137,7 @@ export struct SubscriptionList {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-      }.layoutWeight(1).padding({ top: 14, bottom: 14 }).onClick(() => this.show(row.bundle))
+      }.layoutWeight(1).padding({ top: 14, bottom: 14 }).focusable(true).hoverEffect(HoverEffect.Highlight).onClick(() => this.show(row.bundle))
       if (this.checking === row.bundle) {
         LoadingProgress().width(26).height(26).color(this.colors().accent)
       } else if (HomeModel.shortcut(row)) {

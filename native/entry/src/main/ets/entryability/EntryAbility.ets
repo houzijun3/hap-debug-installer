@@ -1,3 +1,4 @@
+import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { FirstRun } from '../installer/FirstRun';
 import { InstallerWindow } from '../theme/InstallerWindow';
 import { UIAbility, Want, AbilityConstant, Configuration, ConfigurationConstant } from '@kit.AbilityKit';
@@ -8,11 +9,15 @@ import { LocalImport } from '../jobs/LocalImport';
 import { InstallerSetup } from '../installer/InstallerSetup';
 
 export default class EntryAbility extends UIAbility {
-  onCreate(_want: Want, _param: AbilityConstant.LaunchParam): void { if (FirstRun.complete(this.context)) InstallerRuntime.configure(this.context); }
+  onCreate(_want: Want, _param: AbilityConstant.LaunchParam): void {
+    DeviceEnvironment.initialize();
+    if (FirstRun.complete(this.context)) InstallerRuntime.configure(this.context);
+  }
   onWindowStageCreate(stage: window.WindowStage): void {
     InstallerWindow.load(stage, this.context, false).catch(() => console.error('Window load failed'));
   }
   onConfigurationUpdate(config: Configuration): void {
+    if (config.fontSizeScale) AppStorage.setOrCreate<number>('installerFontScale', config.fontSizeScale);
     AppStorage.setOrCreate<boolean>('installerSystemDark', config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK);
   }
   onForeground(): void {

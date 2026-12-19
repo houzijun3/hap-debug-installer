@@ -1,3 +1,5 @@
+import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
+import { KeyCode } from '@kit.InputKit';
 import { localDate } from '../data/LocalDate';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
@@ -360,7 +362,7 @@ struct Welcome {
         this.action(this.certificate ? '重新连接' : this.message ? '重试' : '开始准备', () => {
           this.run('正在准备', async (token: number) => { await this.prepare(token); });
         })
-        if (this.message && this.certificate) {
+        if (this.message && this.certificate && !DeviceEnvironment.desktop()) {
           this.secondary('打开无线调试设置', () => {
             new HdcDeviceBridge(this.ctx()).openWirelessSettings().catch(() => { this.message = '请在系统设置的开发者选项中开启无线调试。'; });
           })
@@ -397,17 +399,17 @@ struct Welcome {
       PreparationRow({ title: '调试证书', value: this.certificate || '优先复用已有签名，必要时申请新证书',
         done: !!this.certificate, pending: !!this.work && !this.certificate, dark: this.dark() })
       Divider().color(this.colors().borderStrong).opacity(0.45)
-      PreparationRow({ title: '本机设备', value: this.linked ? '本机已连接' : '通过无线调试连接这台设备',
+      PreparationRow({ title: '本机设备', value: this.linked ? '本机已连接' : DeviceEnvironment.desktop() ? '本机调试' : '通过无线调试连接这台设备',
         done: this.linked, pending: !!this.work && !!this.certificate, dark: this.dark() })
       if (this.certificate && !this.linked && !this.work) {
-        this.item('连接本机', '在「设置 → 系统和更新 → 开发者选项」中开启无线调试，按提示确认授权。自动连接失败时，可填写设备显示的端口。')
+        this.item('连接本机', DeviceEnvironment.desktop() ? '在开发者选项中开启本机调试，按系统提示授权。可填写本机显示的端口后重新连接。' : '在「设置 → 系统和更新 → 开发者选项」中开启无线调试，按提示确认授权。自动连接失败时，可填写设备显示的端口。')
         TextInput({ placeholder: '本机端口（可选）', text: this.port }).type(InputType.Number).maxLength(5)
           .onChange((port: string) => { this.port = port; })
       }
     } else if (this.step === GuideStep.Retain) {
       this.item('保留原始安装包', '启用后，新安装的应用会在本机保留一份原包，占用部分存储空间。安装器自身的原包单独管理。')
       this.item(this.account?.developerVerified === true ? '提前 30 天检查' : '提前 7 天检查',
-        '到期前请打开安装器并保持无线调试可用。短期授权会在有效期过半后自动续签。')
+        '到期前请打开安装器并保持本机调试可用。短期授权会在有效期过半后自动续签。')
       this.item('随时可以关闭', '可在「我的」中调整默认设置。已有应用的续期选择不变，可在「管理」中单独关闭或删除原包。')
     } else if (this.step === GuideStep.Tutorial) {
       ForEach(demo, (label: string, index: number) => {
@@ -499,15 +501,25 @@ struct Welcome {
               this.actions()
             }.width('100%').constraintSize({ maxWidth: 380 }).height(52 + 6 + 44).justifyContent(FlexAlign.Start)
           }
-        }.height('100%').width(Math.min(556, this.viewWidth))
+        }.height('100%').width(Math.min(DeviceEnvironment.desktop() ? 560 : 556, this.viewWidth))
           .padding({ top: this.safe.top + 16, bottom: this.safe.bottom + (this.viewHeight < 520 ? 8 : 30),
             left: 22 + this.safe.left, right: 22 + this.safe.right })
       }
     }.height('100%').width('100%').backgroundColor(this.colors().bg)
-      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
-      .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM, LayoutSafeAreaEdge.START, LayoutSafeAreaEdge.END])
+      .expandSafeArea(DeviceEnvironment.desktop() ? [] : [SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
+      .ignoreLayoutSafeArea(DeviceEnvironment.desktop() ? [] : [LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM, LayoutSafeAreaEdge.START, LayoutSafeAreaEdge.END])
       .onAreaChange((_old: Area, area: Area) => {
         this.viewWidth = Number(area.width); this.viewHeight = Number(area.height); this.paint();
+      })
+      .focusable(DeviceEnvironment.desktop() && this.step === GuideStep.Ready)
+      .onKeyEvent((event: KeyEvent) => {
+        if (!DeviceEnvironment.desktop() || event.type !== KeyType.Down) return;
+        if (event.keyCode === KeyCode.KEYCODE_ESCAPE) {
+          event.stopPropagation();
+          if (!this.onBackPress()) this.getUIContext().getRouter().back();
+        } else if (event.keyCode === KeyCode.KEYCODE_ENTER && this.step === GuideStep.Ready) {
+          this.finish(this.viewWidth / 2, this.viewHeight / 2);
+        }
       })
       .onClick((event: ClickEvent) => this.finish(event.x, event.y))
   }

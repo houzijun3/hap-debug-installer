@@ -1,3 +1,5 @@
+import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
+import { KeyCode } from '@kit.InputKit';
 import { PermissionCard } from '../components/PermissionCard';
 import { PermissionReport } from '../installer/PermissionReport';
 import { Candidate, UpdateFlow } from '../updates/UpdateFlow';
@@ -233,14 +235,14 @@ struct Installer {
       const account = action === 'login' ? await InstallerSetup.login(this.context()) : await AccountService.current(this.context());
       if (token !== this.generation || this.disposed) return;
       if (!account || AppStorage.get<boolean>('accountReauthRequired')) throw new Error('登录后将自动返回此安装包');
-      next = 'connect'; this.message = '正在连接';
+      next = 'connect'; this.message = '正在连接本机';
       await InstallerSetup.connect(this.context(), action === 'connect' ? this.port.trim() : '');
       if (token !== this.generation || this.disposed) return;
       await this.execute(false);
     } catch (error) {
       if (token !== this.generation || this.disposed) return;
       this.stage = next;
-      this.message = next === 'login' ? '登录华为开发者账号' : '连接本机无线调试';
+      this.message = next === 'login' ? '登录华为开发者账号' : DeviceEnvironment.desktop() ? '本机调试' : '连接本机无线调试';
       this.detail = String(error).replace(/^Error: /, '');
       this.requestChanged();
     }
@@ -436,7 +438,7 @@ struct Installer {
       await this.returnResult(this.savedResult);
     } catch (error) {
       this.detail = !this.savedResult ? '保存安装记录失败，请重试' : open && !this.savedResult.opened ?
-        '未能打开应用，请检查本机无线调试后重试，或从桌面启动' : '安装已完成，返回失败';
+        '未能打开应用，请检查本机调试后重试，或从桌面启动' : '安装已完成，返回失败';
       this.closing = false;
     } finally { this.submitting = false; }
   }
@@ -466,13 +468,13 @@ struct Installer {
       const context = this.context();
       await BackgroundInstallTask.acquire('local-return').catch(() => {});
       this.getUIContext().getRouter().back();
-      if (result.status === 'installed' && !result.opened) {
+      if (!DeviceEnvironment.desktop() && result.status === 'installed' && !result.opened) {
         await context.moveAbilityToBackground().catch(() => {});
       }
       try { await InstallerSetup.resume(context); }
       finally { await BackgroundInstallTask.release('local-return'); }
       // A user who has already reopened the app must keep their new task.
-      if (result.status === 'installed' && !InstallerRuntime.visible(context) && !InstallRequests.localPending()) {
+      if (!DeviceEnvironment.desktop() && result.status === 'installed' && !InstallerRuntime.visible(context) && !InstallRequests.localPending()) {
         await context.terminateSelf().catch(() => {});
       }
       return;
@@ -547,7 +549,7 @@ struct Installer {
               .backgroundColor(this.dark() ? '#191919' : '#FFFFFF').margin({ top: this.fit.cardGap })
           }
           if (this.stage === 'connect') {
-            Text('在开发者选项中开启无线调试，按系统提示授权。').width('86%').fontColor(this.dark() ? '#B3B3B3' : '#65676A').fontSize(13).textAlign(TextAlign.Center).margin({ top: 12 })
+            Text(DeviceEnvironment.desktop() ? '在开发者选项中开启本机调试，按系统提示授权。' : '在开发者选项中开启无线调试，按系统提示授权。').width('86%').fontColor(this.dark() ? '#B3B3B3' : '#65676A').fontSize(13).textAlign(TextAlign.Center).margin({ top: 12 })
             TextInput({ text: this.port, placeholder: '本机端口，留空自动恢复' }).type(InputType.Number).maxLength(5)
               .fontColor(this.dark() ? '#E6E6E6' : '#191919').backgroundColor(this.dark() ? '#191919' : '#FFFFFF').width(this.layout.width).margin({ top: 12 }).onChange((value: string) => { this.port = value; })
           }
@@ -564,7 +566,7 @@ struct Installer {
           } else if (this.stage === 'retry') {
             this.action('重新检查', () => { this.checkSetup(this.generation); })
           } else if (this.stage === 'login' || this.stage === 'connect') {
-            this.action(this.stage === 'login' ? '登录开发者账号' : '连接本机', () => { this.checkSetup(this.generation, this.stage); })
+            this.action(this.stage === 'login' ? '登录开发者账号' : '重新连接', () => { this.checkSetup(this.generation, this.stage); })
           }
           if (this.stage === 'success') {
             this.action('完成', () => { this.finish(false); })
@@ -573,8 +575,14 @@ struct Installer {
         }.width(this.layout.width).margin({ bottom: this.layout.bottom })
     }.padding({ left: this.layout.left, right: this.layout.right })
       .width('100%').height('100%').backgroundColor(InstallerWindow.background(this.dark()))
-      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
-      .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM, LayoutSafeAreaEdge.START, LayoutSafeAreaEdge.END])
+      .expandSafeArea(DeviceEnvironment.desktop() ? [] : [SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
+      .ignoreLayoutSafeArea(DeviceEnvironment.desktop() ? [] : [LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM, LayoutSafeAreaEdge.START, LayoutSafeAreaEdge.END])
+      .onKeyEvent((event: KeyEvent) => {
+        if (DeviceEnvironment.desktop() && event.type === KeyType.Down && event.keyCode === KeyCode.KEYCODE_ESCAPE) {
+          event.stopPropagation();
+          this.onBackPress();
+        }
+      })
       .onAreaChange((_old: Area, area: Area) => { this.geometry(Number(area.width), Number(area.height)); })
   }
 }

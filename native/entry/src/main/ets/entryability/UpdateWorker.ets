@@ -1,3 +1,4 @@
+import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { WorkSchedulerExtensionAbility, workScheduler } from '@kit.BackgroundTasksKit';
 import { Updates } from '../updates/Updates';
 import { UpdateFlow } from '../updates/UpdateFlow';
@@ -8,6 +9,7 @@ import { RenewalService } from '../installer/RenewalService';
 export default class UpdateWorker extends WorkSchedulerExtensionAbility {
   private stopped: boolean = false;
   onWorkStart(_work: workScheduler.WorkInfo): void {
+    DeviceEnvironment.initialize();
     this.stopped = false;
     this.run().catch(() => {});
   }
@@ -30,6 +32,7 @@ export default class UpdateWorker extends WorkSchedulerExtensionAbility {
         const item = await UpdateFlow.github(db, row.repo, row.preview, row.pattern);
         if (this.stopped || db.find(row.bundle)?.revision !== row.revision) continue;
         row.tag = item.source.tag;
+        row.notes = item.source.notes;
         row.latest = row.tag;
         row.checked = Date.now();
         row.retry = 0;
@@ -40,7 +43,7 @@ export default class UpdateWorker extends WorkSchedulerExtensionAbility {
           row.retry = Date.now();
           row.status = '等待安装器恢复';
           if (await db.network()) await db.download(item.url, item.digest, item.size);
-          else row.status = '等待 Wi-Fi';
+          else row.status = DeviceEnvironment.waitNetwork();
         }
       } catch (error) {
         row.status = String(error).slice(0, 180);

@@ -35,6 +35,8 @@ def main():
         if any(manifest['app'][key] != app[key] for key in ('bundleName', 'versionName', 'versionCode')):
             raise ValueError('Release identity mismatch')
         module = manifest['module']
+        if set(module['deviceTypes']) != {'phone', 'tablet', '2in1'}:
+            raise ValueError('Unexpected device types')
         if {a['name'] for a in module['abilities']} != {'EntryAbility', 'InstallAbility'}:
             raise ValueError('Unexpected abilities')
         workers = module.get('extensionAbilities', [])

@@ -1,3 +1,7 @@
+import { AdaptiveLayout } from '../theme/AdaptiveLayout';
+import { PackageDrop } from '../jobs/PackageDrop';
+import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
+import { KeyCode } from '@kit.InputKit';
 import { localDate } from '../data/LocalDate';
 import { RenewalPolicy } from '../installer/RenewalPolicy';
 import { debugCertificates, DebugCertificate } from '../data/DebugCertificates';
@@ -56,14 +60,32 @@ struct Index {
   private generation: number = 0;
   private titles: string[] = ['本地', '管理', '自动更新', '我的'];
 
+  private readonly desktop: boolean = DeviceEnvironment.desktop();
+  @State private layout: AdaptiveLayout = new AdaptiveLayout(360, 1);
+  @StorageProp('installerFontScale') @Watch('bars') private fontScale: number = 0;
+  @State private dragging: boolean = false;
+  private readonly icons: Resource[] = [$r('sys.symbol.folder_fill'), $r('sys.symbol.square_stack_3d_fill'),
+    $r('sys.symbol.arrow_clockwise'), $r('sys.symbol.person_fill')];
+  private debugTitle(): string { return this.desktop ? '本机调试' : '无线调试'; }
+  private pageTitle(): string { return this.page() === '无线调试' ? this.debugTitle() : this.page(); }
+  private rail(): boolean { return this.desktop && this.layout.rail > 0; }
   private page(): string { return this.stack[this.stack.length - 1] || ''; }
-  private split(): boolean { return this.usableWidth() >= 840 && (this.tab === 1 || this.tab === 2); }
-  private pane(): boolean { return this.split() && (!this.page() || this.page() === '应用详情'); }
-  private listWidth(): number { return this.pane() ? Math.min(this.usableWidth() * 0.43, 510) : Math.min(this.usableWidth(), 680); }
+  private split(): boolean { return this.desktop ? this.layout.split : this.usableWidth() >= 840 && (this.tab === 1 || this.tab === 2); }
+  private pane(): boolean { return this.desktop ? this.layout.split : this.split() && (!this.page() || this.page() === '应用详情'); }
+  private listWidth(): number { return this.desktop ? this.layout.list : this.pane() ? Math.min(this.usableWidth() * 0.43, 510) : Math.min(this.usableWidth(), 680); }
   private blocked(): boolean { return this.busy || this.scanning; }
   private app(): HomeApp { return HomeModel.app(this.selected, this.records, this.sources); }
   private open(page: string, bundle: string = ''): void {
     this.generation++;
+    if (this.desktop && (page === '应用详情' || (page === '添加订阅' && !bundle) ||
+      ['账号', '无线调试', '签名身份', '自身续签', '外观', '高级设置', '关于', '自动续签', '更新设置'].includes(page))) {
+      if (this.page() === '无线调试') AppStorage.setOrCreate<boolean>('deviceAddressEditing', false);
+      this.licenseTitle = '';
+      if (page !== '应用详情' || this.page() !== page) {
+        this.stack = [];
+        this.selected = '';
+      }
+    }
     if (page === '应用详情') {
       this.selected = bundle;
       if (this.page() === page) {
@@ -108,7 +130,7 @@ struct Index {
   private issueText(): string {
     switch (this.issue()) {
       case '账号': return this.reauth ? '请重新登录华为账号' : '登录华为账号以准备签名';
-      case '无线调试': return '连接本机无线调试';
+      case '无线调试': return this.desktop ? '连接本机调试' : '连接本机无线调试';
       case '签名身份': return '签名身份需要处理';
       case '自身续签': return '安装器续签需要处理';
       default: return (this.records.find((r: InstallationRecord) => HomeModel.problem(r))?.name || '应用') + ' · 续签待处理';
@@ -163,6 +185,11 @@ struct Index {
     const win = window.findWindow(this.getUIContext().getWindowName() ?? '');
     InstallerWindow.paint(win, this.palette().bg, this.dark());
     const safe = InstallerWindow.insets(this.getUIContext());
+    if (this.desktop) {
+      const metrics = new AdaptiveLayout(this.usableWidth(), this.fontScale || this.context().config.fontSizeScale || 1);
+      if (metrics.rail !== this.layout.rail || metrics.list !== this.layout.list || metrics.detail !== this.layout.detail ||
+        metrics.listX !== this.layout.listX || metrics.inset !== this.layout.inset) this.layout = metrics;
+    }
     this.top = safe.top; this.bottom = safe.bottom;
     this.leftInset = safe.left; this.rightInset = safe.right;
   }
@@ -294,12 +321,25 @@ struct Index {
       }
     } finally { this.busy = false; this.reload(); }
   }
-  private async choose(): Promise<void> {
+  private drop(event: DragEvent): void {
+    this.dragging = false;
+    try {
+      const uri = PackageDrop.uri(event.getData().getRecords());
+      if (uri && !this.blocked() && !InstallRequests.pending()) {
+        event.setResult(DragResult.DRAG_SUCCESSFUL);
+        this.choose(uri);
+        return;
+      }
+      this.toast(uri ? '请先完成当前任务' : '请拖入单个 HAP 或 APP 文件');
+    } catch (_) { this.toast('无法读取文件，请点击选择安装包'); }
+    event.setResult(DragResult.DRAG_FAILED);
+  }
+  private async choose(uri: string = ''): Promise<void> {
     await this.action(async () => {
       const context = this.context();
       RenewalService.hold('file-picker');
       try {
-        const preview = await LocalImport.pickPreview(context).catch((error: Error) => {
+        const preview = await LocalImport.pickPreview(context, uri).catch((error: Error) => {
           if (error.message === '未选择安装文件') return undefined;
           InstallRequests.stageLocalFailure(error.message || '无法读取安装包');
           return undefined;
@@ -437,7 +477,7 @@ struct Index {
         await RenewalService.waitForCurrent();
         if (InstallRequests.pending() || JobScheduler.runningJobIds().length) throw new Error('请先完成当前安装');
         await InstallationHistory.remove(context, row, true);
-        if (this.page() === '应用详情' && this.selected === row.bundleName && !this.app().source) this.back();
+        if (this.page() === '应用详情' && this.selected === row.bundleName && (this.desktop || !this.app().source)) this.back();
         if (row.bundleName === SelfRenewal.BUNDLE) {
           AppStorage.setOrCreate<string>('selfStatus', '已移除，可在高级设置导入原包恢复');
         }
@@ -595,7 +635,7 @@ struct Index {
         buttons: [{ text: '取消', color: this.palette().textSecondary }, { text: '移除', color: this.palette().danger }] });
       if (result.index === 1) {
         new Updates(this.context()).save(row, true);
-        if (this.page() === '应用详情' && this.selected === row.bundle && !this.app().record) this.back();
+        if (this.page() === '应用详情' && this.selected === row.bundle && (this.desktop || !this.app().record)) this.back();
       }
     });
   }
@@ -626,7 +666,7 @@ struct Index {
       }
       this.arrow()
     }.width('100%').constraintSize({ minHeight: 56 }).padding({ left: 16, right: 16, top: 12, bottom: 12 })
-      .onClick(action)
+      .focusable(true).hoverEffect(HoverEffect.Highlight).onClick(action)
   }
   @Builder private info(title: string, value: string) {
     Row({ space: 14 }) {
@@ -657,6 +697,24 @@ struct Index {
       Text(label).fontSize(16).fontColor(this.palette().textSecondary).textAlign(TextAlign.Center)
     }.width('100%').padding(36)
   }
+  @Builder private desktopImport() {
+    Column({ space: 16 }) {
+      SymbolGlyph($r('sys.symbol.folder_fill')).fontColor([this.palette().accent]).fontSize(60)
+      Text(this.dragging ? '松开以检查安装包' : '拖入 HAP 或 APP 文件').fontColor(this.palette().text)
+        .fontSize(18).fontWeight(FontWeight.Medium).textAlign(TextAlign.Center)
+      Button('选择安装包').height(46).width('100%').constraintSize({ maxWidth: 240 })
+        .backgroundColor(this.palette().accent).fontColor(this.palette().onAccent)
+        .enabled(!this.blocked()).onClick(() => { this.choose(); })
+    }.width('100%').height(Math.max(246, Math.min(460, this.viewportHeight - 162)))
+      .justifyContent(FlexAlign.Center).padding(24).borderRadius(26)
+      .linearGradient({ angle: 150, colors: [[this.palette().accentSoft, 0], [this.palette().surface, 1]] })
+      .border({ width: this.dragging ? 2 : 1, color: this.dragging ? this.palette().accent : this.palette().border,
+        style: BorderStyle.Dashed, radius: 26 })
+      .onDragEnter(() => { this.dragging = true; })
+      .onDragLeave(() => { this.dragging = false; })
+      .onDrop((event: DragEvent) => this.drop(event))
+    if (!this.pane()) { this.recentPanel() }
+  }
   @Builder private localPanel() {
     Column({ space: 12 }) {
       Stack() {
@@ -666,12 +724,15 @@ struct Index {
       Text('支持 HAP 和 APP 格式').fontSize(13).fontColor(this.palette().textSecondary)
     }.width('100%').padding(22).borderRadius(26)
       .linearGradient({ angle: 155, colors: [[this.palette().accentSoft, 0], [this.palette().surface, 1]] })
+    if (!this.desktop || !this.pane()) { this.recentPanel() }
+  }
+  @Builder private recentPanel() {
     if (this.issue()) {
       Row({ space: 12 }) {
         SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill')).fontSize(21).fontColor([this.palette().star])
         Text(this.issueText()).layoutWeight(1).fontSize(15).fontColor(this.palette().text)
         this.arrow()
-      }.group().padding(16).onClick(() => {
+      }.group().padding(16).focusable(true).hoverEffect(HoverEffect.Highlight).onClick(() => {
         const target = this.issue();
         if (target) this.open(target, target === '应用详情' ?
           this.records.find((r: InstallationRecord) => HomeModel.problem(r))?.bundleName || '' : '');
@@ -681,7 +742,7 @@ struct Index {
       Row() {
         Text('最近安装').fontSize(18).fontWeight(FontWeight.Medium).layoutWeight(1).fontColor(this.palette().text)
         Text('全部记录').fontSize(14).fontColor(this.palette().accent).padding(8)
-          .onClick(() => { this.filter = 0; this.search = ''; this.onTabChanged(1); this.scrolls[1].scrollEdge(Edge.Top); })
+          .focusable(true).hoverEffect(HoverEffect.Highlight).onClick(() => { this.filter = 0; this.search = ''; this.onTabChanged(1); this.scrolls[1].scrollEdge(Edge.Top); })
       }.width('100%').padding({ top: 8, left: 8 })
       RecordList({ leadDays: this.leadDays, rows: this.records.slice(0, 3), dark: this.dark(), compact: this.listWidth() < 360,
         show: (bundle: string) => this.open('应用详情', bundle) })
@@ -694,6 +755,8 @@ struct Index {
       .onChange((value: string) => { this.search = value; })
     OptionStrip({ labels: ['全部', '已保留', '自动续签'], active: this.filter, dark: this.dark(),
       select: (index: number) => { this.filter = index; } })
+  }
+  @Builder private managementRows() {
     if (this.filtered().length) {
       RecordList({ leadDays: this.leadDays, rows: this.filtered(), dark: this.dark(), compact: this.listWidth() < 360,
         selected: this.selected, show: (bundle: string) => this.open('应用详情', bundle) })
@@ -801,7 +864,7 @@ struct Index {
           });
         })
       }
-      if (row.paused || row.status === '有可用更新' || row.status === '等待 Wi-Fi') {
+      if (row.paused || row.status === '有可用更新' || row.status.startsWith('等待 Wi-Fi')) {
         this.line()
         this.command(row.paused ? HomeModel.shortcut(row) : '立即更新', () => this.resolveUpdate(row))
       }
@@ -812,6 +875,11 @@ struct Index {
         this.command('暂停自动更新', () => this.pause(row))
       }
     }.group()
+    if (this.desktop && row.notes) {
+      this.section('更新内容')
+      Text(row.notes).fontSize(15).fontColor(this.palette().textBody).wordBreak(WordBreak.BREAK_ALL)
+        .copyOption(CopyOptions.LocalDevice).width('100%').padding(16).backgroundColor(this.palette().surface).borderRadius(18)
+    }
   }
   @Builder private detail(app: HomeApp) {
     Column({ space: 8 }) {
@@ -878,16 +946,16 @@ struct Index {
           .fontColor(this.reauth ? this.palette().danger : this.palette().textSecondary)
       }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       if (this.page() !== '账号') { this.arrow() }
-    }.group().padding(18).onClick(() => { if (this.page() !== '账号') this.open('账号'); })
+    }.group().padding(18).focusable(this.page() !== '账号').hoverEffect(HoverEffect.Highlight).onClick(() => { if (this.page() !== '账号') this.open('账号'); })
   }
   private connectionLabel(): string {
-    return this.linked ? '已连接' : this.restoring || this.connecting ? '正在连接' : '未连接';
+    return this.linked ? '已连接' : this.restoring || this.connecting ? '正在连接本机' : '未连接';
   }
   @Builder private minePanel() {
     this.accountHeader()
     this.section('设备与签名')
     Column() {
-      this.menu('无线调试', this.connectionLabel(), () => this.open('无线调试'), $r('sys.symbol.wifi'))
+      this.menu(this.debugTitle(), this.connectionLabel(), () => this.open('无线调试'), $r('sys.symbol.wifi'))
       this.line()
       this.menu('签名身份', this.identityStatus.startsWith('证书有效至') ? '已就绪' : this.identityStatus,
         () => this.open('签名身份'), $r('sys.symbol.lock_fill'))
@@ -896,19 +964,19 @@ struct Index {
         () => this.open('自身续签'), $r('sys.symbol.arrow_clockwise'))
     }.group()
     this.section('安装与更新')
-    Column() {
-      this.setting('默认保存安装包并自动续签', this.retainAndRenew, (on: boolean) => {
-        this.action(async () => {
-          await InstallationHistory.setDefaultRetention(this.context(), on);
-          this.retainAndRenew = on;
-        });
-      }, this.scanning)
-      this.line()
-      this.setting('允许移动网络自动下载', this.mobile, (on: boolean) => {
-        new Updates(this.context()).set('mobile', on ? 'yes' : '');
-        this.mobile = on;
-      })
-    }.group()
+    if (this.desktop) {
+      Column() {
+        this.menu('自动续签', this.retainAndRenew ? '默认开启' : '默认关闭', () => this.open('自动续签'))
+        this.line()
+        this.menu('更新设置', '', () => this.open('更新设置'))
+      }.group()
+    } else {
+      Column() {
+        this.retentionSetting()
+        this.line()
+        this.networkSetting()
+      }.group()
+    }
     this.section('通用')
     Column() {
       this.menu('外观', ['跟随系统', '浅色', '深色'][this.mode], () => this.open('外观'))
@@ -924,6 +992,20 @@ struct Index {
     Column() {
       this.menu('关于', LocalBundles.selfVersionName(), () => this.open('关于'))
     }.group()
+  }
+  @Builder private retentionSetting() {
+      this.setting('默认保存安装包并自动续签', this.retainAndRenew, (on: boolean) => {
+        this.action(async () => {
+          await InstallationHistory.setDefaultRetention(this.context(), on);
+          this.retainAndRenew = on;
+        });
+      }, this.scanning)
+  }
+  @Builder private networkSetting() {
+      this.setting('允许移动网络自动下载', this.mobile, (on: boolean) => {
+        new Updates(this.context()).set('mobile', on ? 'yes' : '');
+        this.mobile = on;
+      })
   }
   @Builder private aboutPanel() {
     Column({ space: 8 }) {
@@ -957,7 +1039,13 @@ struct Index {
     }.group().padding(18)
   }
   @Builder private settingsPanel() {
-    if (this.page() === '账号') {
+    if (this.page() === '自动续签') {
+      Column() { this.retentionSetting() }.group()
+      this.note('启用后，新安装的应用会保留原包。已有应用可在管理中单独设置。')
+    } else if (this.page() === '更新设置') {
+      Column() { this.networkSetting() }.group()
+      this.note('默认通过 Wi-Fi 或有线网络下载更新。')
+    } else if (this.page() === '账号') {
       this.accountHeader()
       if (!this.accountLabel || this.reauth) {
         this.primary(this.reauth ? '重新登录' : '登录开发者账号', () => this.login())
@@ -969,15 +1057,15 @@ struct Index {
         if (!this.manualPort && this.port) { this.line()
           this.info('已保存端口', this.port) }
       }.group()
-      this.note('在开发者选项中开启无线调试，首次连接时按系统提示授权。')
+      this.note(this.desktop ? '在开发者选项中开启本机调试，首次连接时按系统提示授权。' : '在开发者选项中开启无线调试，首次连接时按系统提示授权。')
       if (this.manualPort) {
-        TextInput({ text: this.port, placeholder: '无线调试端口' }).type(InputType.Number).maxLength(5).height(48)
+        TextInput({ text: this.port, placeholder: '本机调试端口' }).type(InputType.Number).maxLength(5).height(48)
           .fontColor(this.palette().text).backgroundColor(this.palette().surface)
           .onChange((value: string) => { this.port = value; })
           .onFocus(() => { AppStorage.setOrCreate<boolean>('deviceAddressEditing', true); })
           .onBlur(() => { AppStorage.setOrCreate<boolean>('deviceAddressEditing', false); })
       }
-      this.primary(this.connecting ? '正在连接…' : this.linked ? '重新连接' : '连接本机', () => this.connect())
+      this.primary(this.connecting ? '正在连接本机' : this.linked || this.manualPort ? '重新连接' : '连接本机', () => this.connect())
       if (this.manualPort) {
         this.command('自动查找端口', () => { this.manualPort = false; this.connect(); })
       }
@@ -1066,6 +1154,8 @@ struct Index {
   private onTabChanged(index: number): void {
     if (this.tab === index) return;
     this.generation++;
+    this.licenseTitle = ''; this.manualPort = false;
+    AppStorage.setOrCreate<boolean>('deviceAddressEditing', false);
     this.stack = []; this.selected = '';
     this.mounted[index] = true;
     this.tab = index; this.reload();
@@ -1168,16 +1258,85 @@ struct Index {
     }.opacity(this.entrance).translate({ y: 18 * (1 - this.entrance) })
       .width('100%').padding({ top: this.top + 16, bottom: 20, left: 6, right: 4 })
   }
-  private gap(): number { return this.narrow() ? 8 : 16; }
-  private clearance(): number { return StoreLayout.navigationHeight + this.dockBottom() + 24; }
-  private startX(): number { return this.leftInset + Math.max(0, (this.usableWidth() - (this.pane() ? 1190 : 680)) / 2); }
+  private gap(): number { return this.desktop ? this.layout.inset : this.narrow() ? 8 : 16; }
+  private clearance(): number { return this.rail() ? 24 : StoreLayout.navigationHeight + this.dockBottom() + 24; }
+  private startX(): number { return this.desktop ? this.leftInset + this.layout.listX : this.leftInset + Math.max(0, (this.usableWidth() - (this.pane() ? 1190 : 680)) / 2); }
+  @Builder private sidebar() {
+    Column() {
+      Scroll() {
+        Column({ space: 8 }) {
+          ForEach(this.titles, (title: string, index: number) => {
+            Button({ type: ButtonType.Normal }) {
+              Row({ space: 10 }) {
+                SymbolGlyph(this.icons[index]).fontSize(22)
+                  .fontColor([this.tab === index ? this.palette().accent : this.palette().textSecondary])
+                if (this.layout.rail > 72) {
+                  Text(title).fontSize(16).fontWeight(FontWeight.Medium).maxLines(1)
+                    .fontColor(this.tab === index ? this.palette().accent : this.palette().text).layoutWeight(1)
+                }
+              }.width('100%').justifyContent(FlexAlign.Center)
+            }.height(48).width('100%').padding(this.layout.rail === 72 ? 0 : 12).borderRadius(16)
+              .backgroundColor(this.tab === index ? this.palette().accentSoft : Color.Transparent)
+              .hoverEffect(HoverEffect.Highlight).accessibilityText(title).accessibilitySelected(this.tab === index)
+              .onClick(() => this.onTabChanged(index))
+          }, (title: string) => title)
+        }.width('100%')
+      }.layoutWeight(1).width('100%').align(Alignment.Top).scrollBar(BarState.Off)
+      Button({ type: ButtonType.Normal }) {
+        Row({ space: 8 }) {
+          Row().width(9).height(9).borderRadius(5).backgroundColor(this.linked ? '#30B77C' : this.palette().star)
+          if (this.layout.rail > 72) {
+            Text(this.connectionLabel()).fontSize(13).fontColor(this.palette().textSecondary).maxLines(2).flexShrink(1)
+          }
+        }
+      }.backgroundColor(Color.Transparent).width('100%').height(46).borderRadius(16).padding(4)
+        .accessibilityText('本机调试，' + this.connectionLabel()).hoverEffect(HoverEffect.Highlight)
+        .onClick(() => { this.onTabChanged(3); this.open('无线调试'); })
+    }.width(this.layout.rail).height('100%').padding({ top: 18, bottom: 12, left: 10, right: 10 })
+      .backgroundColor(this.palette().surface).position({ left: this.leftInset, top: 0 })
+  }
+  @Builder private desktopPanel(index: number) {
+    Column() {
+      this.title(index)
+      if (index === 1 && this.viewportHeight >= 340) {
+        Column({ space: 10 }) { this.managementPanel() }.width('100%').padding({ bottom: 16 })
+      }
+      Scroll(this.scrolls[index]) {
+        Column({ space: 16 }) {
+          if (index === 0) { this.desktopImport() }
+          else if (index === 1) {
+            if (this.viewportHeight < 340) { this.managementPanel() }
+            this.managementRows()
+          } else if (index === 2) { this.updatesPanel() }
+          else { this.minePanel() }
+        }.width('100%').padding({ bottom: this.clearance() })
+      }.width('100%').layoutWeight(1).scrollBar(BarState.Auto).align(Alignment.Top).edgeEffect(EdgeEffect.None)
+    }.width(this.layout.list).height('100%').padding({ left: this.gap(), right: this.gap() })
+      .position({ left: this.startX(), top: 0 })
+      .visibility(this.tab === index && (!this.page() || this.pane()) ? Visibility.Visible : Visibility.Hidden)
+  }
+  @Builder private desktopPlaceholder() {
+    Scroll() {
+      Column({ space: 16 }) {
+        if (this.tab === 0) {
+          this.recentPanel()
+          if (!this.records.length) { this.empty('暂无安装记录', $r('sys.symbol.folder')) }
+        } else if (this.tab === 3) {
+          this.empty('选择设置项查看详情', $r('sys.symbol.person'))
+        } else {
+          this.empty('选择应用查看详情', $r('sys.symbol.square_stack_3d'))
+        }
+      }.width('100%').padding({ left: this.gap(), right: this.gap(), top: 24, bottom: 24 })
+    }.width(this.layout.detail).height('100%').align(this.tab === 0 ? Alignment.Top : Alignment.Center)
+      .position({ left: this.leftInset + this.layout.detailX, top: 0 }).scrollBar(BarState.Auto)
+  }
   @Builder private rootPanel(index: number) {
     Scroll(this.scrolls[index]) {
       Column() {
         this.title(index)
         Column({ space: 12 }) {
           if (index === 0) { this.localPanel() }
-          else if (index === 1) { this.managementPanel() }
+          else if (index === 1) { this.managementPanel(); this.managementRows() }
           else if (index === 2) { this.updatesPanel() }
           else { this.minePanel() }
         }.opacity(this.entrance).translate({ y: 48 * (1 - this.entrance) })
@@ -1195,7 +1354,7 @@ struct Index {
           SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(20).fontColor([this.palette().text])
         }.width(42).height(42).backgroundColor(this.palette().surface).accessibilityText('返回')
           .onClick(() => this.back())
-        Text(detail ? '应用详情' : this.licenseTitle || this.page()).fontSize(22).fontWeight(FontWeight.Bold)
+        Text(detail ? '应用详情' : this.licenseTitle || this.pageTitle()).fontSize(22).fontWeight(FontWeight.Bold)
           .fontColor(this.palette().text).layoutWeight(1).minFontSize(16).maxFontSize(22).maxLines(1)
         if (this.busy || this.scanning) { LoadingProgress().width(24).height(24).color(this.palette().accent) }
       }.width('100%').padding({ top: this.top + 10, bottom: 14, left: this.gap(), right: this.gap() })
@@ -1212,17 +1371,27 @@ struct Index {
           }.width('100%').padding({ left: this.gap(), right: this.gap(), bottom: this.pane() ? this.clearance() : this.bottom + 24 })
         }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
       }
-    }.width(Math.min(680, this.usableWidth() - (this.pane() ? this.listWidth() : 0))).height('100%')
-      .position({ left: this.startX() + (this.pane() ? this.listWidth() : 0), top: 0 })
+    }.width(this.desktop ? this.layout.detail : Math.min(680, this.usableWidth() - (this.pane() ? this.listWidth() : 0))).height('100%')
+      .position({ left: this.desktop ? this.leftInset + this.layout.detailX : this.startX() + (this.pane() ? this.listWidth() : 0), top: 0 })
       .visibility((this.page() === '应用详情') === detail ? Visibility.Visible : Visibility.Hidden)
   }
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
-      this.rootPanel(0)
-      if (this.mounted[1]) { this.rootPanel(1) }
-      if (this.mounted[2]) { this.rootPanel(2) }
-      if (this.mounted[3]) { this.rootPanel(3) }
-      if (this.pane() && !this.page()) {
+      if (this.rail()) { this.sidebar() }
+      if (this.desktop) {
+        this.desktopPanel(0)
+        if (this.mounted[1]) { this.desktopPanel(1) }
+        if (this.mounted[2]) { this.desktopPanel(2) }
+        if (this.mounted[3]) { this.desktopPanel(3) }
+      } else {
+        this.rootPanel(0)
+        if (this.mounted[1]) { this.rootPanel(1) }
+        if (this.mounted[2]) { this.rootPanel(2) }
+        if (this.mounted[3]) { this.rootPanel(3) }
+      }
+      if (this.desktop && this.pane() && !this.page()) {
+        this.desktopPlaceholder()
+      } else if (this.pane() && !this.page()) {
         Column() {
           this.empty('选择应用查看详情', $r('sys.symbol.square_stack_3d'))
         }.width(Math.min(this.usableWidth() - this.listWidth(), 680)).height('100%').justifyContent(FlexAlign.Center)
@@ -1230,10 +1399,16 @@ struct Index {
       }
       if (this.selected) { this.childPanel(true) }
       if (this.page() && this.page() !== '应用详情') { this.childPanel(false) }
-      if (!this.page() || this.pane()) { this.navigationTabs() }
+      if (!this.rail() && (!this.page() || this.pane())) { this.navigationTabs() }
     }.width('100%').height('100%').backgroundColor(this.palette().bg)
-      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
-      .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM, LayoutSafeAreaEdge.START, LayoutSafeAreaEdge.END])
+      .expandSafeArea(DeviceEnvironment.desktop() ? [] : [SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
+      .ignoreLayoutSafeArea(DeviceEnvironment.desktop() ? [] : [LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM, LayoutSafeAreaEdge.START, LayoutSafeAreaEdge.END])
+      .onKeyEvent((event: KeyEvent) => {
+        if (this.desktop && event.type === KeyType.Down && event.keyCode === KeyCode.KEYCODE_ESCAPE && this.page()) {
+          event.stopPropagation();
+          this.back();
+        }
+      })
       .onAreaChange((_old: Area, area: Area) => {
         this.viewportWidth = Number(area.width); this.viewportHeight = Number(area.height);
         if (this.visible) this.bars();

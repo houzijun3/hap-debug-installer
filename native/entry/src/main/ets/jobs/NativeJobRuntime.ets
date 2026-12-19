@@ -1,3 +1,4 @@
+import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { InstallationHistory } from '../installer/InstallationHistory';
 import { AccountService } from '../data/AccountService';
 import { ClassifiedFailure } from '../data/ServiceFailure';
@@ -669,6 +670,8 @@ export class NativeJobRuntime implements JobRuntime {
   }
 
   private async assertPackageDeviceCompatibility(job: InstallJob, parsed: InspectedIdentity): Promise<void> {
+    try { DeviceEnvironment.requireCompatible(parsed.deviceTypes ?? []); }
+    catch (error) { throw new JobFailure(FailureKind.COMPATIBILITY, (error as Error).message); }
     if (!(parsed.deviceTypes?.length > 0)) return;
     if (!this.cacheVerifiedInThisRun(job)) {
       if (!await new AssetDownload(this.context, this.store).verifiedFileExists(job)) {

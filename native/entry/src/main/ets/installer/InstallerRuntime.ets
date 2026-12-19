@@ -1,3 +1,4 @@
+import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { common } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { AccountService } from '../data/AccountService';
@@ -17,7 +18,7 @@ export class InstallerRuntime {
   }
   static configure(context: common.UIAbilityContext): void {
     InstallerRuntime.owners.set(context.abilityInfo.name, context);
-    DeviceInstallTarget.localKind = DeviceInstallTarget.kind(deviceInfo.deviceType) || 'phone';
+    DeviceEnvironment.initialize();
     DeviceInstallTarget.localModel = DeviceInstallTarget.displayFact(deviceInfo.productModel);
     DeviceInstallTarget.localMarketName = DeviceInstallTarget.displayFact(deviceInfo.marketName);
     PrivacyConsent.configure(context); AccountService.configure(context);
@@ -31,6 +32,7 @@ export class InstallerRuntime {
     ForegroundIdle.onForeground(); BackgroundInstallTask.onForeground(); WirelessDebugLifecycle.onForeground();
   }
   static async closeIdleEntry(): Promise<void> {
+    if (DeviceEnvironment.desktop()) return;
     const entry = InstallerRuntime.owners.get('EntryAbility');
     if (entry && !InstallerRuntime.visible(entry)) await entry.terminateSelf().catch(() => {});
   }

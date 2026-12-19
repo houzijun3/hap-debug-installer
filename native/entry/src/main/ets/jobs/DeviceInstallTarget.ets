@@ -1,7 +1,7 @@
 import { I18n } from '../data/I18n';
 export class DeviceInstallTarget {
   /** Set from the system device type before target preferences are restored. */
-  static localKind:string='phone';
+  static localKind:string='';
   static localModel:string='';
   static localMarketName:string='';
   key: string = 'local';

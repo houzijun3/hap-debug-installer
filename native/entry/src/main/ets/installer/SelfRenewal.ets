@@ -1,3 +1,4 @@
+import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { bundleManager, common } from '@kit.AbilityKit';
 import { fileIo, fileUri, hash } from '@kit.CoreFileKit';
 import { http } from '@kit.NetworkKit';
@@ -76,6 +77,7 @@ export class SelfRenewal {
     if (!source) source = await SelfRenewal.releaseOriginal(context, own.versionName);
     try {
       const parsed = await PackageArchive.inspect(source);
+      DeviceEnvironment.requireCompatible(parsed.deviceTypes ?? []);
       if (parsed.bundleName !== own.name || parsed.versionCode !== own.versionCode) throw new Error('自身续签只接受当前安装版本的原包');
       const digest = (await hash.hash(source, 'sha256')).toLowerCase();
       const archive = await InstallationHistory.archive(context, source, digest);
@@ -94,7 +96,7 @@ export class SelfRenewal {
       row.account = JSON.stringify([account.userId, account.teamId]); row.installedAt = current.updateTime;
       row.fingerprint = current.fingerprint; row.expiresAt = expiry; row.events = previous?.events ?? [];
       const bridge = new HdcDeviceBridge(context);
-      if (!await bridge.connected()) throw new Error('请先连接本机无线调试，再准备自身续签');
+      if (!await bridge.connected()) throw new Error('请先连接本机调试，再准备自身续签');
       const identity = await SigningIdentityRecovery.ensureForInstall(context, account);
       const profile = await AgcProfile.ensure(context, account, identity, own.name,
         await bridge.udid(), row.permissions);

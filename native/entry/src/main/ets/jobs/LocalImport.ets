@@ -133,8 +133,8 @@ export class LocalImport {
     return job;
   }
 
-  static async pickPreview(context: common.UIAbilityContext): Promise<InstallJob> {
-    const previews = await LocalImport.pickPreviews(context);
+  static async pickPreview(context: common.UIAbilityContext, uri: string = ''): Promise<InstallJob> {
+    const previews = uri ? await LocalImport.previewsFromUri(context, uri) : await LocalImport.pickPreviews(context);
     if (previews.length !== 1) {
       previews.forEach((preview: InstallJob) => LocalImport.discardPreview(context, preview));
       throw new Error(I18n.t('压缩包包含多个安装包，请选择要安装的应用'));

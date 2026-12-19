@@ -83,7 +83,7 @@ export struct LicenseReader {
                 Text(entry.license).fontSize(13).fontColor(this.colors().textSecondary)
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
               SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([this.colors().textTertiary])
-            }.width('100%').padding(16).onClick(() => {
+            }.width('100%').padding(16).focusable(true).hoverEffect(HoverEffect.Highlight).onClick(() => {
               this.documents = entry.documents.map((id: number) => this.texts[id]);
               this.title = this.name(entry);
             })

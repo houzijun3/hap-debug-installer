@@ -46,7 +46,7 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
   constructor(context: common.UIAbilityContext, target?: DeviceInstallTarget, restoreLink: boolean = true) {
     this.restoreLink = restoreLink;
     this.context = context;
-    if (target && target.key !== 'local') throw new Error('仅支持本机无线调试');
+    if (target && target.key !== 'local') throw new Error('仅支持本机调试');
     this.target = undefined;
     this.isLocalDevice = true;
   }
@@ -364,7 +364,7 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
         if(!allowed())return '';
         const discovered = Number(discovery);
         if (Number.isInteger(discovered) && discovered >= 1024 && discovered <= 65535 &&
-          discovered !== port && discovered !== fixed.port &&
+          discovered !== port && (!fixed.enabled || discovered !== fixed.port) &&
           await this.connect(discovered, true, false, true)) return this.verifiedUdid;
       }
     } catch (_) {
@@ -373,7 +373,10 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
     return '';
   }
 
-  connectionFailureMessage(): string { return ConnectionHint.message(this.connectFailure); }
+  connectionFailureMessage(): string {
+    return DeviceInstallTarget.localKind === 'pc' ? ConnectionHint.desktop(this.connectFailure) :
+      ConnectionHint.message(this.connectFailure);
+  }
 
   async connect(port: number, persist: boolean = true,
     retryTrust: boolean = true, quick: boolean = false): Promise<boolean> {

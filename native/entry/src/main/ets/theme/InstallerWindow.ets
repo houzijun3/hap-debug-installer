@@ -1,3 +1,4 @@
+import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { common, ConfigurationConstant } from '@kit.AbilityKit';
 import { window } from '@kit.ArkUI';
 import { preferences } from '@kit.ArkData';
@@ -27,7 +28,7 @@ export class InstallerWindow {
     const guided = !FirstRun.complete(context);
     const background = installer && !guided ? InstallerWindow.background(dark) : Palette.forMode(dark).bg;
     // Changing full-screen layout can reset system bar properties.
-    await win.setWindowLayoutFullScreen(true).catch(() => console.warn('Full-screen layout unavailable'));
+    if (!DeviceEnvironment.desktop()) await win.setWindowLayoutFullScreen(true).catch(() => console.warn('Full-screen layout unavailable'));
     InstallerWindow.paint(win, background, dark);
     await stage.loadContent(guided ? 'pages/Welcome' : (installer ? 'pages/Installer' : 'pages/Index'));
     // Some builds only accept a backing colour after the content is mounted.
@@ -35,6 +36,7 @@ export class InstallerWindow {
   }
   static insets(ui: UIContext): WindowInsets {
     const safe = new WindowInsets();
+    if (DeviceEnvironment.desktop()) return safe;
     const win = window.findWindow(ui.getWindowName() ?? '');
     for (const kind of [window.AvoidAreaType.TYPE_SYSTEM, window.AvoidAreaType.TYPE_CUTOUT,
       window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR]) {
@@ -58,6 +60,7 @@ export class InstallerWindow {
   static paint(win: window.Window, background: string, dark: boolean): void {
     const ink = dark ? '#FFFFFF' : '#171717';
     try { win.setWindowBackgroundColor(background); } catch (_) {}
+    if (DeviceEnvironment.desktop()) return;
     win.setWindowSystemBarProperties({ statusBarColor: '#00000000', statusBarContentColor: ink,
       navigationBarColor: '#00000000', navigationBarContentColor: ink }).catch(() => {});
   }

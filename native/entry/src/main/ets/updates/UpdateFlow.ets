@@ -1,3 +1,4 @@
+import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { promptAction } from '@kit.ArkUI';
 import { common } from '@kit.AbilityKit';
 import { fileUri, fileIo } from '@kit.CoreFileKit';
@@ -39,6 +40,7 @@ export class UpdateFlow {
     const release = await db.release(source.repo, preview, tag);
     source.tag = release.tag_name;
     result.notes = (release.body || '作者未提供更新说明').slice(0, 12000);
+    source.notes = result.notes.slice(0, 2000);
     const options = Policy.haps(release);
     let selected = filename ? options.find((a: Asset) => a.name === filename) : Policy.match(options, pattern);
     if (!selected && !filename && ui) {
@@ -227,6 +229,7 @@ export class UpdateFlow {
         row.checked = Date.now();
         item = await UpdateFlow.github(db, row.repo, row.preview, row.pattern);
         row.tag = item.source.tag;
+        row.notes = item.source.notes;
         if (!item.digest || row.seen !== item.digest) row.latest = row.tag;
         if (item.source.identity !== row.identity || !row.fingerprint || state.fingerprint !== row.fingerprint) {
           row.paused = true;
@@ -237,7 +240,7 @@ export class UpdateFlow {
         } else if (row.seen === item.digest) {
           row.status = '已是最新版本';
         } else {
-          if (!await db.network()) throw new Error('等待 Wi-Fi');
+          if (!await db.network()) throw new Error(DeviceEnvironment.waitNetwork());
           await UpdateFlow.inspect(context, item, row.bundle);
           row.latest = item.source.latest;
           if (item.baseline !== undefined) row.permissions = item.baseline.slice();

@@ -32,6 +32,7 @@ export class Source {
   installedCode: number = 0;
   latest: string = '';
   tag: string = '';
+  notes: string = '';
   checked: number = 0;
   retry: number = 0;
   queryRetryAt: number = 0;

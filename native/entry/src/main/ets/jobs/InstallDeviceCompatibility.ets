@@ -1,9 +1,8 @@
-import { deviceInfo } from '@kit.BasicServicesKit';
+import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { promptAction } from '@kit.ArkUI';
 import { DeviceSupportDisplay } from '../data/DeviceSupportDisplay';
 import { HapAsset } from '../data/ReleaseInfo';
 import { Palette } from '../theme/Palette';
-import { DeviceInstallTarget } from './DeviceInstallTarget';
 import { InstallJob } from './InstallJob';
 import { PackageArchive } from './PackageArchive';
 import { I18n } from '../data/I18n';
@@ -15,8 +14,8 @@ export class InstallDeviceCompatibility {
   private static tail: Promise<void> = Promise.resolve();
 
   private static current(job?: InstallJob, target: string = ''): string {
-    if(job?.installTarget || target){const type=DeviceInstallTarget.parse(job?.installTarget || target).kind;return type==='pc'?'2in1':type;}
-    try { return deviceInfo.deviceType.trim().toLowerCase(); } catch (_) { return ''; }
+    if (job?.installTarget || target) throw new Error('仅支持本机调试');
+    return DeviceEnvironment.localType();
   }
 
   private static canonical(types: Object | undefined): string[] {
@@ -93,6 +92,7 @@ export class InstallDeviceCompatibility {
 
   /** Legacy callers can still await an immediate single-device prompt. Jobs use the decision chain. */
   static async confirmPackage(_job: InstallJob, types: string[], _title: string): Promise<boolean> {
+    DeviceEnvironment.requireCompatible(types);
     if (DeviceSupportDisplay.matches(types, InstallDeviceCompatibility.current(_job)) === false) {
       throw new Error('安装包未声明支持本机设备类型，无法安装');
     }

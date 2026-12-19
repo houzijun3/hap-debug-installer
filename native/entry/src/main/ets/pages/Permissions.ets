@@ -1,3 +1,5 @@
+import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
+import { KeyCode } from '@kit.InputKit';
 import { PermissionEntry } from '../installer/PermissionReport';
 import { InstallerWindow, WindowInsets } from '../theme/InstallerWindow';
 
@@ -66,19 +68,25 @@ struct Permissions {
         }.width(44).height(44).backgroundColor(this.cardBackground()).accessibilityText('返回')
           .onClick(() => { this.getUIContext().getRouter().back(); })
         Text('应用权限').fontSize(22).fontWeight(FontWeight.Bold).fontColor(this.ink())
-      }.width('100%').padding({ top: 8, bottom: 16 })
+      }.width('100%').constraintSize({ maxWidth: DeviceEnvironment.desktop() ? 620 : '100%' }).padding({ top: 8, bottom: 16 })
       List() {
         ForEach(this.entries, (entry: PermissionEntry) => {
           ListItem() {
             this.line(entry)
           }.padding({ left: 18, right: 18 }).backgroundColor(this.cardBackground())
         }, (entry: PermissionEntry) => entry.key)
-      }.width('100%').layoutWeight(1).borderRadius(22).clip(true).scrollBar(BarState.Auto)
+      }.width('100%').constraintSize({ maxWidth: DeviceEnvironment.desktop() ? 620 : '100%' }).layoutWeight(1).borderRadius(22).clip(true).scrollBar(BarState.Auto)
         .divider({ strokeWidth: 0.5, color: this.dark ? '#333333' : '#EDEEF0', startMargin: 76, endMargin: 18 })
         .backgroundColor(this.cardBackground())
     }.padding({ top: this.safe.top, bottom: this.safe.bottom + 12, left: this.safe.left + 16, right: this.safe.right + 16 })
       .width('100%').height('100%').backgroundColor(InstallerWindow.background(this.dark))
-      .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
-      .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM, LayoutSafeAreaEdge.START, LayoutSafeAreaEdge.END])
+      .onKeyEvent((event: KeyEvent) => {
+        if (DeviceEnvironment.desktop() && event.type === KeyType.Down && event.keyCode === KeyCode.KEYCODE_ESCAPE) {
+          event.stopPropagation();
+          this.getUIContext().getRouter().back();
+        }
+      })
+      .expandSafeArea(DeviceEnvironment.desktop() ? [] : [SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
+      .ignoreLayoutSafeArea(DeviceEnvironment.desktop() ? [] : [LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM, LayoutSafeAreaEdge.START, LayoutSafeAreaEdge.END])
   }
 }

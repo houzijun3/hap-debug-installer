@@ -5,6 +5,13 @@ export class ConnectionHint {
     return /connection refused|econnrefused|os error (?:61|111)\b/i.test(detail);
   }
 
+  static desktop(detail: string): string {
+    if (/unsupported|not supported|not implemented/i.test(detail)) return '本机调试暂不可用';
+    if (/auth|untrusted|permission denied|E000003/i.test(detail)) return '等待系统授权';
+    if (!detail || ConnectionHint.closed(detail)) return '本机调试未开启或端口已变化';
+    return '连接失败，请核对本机调试端口后重新连接';
+  }
+
   static message(detail: string): string {
     if (ConnectionHint.closed(detail)) {
       return I18n.t('此端口没有接受连接：无线调试可能未开启，或端口已变化。请打开无线调试，填入当前端口。');

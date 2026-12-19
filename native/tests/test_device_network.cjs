@@ -29,19 +29,17 @@ test('losing the physical network immediately gates targets and a late old query
  f.nets=[];f.handlers.get('netLost')({netId:100});assert.equal(f.N.available,false);f.gate=undefined;await tick();release();await old;
  assert.equal(f.N.available,false);f.nets=[wifi];assert.equal(await f.N.refresh(),true);
 });
-test('network loss clears selected remote targets durably and immediately prevents new remote install snapshots',async()=>{
- const values=new Map(),events=[];let notify;const network={available:true,ready:true,start:async()=>true,subscribe:fn=>(notify=fn,1)};
+test('restored non-local targets are rejected even on an available physical network', async () => {
+ const {HdcDeviceBridge}=loadEts('jobs/HdcDeviceBridge');
+ const f=fixture();
  const remote=Object.assign(new Target(),{key:'a'.repeat(64),udid:'a'.repeat(64),host:'192.168.3.8',port:54321,name:'手机',kind:'phone'});
- values.set('remembered',JSON.stringify([Target.snapshot(remote)]));values.set('selected',remote.key);values.set('selection',JSON.stringify([remote.key]));values.set('enabled',true);
- const {MultiDeviceTargets:M}=loadEts('jobs/MultiDeviceTargets',{
-  './DeviceInstallTarget':{DeviceInstallTarget:Target},'./DeviceNetwork':{DeviceNetwork:network},
-  '@kit.ArkData':{preferences:{getPreferences:async()=>({get:async(k,d)=>values.get(k)??d,put:async(k,v)=>values.set(k,v),flush:async()=>{}})}},
-  './InstallTaskState':{InstallTaskState:{setTargetProvider(){},targetChanged(){events.push('selection')}}},'./JobStore':{JobStore:{setTargetProvider(){}}},
- },{AppStorage:{setOrCreate(){}}});
- await M.load({});assert.equal(M.selection[0].key,remote.key);network.available=false;notify();
- assert.deepEqual(Array.from(M.snapshots()),['']);await tick();await tick();assert.equal(M.selection[0].key,'local');
- assert.deepEqual(JSON.parse(values.get('selection')),['local']);assert.equal(M.remembered.length,1);
- await assert.rejects(M.toggle(remote),/Wi-Fi/);await assert.rejects(M.selectMany([remote]),/Wi-Fi/);
+ const snapshot=Target.snapshot(remote);
+ for (const nets of [[wifi], [], [wifi]]) {
+   f.nets=nets;
+   await f.N.refresh();
+   assert.throws(()=>new HdcDeviceBridge({}, Target.parse(snapshot)), /仅支持本机/);
+   assert.equal(Target.selectedSnapshot(), '');
+ }
 });
 
 test('same Wi-Fi and VPN metadata notifications coalesce without publishing a false network change',async()=>{

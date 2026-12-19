@@ -1,3 +1,4 @@
+import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { localDate } from '../data/LocalDate';
 import { UpdateFlow } from '../updates/UpdateFlow';
 import { Updates } from '../updates/Updates';
@@ -86,9 +87,10 @@ export class InstallerSetup {
     return InstallerSetup.loginTask;
   }
   static async connect(context: common.UIAbilityContext, port: string = ''): Promise<void> {
+    DeviceEnvironment.localType();
     const bridge = new HdcDeviceBridge(context);
     if (port && (!/^\d{4,5}$/.test(port) || Number(port) < 1024 || Number(port) > 65535)) {
-      throw new Error('请输入无线调试页面显示的端口');
+      throw new Error('请输入本机调试端口（1024–65535）');
     }
     if (!(port ? await bridge.connect(Number(port)) : await bridge.connected())) {
       throw new Error(bridge.connectionFailureMessage() || '请开启本机无线调试，并确认系统授权');

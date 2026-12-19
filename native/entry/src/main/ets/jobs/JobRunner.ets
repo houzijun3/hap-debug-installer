@@ -161,7 +161,8 @@ export class JobRunner {
     } catch (error) {
       if (JobCancellation.isCancelled(id)) throw new Error('安装任务已取消');
       const failure = error instanceof JobFailure ? error :
-        new JobFailure((error as ClassifiedFailure).failureKind ?? FailureKind.TRANSIENT, String(error));
+        new JobFailure((error as ClassifiedFailure).failureKind ?? FailureKind.TRANSIENT,
+          error instanceof Error ? error.message : String(error));
       await this.store.recordFailure(job, failure.kind, failure.message);
       return job;
     }

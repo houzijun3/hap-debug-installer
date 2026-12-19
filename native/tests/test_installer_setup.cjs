@@ -87,7 +87,7 @@ function setupFixture() {
     './SelfRenewal': { SelfRenewal: { BUNDLE: 'self', prepare: async () => { f.own++; return {}; } } },
     './InstallationHistory': { InstallationHistory: { list: async () => f.rows, selfRemoved: async () => false } },
     './RenewalService': { RenewalService: { paused: () => holds.size > 0, busy: () => false,
-      run: async () => { f.checks++; }, waitForCurrent: async () => {}, hold: key => holds.add(key), release: key => holds.delete(key) } }
+      recoverFailures: async () => {}, run: async () => { f.checks++; }, waitForCurrent: async () => {}, hold: key => holds.add(key), release: key => holds.delete(key) } }
   }, { AppStorage: { get: k => state.get(k), setOrCreate: (k, v) => state.set(k, v) } });
   f.setup = InstallerSetup;
   return f;

@@ -131,7 +131,12 @@ export class AgcClient {
 
   async certificates(): Promise<Array<Record<string, Object>>> {
     const data = await this.request('/cps/harmony-cert-manage/v1/cert/list');
-    return data['certList'] as Array<Record<string, Object>> ?? [];
+    const rows = data['certList'] as Array<Record<string, Object>>;
+    if (!Array.isArray(rows) || rows.some((row: Record<string, Object>) =>
+      !row || !Number.isFinite(Number(row['certType'])) || !String(row['id'] ?? ''))) {
+      throw new ServiceFailure(FailureKind.TRANSIENT, '暂时无法核实调试证书列表');
+    }
+    return rows;
   }
 
   /**

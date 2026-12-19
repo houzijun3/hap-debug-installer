@@ -305,8 +305,8 @@ export class NativeJobRuntime implements JobRuntime {
         throw new JobFailure(FailureKind.DEVICE, I18n.t('请连接无线调试，核对待续签应用后继续：') + String(error));
       }
       this.assertRenewalTarget(job, installed);
-      await this.ensureAccountProfile(job,
-        await SigningIdentityRecovery.ensureForInstall(this.context, this.account));
+      // Resolve the deadline before deciding whether issuance is necessary.
+      await this.ensureAccountProfile(job, await SigningIdentityRecovery.restore(this.context, this.account));
       return;
     }
     if ((this.device.isLocalDevice !== false && LocalBundles.isSelfBundle(job.bundleName))) {
@@ -349,7 +349,7 @@ export class NativeJobRuntime implements JobRuntime {
     await this.ensureAccountProfile(job, identity);
   }
 
-  private async ensureAccountProfile(job: InstallJob, identity: LocalSigningIdentity): Promise<void> {
+  private async ensureAccountProfile(job: InstallJob, identity?: LocalSigningIdentity): Promise<void> {
     PrivacyConsent.assertBusinessAllowed();
     if (!this.account) throw new JobFailure(FailureKind.ACCOUNT, I18n.t('请先登录华为开发者账号'));
     JobCancellation.assertActive(job.id);
@@ -384,7 +384,9 @@ export class NativeJobRuntime implements JobRuntime {
         const candidates = [job, ...await this.store.listAll()];
         for (const previous of candidates) {
           if (previous.bundleName !== job.bundleName || previous.versionCode !== job.versionCode ||
-            (previous !== job && previous.stage !== InstallStage.INSTALLED) || !previous.profilePath) continue;
+            (previous !== job && (previous.stage !== InstallStage.INSTALLED ||
+              previous.installedUpdateTime !== renewalInstalled.updateTime ||
+              previous.installedFingerprint !== renewalInstalled.fingerprint)) || !previous.profilePath) continue;
           try {
             if (await AgcProfile.signingFingerprint(previous.profilePath) !== renewalInstalled.fingerprint) continue;
             // The leaf certificate may end before the Profile's advertised
@@ -409,9 +411,10 @@ export class NativeJobRuntime implements JobRuntime {
           I18n.t('暂时无法核实可复用证书，已暂停更新以保护应用数据：') + String(error));
       }
     }
-    if (job.renewalRequestedAt > 0 && selected.certExpiry <= minimumExpiry) {
+    if (job.renewalRequestedAt > 0 && (!selected || selected.certExpiry <= minimumExpiry)) {
       selected = await SigningIdentityRecovery.ensureForRenewal(this.context, this.account, minimumExpiry);
     }
+    if (!selected) throw new JobFailure(FailureKind.ACCOUNT, '请先准备签名身份');
     selected = await SigningIdentityRecovery.pinForJob(this.context, selected);
     JobCancellation.assertActive(job.id);
     job.signingCertId = selected.certId;
@@ -689,8 +692,10 @@ export class NativeJobRuntime implements JobRuntime {
     }
     if (job.renewalRequestedAt > 0) {
       // A timeout/navigation/restart may hide the system's success response.
-      // Reconcile the original baseline before submitting the same renewal again.
-      if (job.renewalInstallBaseline > 0 && await this.confirmRenewal(job)) return;
+      if (job.renewalInstallBaseline > 0) {
+        if (await this.confirmRenewal(job)) return;
+        throw new JobFailure(FailureKind.TRANSIENT, '上次续签结果尚未确认');
+      }
       const installed = await this.device.installedSigningIdentity(job.bundleName);
       this.assertRenewalTarget(job, installed);
       if (job.renewalPreparedAt !== job.renewalRequestedAt ||
@@ -736,10 +741,9 @@ export class NativeJobRuntime implements JobRuntime {
     }
   }
 
-  /** Retry only the device submission; the verified package and Profile stay pinned. */
+  /** A lost receipt permits read-only probes, never a second device submission. */
   private async installWithRecovery(job: InstallJob, path: string,
     progress: (phase: string, sent: number, total: number) => void): Promise<void> {
-    const startedAt = Date.now();
     let baseline: InstalledSigningIdentity | undefined;
     let baselineKnown = false;
     if (job.reinstallRequired && !(job.renewalRequestedAt > 0)) {
@@ -748,59 +752,50 @@ export class NativeJobRuntime implements JobRuntime {
         baselineKnown = true;
       } catch (_) {}
     }
-    for (let attempt = 0; attempt < 2; attempt++) {
-      JobCancellation.assertActive(job.id);
-      try {
-        if (job.installTarget || this.device.isLocalDevice === false) throw new Error('仅允许安装到本机');
-        const account = await AccountService.current(this.context);
-        if (!this.account || !account || this.account.userId !== account.userId || this.account.teamId !== account.teamId) {
-          throw new JobFailure(FailureKind.ACCOUNT, '签名账号已变化，请重新确认安装');
-        }
-        if (job.renewalRequestedAt > 0) {
-          const row = (await InstallationHistory.list(this.context)).find(item => item.bundleName === job.bundleName);
-          const actual = await this.device.installedSigningIdentity(job.bundleName);
-          if (!row || row.pendingJobId !== job.id || row.account !== JSON.stringify([account.userId, account.teamId]) ||
-            row.versionCode !== job.versionCode || row.sha256 !== job.expectedSha256 || !actual || actual.versionCode !== row.versionCode ||
-            !row.fingerprint || actual.fingerprint !== row.fingerprint || actual.updateTime !== row.installedAt) {
-            throw new JobFailure(FailureKind.CONFIRMATION, '安装记录已变化，原应用已保留');
-          }
-        } else {
-          // Read the device again after all asynchronous account and queue checks.
-          await this.checkVersion(job);
-        }
-        JobCancellation.assertActive(job.id);
-        await this.device.install(path, progress);
-        return;
-      } catch (error) {
-        PrivacyConsent.assertBusinessAllowed();
-        JobCancellation.assertActive(job.id);
-        // A real signature, authorization, storage or package rejection cannot
-        // be repaired by resubmitting the same bytes. Unknown errors stay visible.
-        if (!this.recoverableInstallError(error as Error)) throw error as Error;
-        if (!await this.device.connected()) throw error as Error;
-        progress('verifying', 0, 0);
-        // The daemon can finish after its receipt is lost. Confirm before any
-        // repeat; same-version edits/renewals need stronger proof than a version.
-        for (let probe = 0; probe < 3; probe++) {
-          JobCancellation.assertActive(job.id);
-          try {
-            const confirmed = await this.installResultAfterError(job, baseline, baselineKnown);
-            JobCancellation.assertActive(job.id);
-            if (confirmed) return;
-          } catch (_) { throw error as Error; }
-          if (probe < 2) {
-            await new Promise<void>((resolve: () => void) => setTimeout(resolve, probe === 0 ? 300 : 700));
-          }
-        }
-        // A native command already has a five-minute budget. Do not start
-        // another long command after that budget was spent; only early
-        // failures get a repeat within the runner's existing six-minute window.
-        if (!(job.renewalRequestedAt > 0) || attempt === 1 || Date.now() - startedAt > 30000) throw error as Error;
-        JobCancellation.assertActive(job.id);
-        if (!await this.device.connected()) throw error as Error;
-        console.warn('Install submission recovering once: ' + String(error));
-        progress('waiting', 0, 0);
+    JobCancellation.assertActive(job.id);
+    try {
+      if (job.installTarget || this.device.isLocalDevice === false) throw new Error('仅允许安装到本机');
+      const account = await AccountService.current(this.context);
+      if (!this.account || !account || this.account.userId !== account.userId || this.account.teamId !== account.teamId) {
+        throw new JobFailure(FailureKind.ACCOUNT, '签名账号已变化，请重新确认安装');
       }
+      if (job.renewalRequestedAt > 0) {
+        const row = (await InstallationHistory.list(this.context)).find(item => item.bundleName === job.bundleName);
+        const actual = await this.device.installedSigningIdentity(job.bundleName);
+        if (!row || row.pendingJobId !== job.id || row.account !== JSON.stringify([account.userId, account.teamId]) ||
+          row.versionCode !== job.versionCode || row.sha256 !== job.expectedSha256 || !actual || actual.versionCode !== row.versionCode ||
+          !row.fingerprint || actual.fingerprint !== row.fingerprint || actual.updateTime !== row.installedAt) {
+          throw new JobFailure(FailureKind.CONFIRMATION, '安装记录已变化，原应用已保留');
+        }
+      } else {
+        // Read the device again after all asynchronous account and queue checks.
+        await this.checkVersion(job);
+      }
+      JobCancellation.assertActive(job.id);
+      await this.device.install(path, progress);
+      return;
+    } catch (error) {
+      PrivacyConsent.assertBusinessAllowed();
+      JobCancellation.assertActive(job.id);
+      // A real signature, authorization, storage or package rejection cannot
+      // be repaired by resubmitting the same bytes. Unknown errors stay visible.
+      if (!this.recoverableInstallError(error as Error)) throw error as Error;
+      if (!await this.device.connected()) throw error as Error;
+      progress('verifying', 0, 0);
+      // The daemon can finish after its receipt is lost. Confirm before any
+      // repeat; same-version edits/renewals need stronger proof than a version.
+      for (let probe = 0; probe < 3; probe++) {
+        JobCancellation.assertActive(job.id);
+        try {
+          const confirmed = await this.installResultAfterError(job, baseline, baselineKnown);
+          JobCancellation.assertActive(job.id);
+          if (confirmed) return;
+        } catch (_) { throw error as Error; }
+        if (probe < 2) {
+          await new Promise<void>((resolve: () => void) => setTimeout(resolve, probe === 0 ? 300 : 700));
+        }
+      }
+      throw error as Error;
     }
   }
 

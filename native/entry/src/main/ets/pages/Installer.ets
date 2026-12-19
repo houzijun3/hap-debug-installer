@@ -361,7 +361,8 @@ struct Installer {
         new Updates(context).set('selfJob', this.installed.id);
       }
       const result = confirm && approval ? await InstallCoordinator.confirm(context, approval) :
-        await InstallCoordinator.prepare(context, this.installed.id);
+        await InstallCoordinator.prepare(context, this.installed.id,
+          this.installed.stage === InstallStage.WAITING_CERTIFICATE);
       if (token !== this.generation || this.closing || this.disposed) return;
       this.installed = result;
       if (!confirm && result.stage === InstallStage.SIGNATURE_VERIFIED) {
@@ -372,6 +373,10 @@ struct Installer {
         }
         this.approval = prepared;
         this.stage = 'ready'; this.message = '安装包检查通过'; this.detail = ''; this.refit(); return;
+      }
+      if (result.stage === InstallStage.WAITING_CERTIFICATE) {
+        this.stage = 'retry'; this.message = '调试证书数量已达上限';
+        this.detail = '请在「我的 → 签名身份 → 调试证书」查看'; return;
       }
       if (result.stage === InstallStage.WAITING_ACCOUNT || result.stage === InstallStage.WAITING_DEVICE ||
         result.stage === InstallStage.WAITING_NETWORK || result.stage === InstallStage.RETRYABLE_ERROR) {

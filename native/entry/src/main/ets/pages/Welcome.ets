@@ -1,3 +1,4 @@
+import { localDate } from '../data/LocalDate';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
 import { window, curves } from '@kit.ArkUI';
@@ -240,7 +241,7 @@ struct Welcome {
       this.work = '正在核对签名身份';
       const identity = await SigningIdentityRecovery.ensureForInstall(context, this.account);
       if (token !== this.generation) return;
-      this.certificate = identity.certExpiry > 0 ? '有效至 ' + new Date(identity.certExpiry * 1000).toLocaleDateString() : '签名身份已就绪';
+      this.certificate = identity.certExpiry > 0 ? '有效至 ' + localDate(identity.certExpiry * 1000) : '签名身份已就绪';
     }
     this.work = '正在连接本机'; this.linked = false;
     await InstallerSetup.connect(context, this.port.trim());

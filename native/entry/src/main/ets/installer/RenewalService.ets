@@ -4,6 +4,10 @@ import { InstallationHistory, InstallationRecord } from './InstallationHistory';
 import { RenewalPolicy, RenewalProof } from './RenewalPolicy';
 import { InstallRequests } from './InstallRequests';
 import { SelfRenewal } from './SelfRenewal';
+import { SigningIdentityRecovery } from '../data/SigningIdentity';
+import { CERTIFICATE_FULL, cleanFailure, isCertificateLimit } from '../data/CertificateQuota';
+import { InstalledSigningExpiry } from '../jobs/InstalledSigningExpiry';
+import { SelfInstallRecovery } from '../jobs/SelfInstallRecovery';
 import { AccountService } from '../data/AccountService';
 import { BackgroundInstallTask } from '../jobs/BackgroundInstallTask';
 import { HdcDeviceBridge } from '../jobs/HdcDeviceBridge';
@@ -35,6 +39,72 @@ export class RenewalService {
       .finally(() => { RenewalService.pending = undefined; });
     return RenewalService.pending;
   }
+  private static matches(row: InstallationRecord, job: InstallJob): boolean {
+    return job.bundleName === row.bundleName && job.versionCode === row.versionCode &&
+      job.expectedSha256 === row.sha256 && job.renewalRequestedAt > 0 && !job.installTarget;
+  }
+
+  private static submitted(job: InstallJob): boolean {
+    return job.stage === InstallStage.INSTALLING || job.stage === InstallStage.INSTALLED ||
+      job.renewalInstallBaseline > 0 || job.installedUpdateTime > 0 || !!job.stagedTicket ||
+      (job.stageHistory ?? []).some(mark => mark.stage === InstallStage.INSTALLING);
+  }
+
+  /** Retire the disposable job first. A crash between writes is repaired on the next launch. */
+  private static async unlockFailure(context: common.UIAbilityContext, store: JobStore,
+    row: InstallationRecord, job: InstallJob): Promise<boolean> {
+    if (!RenewalService.matches(row, job) || job.id !== row.pendingJobId ||
+      job.sourceUrl !== 'local' || RenewalService.submitted(job)) return false;
+    const quota = job.stage === InstallStage.WAITING_CERTIFICATE || isCertificateLimit(job.lastError || row.lastError);
+    if (!quota && job.stage !== InstallStage.TERMINAL_ERROR && job.stage !== InstallStage.SKIPPED &&
+      !(job.lastError && [InstallStage.RETRYABLE_ERROR, InstallStage.WAITING_ACCOUNT,
+        InstallStage.WAITING_NETWORK, InstallStage.WAITING_DEVICE, InstallStage.WAITING_CONFIRMATION,
+        InstallStage.WAITING_COMPATIBILITY].includes(job.stage))) return false;
+    const message = quota ? CERTIFICATE_FULL : cleanFailure(job.lastError || job.skipReason || '续签失败，请重试');
+    if (quota) {
+      const account = await AccountService.current(context);
+      if (!account || row.account !== JSON.stringify([account.userId, account.teamId])) return false;
+      await SigningIdentityRecovery.rememberLimit(context, account);
+    }
+    job.stage = InstallStage.TERMINAL_ERROR;
+    job.lastError = message;
+    await store.save(job);
+    await InstallationHistory.setRenewalState(context, row, '', message, Date.now() / 1000 + 3600);
+    if (row.bundleName === SelfRenewal.BUNDLE) AppStorage.setOrCreate<string>('selfStatus', message);
+    // The retained original has its own immutable archive, separate from this job's copy.
+    await store.forget(job.id).catch(() => {});
+    return true;
+  }
+
+  static async recoverFailures(context: common.UIAbilityContext): Promise<void> {
+    if (RenewalService.busy() || RenewalService.paused()) return;
+    await RenewalService.updates(async () => {
+      const store = await JobStore.open(context);
+      for (const row of await InstallationHistory.list(context)) {
+        if (!row.pendingJobId) continue;
+        const job = await store.get(row.pendingJobId);
+        if (job) await RenewalService.unlockFailure(context, store, row, job);
+      }
+    });
+  }
+
+  static async checkExpiry(context: common.UIAbilityContext, row: InstallationRecord): Promise<void> {
+    await RenewalService.updates(async () => {
+      if (row.pendingJobId) throw new Error('请先核对上次续签结果');
+      const store = await JobStore.open(context);
+      const current = await new HdcDeviceBridge(context).installedSigningIdentity(row.bundleName);
+      if (!current || current.versionCode !== row.versionCode || current.updateTime !== row.installedAt ||
+        !row.fingerprint || current.fingerprint !== row.fingerprint) throw new Error('暂时无法核实安装身份');
+      const expiry = await InstalledSigningExpiry.read(row.bundleName, row.versionCode, await store.listAll(), current);
+      if (!expiry) throw new Error('未找到当前版本的授权记录');
+      const message = isCertificateLimit(row.lastError) ? CERTIFICATE_FULL : '';
+      await InstallationHistory.setRenewalState(context, row, '', message, row.retryAfter, expiry);
+      if (row.bundleName === SelfRenewal.BUNDLE) {
+        AppStorage.setOrCreate<string>('selfStatus', message || (row.autoRenew ? '自身续签已就绪' : '自动续签已关闭'));
+      }
+    });
+  }
+
   private static async runLocked(context: common.UIAbilityContext, forcedBundle: string): Promise<void> {
     if (RenewalService.paused()) return;
     await InstallCoordinator.recovered(context);
@@ -85,11 +155,27 @@ export class RenewalService {
       if (manual) { proof.enabled = true; proof.retryAfter = 0; proof.expiresAt = 1; }
       // A saved pending submission can be reconciled even after the real install changed its baseline.
       const pending = row.pendingJobId ? await store.get(row.pendingJobId) : undefined;
+      if (row.pendingJobId && !pending) {
+        if (manual) throw new Error('缺少上次续签记录，原应用已保留');
+        continue;
+      }
+      if (pending && await RenewalService.unlockFailure(context, store, row, pending)) continue;
+      if (pending && pending.stage !== InstallStage.INSTALLED && RenewalService.submitted(pending)) {
+        if (!RenewalService.matches(row, pending) || proof.account !== proof.currentAccount ||
+          !current || pending.renewalInstallBaseline !== row.installedAt ||
+          !await SelfInstallRecovery.confirmed(pending, current)) {
+          if (manual) throw new Error('上次续签结果尚未确认，原应用已保留');
+          continue;
+        }
+        pending.stage = InstallStage.INSTALLED; pending.lastError = ''; pending.reinstallRequired = false;
+        pending.installedUpdateTime = current.updateTime; pending.installedFingerprint = current.fingerprint;
+        pending.authorizationExpiresAt = pending.renewalExpiresAt;
+        await store.save(pending);
+      }
       const completed = pending?.stage === InstallStage.INSTALLED;
       let reason = RenewalPolicy.reason(proof, Date.now() / 1000);
       if (pending) {
-        if (pending.bundleName !== row.bundleName || pending.versionCode !== row.versionCode ||
-          pending.expectedSha256 !== row.sha256 || !pending.renewalRequestedAt || pending.installTarget) {
+        if (!RenewalService.matches(row, pending)) {
           reason = '待处理任务与原包不一致';
         } else if (completed && proof.account === proof.currentAccount && current &&
           current.versionCode === row.versionCode && current.updateTime > row.installedAt &&
@@ -102,20 +188,22 @@ export class RenewalService {
         if (manual) throw new Error(reason + '，原应用已保留');
         continue;
       }
+      if (!manual && !pending && isCertificateLimit(row.lastError) &&
+        await SigningIdentityRecovery.unchangedLimit(context, account).catch(() => true)) continue;
       if (!await InstallationHistory.validOriginal(context, row)) {
         row.lastError = '保留的原包缺失或摘要不匹配，已暂停续签'; row.autoRenew = false;
         await InstallationHistory.update(context, row); continue;
       }
       if (RenewalService.paused()) break;
       await BackgroundInstallTask.acquire('renewal-batch');
-      const task = RenewalService.renew(context, row, pending);
+      const task = RenewalService.renew(context, row, pending, manual);
       try { await task; }
       finally {
         await BackgroundInstallTask.release('renewal-batch');
       }
     }
   }
-  private static async renew(context: common.UIAbilityContext, row: InstallationRecord, pending?: InstallJob): Promise<void> {
+  private static async renew(context: common.UIAbilityContext, row: InstallationRecord, pending: InstallJob | undefined, manual: boolean): Promise<void> {
     const store = await JobStore.open(context);
     try {
       let job = pending;
@@ -129,20 +217,22 @@ export class RenewalService {
         } finally { previews.forEach((preview: InstallJob) => LocalImport.discardPreview(context, preview)); }
         job.renewalPreviousExpiry = row.expiresAt;
         await store.save(job);
+        await InstallationHistory.setRenewalState(context, row, job.id, '', 0);
         row.pendingJobId = job.id; row.lastError = '';
-        await InstallationHistory.update(context, row);
       }
       if (job.stage !== InstallStage.INSTALLED) {
         const account = await AccountService.current(context);
         if (!account || row.account !== JSON.stringify([account.userId, account.teamId])) throw new Error('签名账号已变化');
         if (RenewalService.paused()) return;
+        if (manual && !pending) await SigningIdentityRecovery.retryCertificate(context, account);
         job = await InstallCoordinator.run(context, job.id);
+        if (await RenewalService.unlockFailure(context, store, row, job)) return;
       }
       if (job.stage !== InstallStage.INSTALLED) throw new Error(job.lastError || '续签未完成，等待下次恢复');
       await InstallationHistory.installed(context, job, true);
     } catch (error) {
-      row.lastError = String(error); row.retryAfter = Date.now() / 1000 + 3600;
-      await InstallationHistory.update(context, row);
+      await InstallationHistory.setRenewalState(context, row, row.pendingJobId,
+        cleanFailure(String(error)), Date.now() / 1000 + 3600);
     }
   }
 }

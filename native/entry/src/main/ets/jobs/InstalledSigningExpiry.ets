@@ -117,15 +117,23 @@ export class InstalledSigningExpiry {
     }
   }
 
-  static async read(bundleName: string, versionCode: number, jobs: InstallJob[]): Promise<number> {
-    const current = InstalledSigningExpiry.current(bundleName) ?? InstalledAppRegistry.signingIdentity(bundleName);
+  static async read(bundleName: string, versionCode: number, jobs: InstallJob[],
+    verified?: InstalledSigningIdentity): Promise<number> {
+    const current = verified ?? InstalledSigningExpiry.current(bundleName) ?? InstalledAppRegistry.signingIdentity(bundleName);
     if (current === undefined) return 0;
     if (current.versionCode !== versionCode || current.updateTime <= 0 || current.fingerprint.length !== 64) return 0;
     for (const job of jobs.filter((item: InstallJob) => item.stage === InstallStage.INSTALLED &&
       item.bundleName === bundleName && item.versionCode === versionCode).sort((a: InstallJob, b: InstallJob) => b.updatedAt - a.updatedAt)) {
       if (job.installedUpdateTime > 0) {
-        if (job.installedUpdateTime === current.updateTime && job.installedFingerprint === current.fingerprint &&
-          Number.isFinite(job.authorizationExpiresAt) && job.authorizationExpiresAt > 0) return job.authorizationExpiresAt;
+        if (job.installedUpdateTime !== current.updateTime || job.installedFingerprint !== current.fingerprint) continue;
+        if (Number.isFinite(job.authorizationExpiresAt) && job.authorizationExpiresAt > 0) return job.authorizationExpiresAt;
+        if (job.profilePath) {
+          try {
+            if (await AgcProfile.signingFingerprint(job.profilePath) !== current.fingerprint) continue;
+            const expiry = await InstalledSigningExpiry.profileExpiry(job);
+            if (expiry > 0) return expiry;
+          } catch (_) { /* No verified authorization in this receipt. */ }
+        }
         continue;
       }
       // Legacy journals recorded the installation's immutable stage mark. Only

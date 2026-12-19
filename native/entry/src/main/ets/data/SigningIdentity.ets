@@ -3,6 +3,7 @@ import { preferences } from '@kit.ArkData';
 import { fileIo } from '@kit.CoreFileKit';
 import { certificateFingerprint, keyMatchesCertificate } from 'libhap_core.so';
 import { DeveloperAccount } from './DeveloperAccount';
+import { CERTIFICATE_FULL, debugInventory } from './CertificateQuota';
 import { AgcClient } from './AgcClient';
 import { DeviceIdentity, DeviceKeyMaterial } from './DeviceIdentity';
 import { ServiceFailure, ClassifiedFailure } from './ServiceFailure';
@@ -415,6 +416,40 @@ export class SigningIdentityRecovery {
     await SigningIdentityRecovery.enroll(context, account, options);
   }
 
+  private static quotaKey(account: DeveloperAccount): string {
+    return 'quota:' + JSON.stringify([account.userId, account.teamId]);
+  }
+
+  static async unchangedLimit(context: common.UIAbilityContext, account: DeveloperAccount): Promise<boolean> {
+    const index = await preferences.getPreferences(context, INDEX_NAME);
+    const key = SigningIdentityRecovery.quotaKey(account);
+    const previous = await index.get(key, '') as string;
+    if (!previous) return false;
+    const inventory = debugInventory(await new AgcClient(account).certificates());
+    if (previous === 'unknown') {
+      await index.put(key, inventory);
+      await index.flush();
+      return true;
+    }
+    return previous === inventory;
+  }
+
+  static async retryCertificate(context: common.UIAbilityContext, account: DeveloperAccount): Promise<void> {
+    const index = await preferences.getPreferences(context, INDEX_NAME);
+    await index.delete(SigningIdentityRecovery.quotaKey(account));
+    await index.flush();
+  }
+
+  /** Older releases did not persist the rejected inventory. Capture it on the first check. */
+  static async rememberLimit(context: common.UIAbilityContext, account: DeveloperAccount): Promise<void> {
+    const index = await preferences.getPreferences(context, INDEX_NAME);
+    const key = SigningIdentityRecovery.quotaKey(account);
+    if (!await index.has(key)) {
+      await index.put(key, 'unknown');
+      await index.flush();
+    }
+  }
+
   /** Restore locally paired material before issuing a certificate with the same key. */
   static async enroll(context: common.UIAbilityContext, account: DeveloperAccount,
     options: EnrollmentOptions = new EnrollmentOptions()): Promise<EnrollmentResult> {
@@ -561,6 +596,17 @@ export class SigningIdentityRecovery {
         I18n.t('为避免重复占用调试证书槽位，本次不申请新证书，请稍后重试。'));
     }
 
+    // Only issuance needs a free slot. A full account can still use an existing identity.
+    const quotaKey = SigningIdentityRecovery.quotaKey(account);
+    const blocked = await index.get(quotaKey, '') as string;
+    const inventory = debugInventory(rows);
+    if (blocked === 'unknown') {
+      await index.put(quotaKey, inventory);
+      await index.flush();
+    }
+    if (blocked === 'unknown' || blocked === inventory) {
+      throw new ServiceFailure(FailureKind.CERTIFICATE_LIMIT, CERTIFICATE_FULL);
+    }
     // CSR 必须由刚落盘的那把私钥产生，否则证书回来配不上。
     const keyPem = fileIo.readTextSync(privateKeyPath);
     const csrPem = generated !== undefined ? generated.csrPem :
@@ -571,7 +617,17 @@ export class SigningIdentityRecovery {
     const renewalSuffix = options.renewBeforeSeconds > 0 ?
       '-r-' + Math.floor(options.renewBeforeSeconds).toString(36) : '';
     const certName = baseName.substring(0, 64 - renewalSuffix.length) + renewalSuffix;
-    const created = await agc.createCertificate(csrPem, certName);
+    let created: Record<string, Object>;
+    try {
+      created = await agc.createCertificate(csrPem, certName);
+    } catch (error) {
+      if ((error as ClassifiedFailure).failureKind === FailureKind.CERTIFICATE_LIMIT) {
+        await index.put(quotaKey, inventory);
+        await index.flush();
+      }
+      throw error as Error;
+    }
+    if (blocked) await SigningIdentityRecovery.retryCertificate(context, account);
     const createdId = String(created['id'] ?? '');
     const createdBytes = await SigningIdentityRecovery.downloadNewCertificate(agc, created);
     if (!SigningIdentityRecovery.pairsWithKey(privateKeyPath, createdBytes, dir)) {

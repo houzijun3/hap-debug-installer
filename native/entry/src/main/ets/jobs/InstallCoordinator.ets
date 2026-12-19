@@ -5,6 +5,7 @@ import { InstallCertificateSlots } from './InstallCertificateSlots';
 import { InstallAccountRecovery } from './InstallAccountRecovery';
 import { common } from '@kit.AbilityKit';
 import { LocalImport } from './LocalImport';
+import { SigningIdentityRecovery } from '../data/SigningIdentity';
 import { AccountService } from '../data/AccountService';
 import { InstallJob, InstallStage } from './InstallJob';
 import { JobStore } from './JobStore';
@@ -42,15 +43,15 @@ export class InstallCoordinator {
   static run(context: common.UIAbilityContext, id: string): Promise<InstallJob> {
     return InstallCoordinator.execute(context, id, 'renew');
   }
-  static prepare(context: common.UIAbilityContext, id: string): Promise<InstallJob> {
-    return InstallCoordinator.execute(context, id, 'prepare');
+  static prepare(context: common.UIAbilityContext, id: string, retryCertificate: boolean = false): Promise<InstallJob> {
+    return InstallCoordinator.execute(context, id, 'prepare', undefined, retryCertificate);
   }
   static confirm(context: common.UIAbilityContext, approval: InstallApproval): Promise<InstallJob> {
     if (!approval.consume()) return Promise.reject(new Error('本次安装已提交或已取消'));
     return InstallCoordinator.execute(context, approval.id, 'confirm', approval);
   }
   private static execute(context: common.UIAbilityContext, id: string, phase: InstallPhase,
-    approval?: InstallApproval): Promise<InstallJob> {
+    approval?: InstallApproval, retryCertificate: boolean = false): Promise<InstallJob> {
     if (!PrivacyConsent.isBusinessAllowed()) return Promise.reject(new Error(I18n.t('请先阅读并同意隐私声明')));
     InstallCoordinator.configure(context);
     const pending = InstallCoordinator.requests.get(id);
@@ -65,11 +66,12 @@ export class InstallCoordinator {
       }
       if ((phase === 'renew') !== (saved.renewalRequestedAt > 0)) throw new Error('任务类型不一致');
       if (approval && !approval.matches(saved)) throw new Error('安装包已变化，请重新检查');
-      if (saved.stage === InstallStage.WAITING_CERTIFICATE) {
-        InstallCertificateSlots.request(id);
-        return saved;
-      }
       const account = await AccountService.current(context);
+      if (saved.stage === InstallStage.WAITING_CERTIFICATE) {
+        if (!retryCertificate || phase !== 'prepare' || !account) return saved;
+        await SigningIdentityRecovery.retryCertificate(context, account);
+        InstallCertificateSlots.clear(id);
+      }
       PrivacyConsent.assertBusinessAllowed();
       const result = await new JobRunner(store, new NativeJobRuntime(context, store, account,
         new HdcDeviceBridge(context, undefined, phase !== 'confirm'))).run(id, phase,

@@ -1,3 +1,6 @@
+import { localDate } from '../data/LocalDate';
+import { debugCertificates, DebugCertificate } from '../data/DebugCertificates';
+import { cleanFailure, isCertificateLimit } from '../data/CertificateQuota';
 import { Candidate, UpdateFlow } from '../updates/UpdateFlow';
 import { Updates } from '../updates/Updates';
 import { Policy, Source, SELF_REPO, SELF_BUNDLE, PERIOD } from '../updates/Policy';
@@ -72,6 +75,7 @@ struct Index {
     }
     if (page === '无线调试') this.manualPort = false;
     this.stack = this.stack.concat([page]);
+    if (page === '调试证书') this.readCertificates();
   }
   private back(): void {
     if (!this.stack.length) return;
@@ -110,7 +114,12 @@ struct Index {
   }
   @State private connecting: boolean = false;
   private retrySetup(): void {
-    this.action(async () => { InstallerSetup.reset(); await InstallerSetup.resume(this.context()); });
+    this.action(async () => {
+      const account = await AccountService.current(this.context());
+      if (account) await SigningIdentityRecovery.retryCertificate(this.context(), account);
+      InstallerSetup.reset();
+      await InstallerSetup.resume(this.context());
+    });
   }
   @State private filter: number = 0;
   @State private retainAndRenew: boolean = false;
@@ -130,7 +139,7 @@ struct Index {
   private usableWidth(): number { return Math.max(1, this.viewportWidth - this.leftInset - this.rightInset); }
   private narrow(): boolean { return this.usableWidth() < 320; }
   @StorageProp('installerSystemDark') @Watch('bars') private systemDark: boolean = false;
-  @StorageProp('accountRevision') @Watch('readAccount') private accountRevision: number = 0;
+  @StorageProp('accountRevision') @Watch('accountChanged') private accountRevision: number = 0;
   @StorageProp('accountReauthRequired') private reauth: boolean = false;
   @StorageProp('identityStatus') private identityStatus: string = '等待登录';
   @StorageProp('selfStatus') private selfStatus: string = '等待登录';
@@ -174,6 +183,7 @@ struct Index {
       this.getUIContext().animateTo({ delay: 180, duration: 360, curve: Curve.EaseOut }, () => { this.dockEntrance = 1; });
     }
     this.visible = true;
+    if (this.page() === '调试证书') this.readCertificates();
     this.foregroundCheck();
     this.frame.watch(this.getUIContext(), () => this.bars());
     try { this.appearance(); this.retainAndRenew = InstallationHistory.defaultRetention(this.context()); } catch (_) { this.toast('暂时无法读取外观偏好'); }
@@ -190,6 +200,29 @@ struct Index {
         this.loadedRevision = this.historyRevision;
       }
     }).catch(() => { if (this.historyRead === revision) this.toast('暂时无法读取安装历史'); });
+  }
+  @State private certificates: DebugCertificate[] = [];
+  @State private certificateMessage: string = '';
+  private certRead: number = 0;
+  private async readCertificates(): Promise<void> {
+    const id = ++this.certRead;
+    const revision = this.accountRevision;
+    this.certificates = [];
+    this.certificateMessage = '正在读取调试证书';
+    try {
+      const items = await debugCertificates(this.context());
+      if (id !== this.certRead || revision !== this.accountRevision || this.page() !== '调试证书') return;
+      this.certificates = items;
+      this.certificateMessage = items.length ? '' : '暂无调试证书';
+    } catch (error) {
+      if (id === this.certRead && revision === this.accountRevision) {
+        this.certificateMessage = this.accountLabel ? '暂时无法读取调试证书' : '请先登录华为开发者账号';
+      }
+    }
+  }
+  private accountChanged(): void {
+    this.readAccount();
+    if (this.page() === '调试证书') this.readCertificates();
   }
   private async readAccount(): Promise<void> {
     const revision = ++this.accountRead;
@@ -219,7 +252,7 @@ struct Index {
     const generation = this.generation;
     this.busy = true;
     try { await work(); } catch (error) {
-      const message = String(error).replace(/^Error: /, '');
+      const message = cleanFailure(String(error));
       if (generation !== this.generation && this.resolving) return;
       if (message !== '未选择安装文件' && message !== '已取消选择') {
         if (this.page() === '添加订阅' && this.resolving) this.addError = message;
@@ -331,7 +364,7 @@ struct Index {
       const row = (await InstallationHistory.list(this.context())).find((item: InstallationRecord) => item.bundleName === bundle);
       if (!row) throw new Error('请先安装并保留原包');
       if (row.pendingJobId && !row.lastError) throw new Error('续签尚未完成，等待下次核对');
-      this.toast(row.lastError || '续签结果已核对');
+      this.toast(cleanFailure(row.lastError) || '续签结果已核对');
       if (bundle === SelfRenewal.BUNDLE) AppStorage.setOrCreate<string>('selfStatus', row.lastError || (row.autoRenew ? '自身续签已就绪' : '自动续签已关闭'));
     });
   }
@@ -660,16 +693,16 @@ struct Index {
     Column() {
       ForEach(row.events.slice().reverse(), (event: InstallationEvent, index: number) => {
         if (index) { this.line() }
-        this.info((event.renewal ? '续签  ' : '安装  ') + event.versionName, new Date(event.at).toLocaleString())
+        this.info((event.renewal ? '续签  ' : '安装  ') + event.versionName, localDate(event.at, true))
       }, (event: InstallationEvent, index: number) => String(event.at) + ':' + index)
     }.group()
   }
   @Builder private renewal(row: InstallationRecord) {
     this.section('安装与续签')
     Column() {
-      this.info('安装时间', new Date(row.installedAt).toLocaleString())
+      this.info('安装时间', localDate(row.installedAt, true))
       this.line()
-      this.info('授权到期', row.expiresAt ? new Date(row.expiresAt * 1000).toLocaleDateString() +
+      this.info('授权到期', row.expiresAt ? localDate(row.expiresAt * 1000) +
         ' · ' + HomeModel.remaining(row) : '待核对')
       this.line()
       this.info('原始安装包', row.originalPath ? '已保留' : '未保留')
@@ -678,10 +711,24 @@ struct Index {
         this.setting('到期前 7 天自动续签', row.autoRenew, (on: boolean) => { this.toggle(row, on); },
           !!row.pendingJobId || this.scanning)
         this.line()
+        if (!row.expiresAt && !row.pendingJobId) {
+          this.command('核对有效期', () => {
+            this.action(async () => {
+              await InstallerSetup.waitForPreparation();
+              await RenewalService.checkExpiry(this.context(), row);
+              this.toast('已核对授权有效期');
+            });
+          })
+          this.line()
+        }
         this.command(row.pendingJobId ? '核对续签结果' : '立即续签', () => { this.renew(row.bundleName); })
+        if (isCertificateLimit(row.lastError)) {
+          this.line()
+          this.menu('查看证书', '', () => this.open('调试证书'))
+        }
       }
     }.group()
-    if (row.lastError || row.pendingJobId) { this.note(row.lastError || '等待核对上次续签') }
+    if (row.lastError || row.pendingJobId) { this.note(cleanFailure(row.lastError) || '等待核对上次续签') }
   }
   @Builder private subscription(row: Source) {
     Column() {
@@ -691,7 +738,7 @@ struct Index {
       this.line()
       this.info('最新版本', row.latest || row.tag || '待检查')
       this.line()
-      this.info('上次检查', row.checked ? new Date(row.checked).toLocaleString() : '尚未检查')
+      this.info('上次检查', row.checked ? localDate(row.checked, true) : '尚未检查')
       this.line()
       this.info('状态', this.checking === row.bundle ? '正在检查…' : this.resolving === row.bundle ?
         '正在读取安装包…' : HomeModel.status(row))
@@ -888,11 +935,37 @@ struct Index {
       if (this.manualPort) {
         this.command('自动查找端口', () => { this.manualPort = false; this.connect(); })
       }
+    } else if (this.page() === '调试证书') {
+      if (this.certificateMessage) {
+        this.note(this.certificateMessage)
+      } else {
+        this.section('当前账号 · 共 ' + this.certificates.length + ' 张')
+        Column() {
+          ForEach(this.certificates, (item: DebugCertificate, index: number) => {
+            if (index) { this.line() }
+            Column({ space: 6 }) {
+              Row({ space: 12 }) {
+                Text(item.name).fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.palette().text)
+                  .layoutWeight(1).wordBreak(WordBreak.BREAK_ALL)
+                Text(item.status).fontSize(14).fontColor(item.used ? this.palette().accent : this.palette().textSecondary)
+              }.width('100%')
+              Text(item.deadline).fontSize(14).fontColor(this.palette().textSecondary)
+            }.alignItems(HorizontalAlign.Start).width('100%').padding(16)
+          }, (item: DebugCertificate) => item.id + ':' + item.status + ':' + item.name + ':' + item.deadline)
+        }.group()
+      }
+      if (this.certificateMessage !== '正在读取调试证书') {
+        this.command('刷新证书列表', () => { this.readCertificates(); })
+      }
     } else if (this.page() === '签名身份' || this.page() === '自身续签') {
       Column() {
         this.info('华为账号', this.accountLabel || '未登录')
         this.line()
         this.info('状态', this.page() === '签名身份' ? this.identityStatus : this.selfStatus)
+        if (this.page() === '签名身份' || isCertificateLimit(this.selfStatus)) {
+          this.line()
+          this.menu(this.page() === '签名身份' ? '调试证书' : '查看证书', '', () => this.open('调试证书'))
+        }
         if (this.page() === '自身续签' && this.records.some((r: InstallationRecord) => r.bundleName === SELF_BUNDLE)) {
           this.line()
           this.menu('安装器详情', '', () => this.open('应用详情', SELF_BUNDLE))

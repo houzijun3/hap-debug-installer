@@ -109,6 +109,23 @@ export class InstallationHistory {
       await InstallationHistory.save(context, remaining);
     });
   }
+  /** Late results must never overwrite a replacement install or a user's changes. */
+  static async setRenewalState(context: common.UIAbilityContext, expected: InstallationRecord,
+    pending: string, message: string, retry: number, expiry: number = expected.expiresAt): Promise<void> {
+    await InstallationHistory.serial(async () => {
+      const rows = await InstallationHistory.list(context);
+      const row = rows.find((item: InstallationRecord) => item.bundleName === expected.bundleName);
+      if (!row || row.pendingJobId !== expected.pendingJobId || row.versionCode !== expected.versionCode ||
+        row.installedAt !== expected.installedAt || row.fingerprint !== expected.fingerprint ||
+        row.sha256 !== expected.sha256 || row.account !== expected.account || row.autoRenew !== expected.autoRenew ||
+        row.originalPath !== expected.originalPath || row.expiresAt !== expected.expiresAt) {
+        throw new Error('安装记录已更新，请重新确认');
+      }
+      row.pendingJobId = pending; row.lastError = message; row.retryAfter = retry; row.expiresAt = expiry;
+      await InstallationHistory.save(context, rows);
+    });
+  }
+
   static async setAutoRenew(context: common.UIAbilityContext, expected: InstallationRecord, enabled: boolean): Promise<void> {
     await InstallationHistory.serial(async () => {
       const rows = await InstallationHistory.list(context);
@@ -177,7 +194,7 @@ export class InstallationHistory {
       result.originalPath = archive; result.sha256 = retained ? job.expectedSha256 : '';
       result.autoRenew = previous?.autoRenew ?? retained;
       result.expiresAt = await InstalledSigningExpiry.read(job.bundleName, job.versionCode, [job]);
-      if (retained && !result.expiresAt) result.lastError = '授权到期时间尚未核实，自动续签暂停，请在到期前手动续签。';
+      if (retained && !result.expiresAt) result.lastError = '请核对授权有效期';
       try {
         if (job.installedFingerprint && job.installedUpdateTime && job.expectedSha256 &&
           (await hash.hash(job.cachePath, 'sha256')).toLowerCase() === job.expectedSha256) {

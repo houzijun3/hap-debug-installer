@@ -1,3 +1,4 @@
+import { localDate } from '../data/LocalDate';
 import { UpdateFlow } from '../updates/UpdateFlow';
 import { Updates } from '../updates/Updates';
 import { workScheduler } from '@kit.BackgroundTasksKit';
@@ -23,6 +24,9 @@ export class InstallerSetup {
   private static preparedFor: string = '';
   static async resume(context: common.UIAbilityContext, restored: boolean = false): Promise<void> {
     if (RenewalService.paused()) return;
+    await RenewalService.recoverFailures(context).catch(() => {
+      AppStorage.setOrCreate<string>('selfStatus', '续签记录待核对');
+    });
     try {
       const db = new Updates(context);
       try { db.cleanup(); } catch (_) {}
@@ -111,7 +115,7 @@ export class InstallerSetup {
       const identity = await SigningIdentityRecovery.ensureForInstall(context, account);
       if (!active()) return;
       AppStorage.setOrCreate<string>('identityStatus', identity.certExpiry > 0 ?
-        '证书有效至 ' + new Date(identity.certExpiry * 1000).toLocaleDateString() : '签名身份已就绪');
+        '证书有效至 ' + localDate(identity.certExpiry * 1000) : '签名身份已就绪');
       signing = false;
       if (RenewalService.paused()) return;
       AppStorage.setOrCreate<string>('selfStatus', '正在恢复本机连接');

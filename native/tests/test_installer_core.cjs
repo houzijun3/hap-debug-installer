@@ -94,19 +94,24 @@ function renewalFixture() {
  class Bridge{static deviceLinked(){return !f.offline;}async connected(){return !f.offline;}
   async installedState(){if (!f.state) throw Error('incomplete list');return f.state;}
   async installedSigningIdentity(b){if(f.missing)return undefined;if(f.preflight)await f.preflight();return f.actual||{versionCode:7,updateTime:100,fingerprint:'A'.repeat(64)};}}
- const store={get:async id=>f.pending.get(id),save:async job=>{f.pending.set(job.id,job);}};
+ const store={get:async id=>f.pending.get(id),save:async job=>{f.pending.set(job.id,job);},forget:async id=>f.pending.delete(id),listAll:async()=>[...f.pending.values()]};
  const {RenewalService:R}=loadEts('installer/RenewalService',{
+  '../data/CertificateQuota':loadEts('data/CertificateQuota'),
+  '../data/SigningIdentity':{SigningIdentityRecovery:{retryCertificate:async()=>{f.retry=true;},rememberLimit:async()=>{f.limit=true;}}},
+  '../jobs/InstalledSigningExpiry':{InstalledSigningExpiry:{read:async()=>f.expiry || 0}},
   '@kit.CoreFileKit':{fileUri:{getUriFromPath:x=>x}},'./RenewalPolicy':{RenewalPolicy,RenewalProof},
-  './InstallationHistory':{InstallationHistory:{remove:async(_c,r)=>{r.autoRenew=false;r.uninstalled=true;},list:async()=>f.rows,update:async(_c,r)=>{const i=f.rows.findIndex(x=>x.bundleName===r.bundleName);f.rows[i]=r;},validOriginal:async()=>!f.corrupt,installed:async(_c,j)=>{f.calls.push('saved:'+j.bundleName);}}},
+  './InstallationHistory':{InstallationHistory:{setRenewalState:async(_c,r,id,message,retry,expiry=r.expiresAt)=>{
+    Object.assign(r,{pendingJobId:id,lastError:message,retryAfter:retry,expiresAt:expiry});
+  },remove:async(_c,r)=>{r.autoRenew=false;r.uninstalled=true;},list:async()=>f.rows,update:async(_c,r)=>{const i=f.rows.findIndex(x=>x.bundleName===r.bundleName);f.rows[i]=r;},validOriginal:async()=>!f.corrupt,installed:async(_c,j)=>{f.calls.push('saved:'+j.bundleName);}}},
   './InstallRequests':{InstallRequests:{pending:()=>f.interactive,localPending:()=>!!f.local}},'./SelfRenewal':{SelfRenewal:{BUNDLE:self}},
   '../data/AccountService':{AccountService:{current:async()=>f.account}},
-  '../jobs/JobStore':{JobStore:{open:async()=>store}},'../jobs/SelfInstallRecovery':{SelfInstallRecovery:{reconcile:async()=>{}}},
+  '../jobs/JobStore':{JobStore:{open:async()=>store}},'../jobs/SelfInstallRecovery':{SelfInstallRecovery:{reconcile:async()=>{},confirmed:async()=>!!f.confirmed}},
   '../jobs/BackgroundInstallTask':{BackgroundInstallTask:{acquire:async()=>{},release:async()=>{}}},
   '../jobs/HdcDeviceBridge':{HdcDeviceBridge:Bridge},'../jobs/InstallJob':jobs,
   '../jobs/LocalImport':{LocalImport:{previewsFromUri:async(_c,path)=>{const r=f.rows.find(x=>x.originalPath===path);return [{...r,cachePath:path}];},
    commitPreview:async(_c,_s,p)=>({...p,id:p.bundleName,stage:jobs.InstallStage.QUEUED}),discardPreview(){}}},
   '../jobs/InstallCoordinator':{InstallCoordinator:{recovered:async()=>{},run:async(_c,id)=>{f.calls.push(id);if(f.onInstall)await f.onInstall(id);return {...f.pending.get(id),stage:jobs.InstallStage.INSTALLED};}}}
- });f.R=R;f.self=self;return f;
+ },{AppStorage:storage()});f.R=R;f.self=self;return f;
 }
 test('renewal processes other apps first and itself last',async()=>{const f=renewalFixture();f.rows=[f.make(f.self),f.make('com.a.app'),f.make('com.b.app')];await f.R.run({});assert.deepEqual(f.calls.filter(x=>!x.startsWith('saved:')),['com.a.app','com.b.app',f.self]);});
 test('interactive invocation during preflight pauses automatic submission',async()=>{const f=renewalFixture();f.rows=[f.make('com.a.app')];f.preflight=async()=>{f.interactive=true;};await f.R.run({});assert.equal(f.calls.length,0);});
@@ -118,6 +123,38 @@ test('external version or timestamp change cannot authorize old-package renewal'
 });
 test('corrupt retained originals pause automation without install calls',async()=>{const f=renewalFixture();f.rows=[f.make('com.a.app')];f.corrupt=true;await f.R.run({});assert.equal(f.calls.length,0);assert.equal(f.rows[0].autoRenew,false);});
 test('completed pending submission reconciles without resubmitting',async()=>{const f=renewalFixture();const r=f.make('com.a.app');r.pendingJobId='pending';f.rows=[r];f.actual={versionCode:7,updateTime:200,fingerprint:r.fingerprint};f.pending.set('pending',{bundleName:r.bundleName,versionCode:7,expectedSha256:r.sha256,renewalRequestedAt:1,installedUpdateTime:200,installedFingerprint:r.fingerprint,stage:jobs.InstallStage.INSTALLED});await f.R.run({});assert.deepEqual(f.calls,['saved:com.a.app']);});
+function interruptedRenewal(f,stage) {
+ const r=f.make(f.self); r.pendingJobId='old';f.rows=[r];
+ const job=Object.assign(new jobs.InstallJob(),{id:'old',sourceUrl:'local',bundleName:r.bundleName,
+  versionCode:r.versionCode,expectedSha256:r.sha256,renewalRequestedAt:1,stage,
+  lastError:'Error: Error: AGC 拒绝请求：[AppGalleryConnectProvisionService]certificate number exceeds limit.'});
+ f.pending.set('old',job);
+ return job;
+}
+test('upgrade releases a rejected renewal offline without deleting the retained original or changing opt-in',async()=>{
+ for (const stage of [jobs.InstallStage.TERMINAL_ERROR,jobs.InstallStage.WAITING_CERTIFICATE]){
+  const f=renewalFixture();f.offline=true;
+  const job=interruptedRenewal(f,stage);const row=f.rows[0];row.expiresAt=0;
+  await f.R.recoverFailures({});await f.R.recoverFailures({});
+  assert.equal(row.pendingJobId,'');assert.equal(row.lastError,'调试证书数量已达上限');
+  assert.equal(f.pending.size,0);assert.equal(job.stage,jobs.InstallStage.TERMINAL_ERROR);assert.equal(f.limit,true);
+  assert.equal(row.autoRenew,true);assert.equal(row.originalPath,f.make(f.self).originalPath);assert.deepEqual(f.calls,[]);
+ }
+});
+test('submitted renewal only reconciles receipts, even when a previous failure mentions quota',async()=>{
+ const f=renewalFixture(); const j=interruptedRenewal(f,jobs.InstallStage.RETRYABLE_ERROR);
+ j.renewalInstallBaseline=100;j.stageHistory=[{stage:jobs.InstallStage.INSTALLING,at:101}];
+ await f.R.recoverFailures({}); await f.R.run({});
+ assert.equal(f.rows[0].pendingJobId,'old');assert.deepEqual(f.calls,[]);
+ f.confirmed=true; f.actual={versionCode:7,updateTime:110,fingerprint:f.rows[0].fingerprint};
+ await f.R.run({},f.self);assert.deepEqual(f.calls,['saved:'+f.self]);
+});
+test('expiry checks cannot create a job, even without a receipt',async()=>{
+ const f=renewalFixture(); const row=f.make('com.example.app');row.expiresAt=0;f.rows=[row];
+ await assert.rejects(f.R.checkExpiry({},row),/未找到/);
+ f.expiry=1922222222;await f.R.checkExpiry({},row);assert.equal(row.expiresAt,f.expiry);
+ assert.equal(f.pending.size,0);assert.deepEqual(f.calls,[]);assert.equal(f.retry,undefined);
+});
 function nativeRuntime() {
  const {JobFailure}=loadEts('jobs/JobRunner',{'./InstallJob':jobs});
  const f={installs:0,uninstalls:0,state:{versionCode:7,updateTime:100,fingerprint:'A'.repeat(64),appIdentifier:'same'}};
@@ -328,4 +365,15 @@ test('same-code renewal requires a matching pending job, original and live ident
   f.row.sha256 = 'b'.repeat(64);
   await assert.rejects(submit(), /记录已变化/);
   assert.equal(f.installs, 1);
+});
+
+test('lost renewal response is probed without resubmitting a same-version install',async()=>{
+  const f=nativeRuntime();
+  Object.assign(f.job,{id:'pending', renewalRequestedAt:1, expectedSha256:'a'.repeat(64)});
+  f.row={bundleName:f.job.bundleName,pendingJobId:f.job.id,account:JSON.stringify(['u',null]),
+    versionCode:7,sha256:f.job.expectedSha256,installedAt:100,fingerprint:f.state.fingerprint};
+  f.runtime.device.install=async()=>{f.installs++;throw Error('Response channel closed');};
+  let probes=0;f.runtime.installResultAfterError=async()=>{probes++;return false;};
+  await assert.rejects(f.runtime.installWithRecovery(f.job,f.job.signedPath,()=>{}),/channel closed/);
+  assert.equal(f.installs,1);assert.equal(probes,3);assert.equal(f.uninstalls,0);
 });

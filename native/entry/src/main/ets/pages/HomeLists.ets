@@ -1,28 +1,37 @@
 import { common } from '@kit.AbilityKit';
 import { image } from '@kit.ImageKit';
+import { RenewalPolicy } from '../installer/RenewalPolicy';
 import { SelfRenewal } from '../installer/SelfRenewal';
-import { InstallationRecord } from '../installer/InstallationHistory';
+import { InstallationHistory, InstallationRecord } from '../installer/InstallationHistory';
 import { Source } from '../updates/Policy';
-import { LocalBundles } from '../jobs/LocalBundles';
+import { HistoryIcons } from '../installer/HistoryIcons';
 import { Palette } from '../theme/Palette';
 import { HomeModel } from './HomeModel';
 
 @Component
 export struct HistoryIcon {
-  bundleName: string = '';
-  abilityName: string = '';
+  @Prop @Watch('refresh') bundleName: string = '';
+  @Prop @Watch('refresh') version: number = 0;
+  @Prop abilityName: string = '';
   @State private pixels: image.PixelMap | undefined = undefined;
-  private active: boolean = false;
-  aboutToAppear(): void {
-    this.active = true;
+  private generation: number = 0;
+  aboutToAppear(): void { this.refresh(); }
+  private refresh(): void {
+    const ticket = ++this.generation;
     const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    LocalBundles.liveInstalledState(this.bundleName).then(() => LocalBundles.installedIcon(context, this.bundleName, this.abilityName || 'EntryAbility'))
-      .then((pixels?: image.PixelMap) => {
-        if (this.active) this.pixels = pixels;
-        else pixels?.release();
-      }).catch(() => {});
+    const bundle = this.bundleName;
+    const version = this.version;
+    this.pixels?.release(); this.pixels = undefined;
+    HistoryIcons.load(context, bundle, this.abilityName, version, async (): Promise<string> => {
+      const row = (await InstallationHistory.list(context)).find((item: InstallationRecord) =>
+        item.bundleName === bundle && item.versionCode === version);
+      return row && await InstallationHistory.validOriginal(context, row) ? row.originalPath : '';
+    }).then((pixels?: image.PixelMap) => {
+      if (ticket === this.generation) this.pixels = pixels;
+      else pixels?.release();
+    }).catch(() => {});
   }
-  aboutToDisappear(): void { this.active = false; this.pixels?.release(); this.pixels = undefined; }
+  aboutToDisappear(): void { this.generation++; this.pixels?.release(); this.pixels = undefined; }
   build() {
     if (this.pixels || this.bundleName === SelfRenewal.BUNDLE) {
       Image(this.pixels ?? $r('app.media.app_icon')).width(46).height(46).borderRadius(12)
@@ -54,6 +63,7 @@ export struct OptionStrip {
 
 @Component
 export struct RecordList {
+  @Prop leadDays: number = 7;
   @Prop rows: InstallationRecord[] = [];
   @Prop dark: boolean = false;
   @Prop compact: boolean = false;
@@ -63,7 +73,7 @@ export struct RecordList {
 
   @Builder private expiry(row: InstallationRecord) {
     Text(HomeModel.remaining(row)).fontSize(13).fontColor(!row.expiresAt ? this.colors().textSecondary :
-      HomeModel.days(row) <= 0 ? this.colors().danger : HomeModel.days(row) <= 7 ? this.colors().star : this.colors().textSecondary)
+      HomeModel.days(row) <= 0 ? this.colors().danger : RenewalPolicy.dueSoon(row.expiresAt, row.installedAt, this.leadDays) ? this.colors().star : this.colors().textSecondary)
   }
 
   build() {
@@ -71,7 +81,7 @@ export struct RecordList {
       ForEach(this.rows, (row: InstallationRecord, index: number) => {
         if (index) { Divider().color(this.colors().border).padding({ left: 74, right: 16 }) }
         Row({ space: 12 }) {
-          HistoryIcon({ bundleName: row.bundleName, abilityName: row.mainAbility })
+          HistoryIcon({ bundleName: row.bundleName, version: row.versionCode, abilityName: row.mainAbility })
           Column({ space: 5 }) {
             Text(row.name || row.bundleName).fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.colors().text)
               .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
@@ -92,6 +102,10 @@ export struct RecordList {
 
 @Component
 export struct SubscriptionList {
+  @Prop records: InstallationRecord[] = [];
+  private record(bundle: string): InstallationRecord | undefined {
+    return this.records.find((item: InstallationRecord) => item.bundleName === bundle);
+  }
   @Prop rows: Source[] = [];
   @Prop dark: boolean = false;
   @Prop selected: string = '';
@@ -108,7 +122,8 @@ export struct SubscriptionList {
   @Builder private entry(row: Source) {
     Row({ space: 8 }) {
       Row({ space: 12 }) {
-        HistoryIcon({ bundleName: row.bundle })
+        HistoryIcon({ bundleName: row.bundle, version: this.record(row.bundle)?.versionCode ?? 0,
+          abilityName: this.record(row.bundle)?.mainAbility || '' })
         Column({ space: 4 }) {
           Text(row.title || row.bundle).fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.colors().text)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })

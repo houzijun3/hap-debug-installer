@@ -11,6 +11,7 @@ export class DeveloperAccount {
   site: HuaweiSite = 'CN';
   displayName: string = '';
   avatarUrl: string = '';
+  developerVerified: boolean | undefined = undefined;
   /** Huawei's realName flag; undefined means the status has not been returned. */
   realNameVerified: boolean | undefined = undefined;
 
@@ -29,6 +30,7 @@ export class DeveloperAccount {
     account.displayName = String(row['displayName'] ?? row['nickName'] ?? '');
     const avatar = String(row['avatarUrl'] ?? '');
     account.avatarUrl = /^https:\/\//.test(avatar) ? avatar : '';
+    if (typeof row['developerVerified'] === 'boolean') account.developerVerified = row['developerVerified'] as boolean;
     const realName = row['realNameVerified'] ?? row['realName'];
     if (typeof realName === 'boolean') account.realNameVerified = realName;
     return account;
@@ -43,6 +45,7 @@ export class DeveloperAccount {
       site: this.site,
       displayName: this.displayName,
       avatarUrl: this.avatarUrl,
+      developerVerified: this.developerVerified,
       realNameVerified: this.realNameVerified
     });
   }

@@ -1,4 +1,5 @@
 import { localDate } from '../data/LocalDate';
+import { RenewalPolicy } from '../installer/RenewalPolicy';
 import { debugCertificates, DebugCertificate } from '../data/DebugCertificates';
 import { cleanFailure, isCertificateLimit } from '../data/CertificateQuota';
 import { Candidate, UpdateFlow } from '../updates/UpdateFlow';
@@ -124,6 +125,7 @@ struct Index {
   @State private filter: number = 0;
   @State private retainAndRenew: boolean = false;
   @State private records: InstallationRecord[] = [];
+  @State private leadDays: number = 7;
   @State private accountLabel: string = '';
   @State private avatar: string = '';
   @State private port: string = '';
@@ -230,6 +232,7 @@ struct Index {
       const account = await AccountService.current(this.context());
       if (this.visible && this.accountRead === revision) {
         this.accountLoaded = true;
+        this.leadDays = RenewalPolicy.days(account?.developerVerified);
         this.accountLabel = account?.label || '';
         this.avatar = account?.avatarUrl || '';
       }
@@ -289,6 +292,7 @@ struct Index {
     this.action(async () => {
       if (InstallRequests.pending() || JobScheduler.runningJobIds().length) throw new Error('请先完成当前安装任务');
       const account = await InstallerSetup.login(this.context());
+      this.leadDays = RenewalPolicy.days(account.developerVerified);
       this.accountRead++; this.accountLabel = account.label; this.avatar = account.avatarUrl;
       InstallerSetup.resume(this.context());
     });
@@ -300,7 +304,7 @@ struct Index {
         buttons: [{ text: '取消', color: this.palette().textSecondary }, { text: '退出登录', color: this.palette().danger }] });
       if (answer.index !== 1) return;
       await InstallerSetup.logout(this.context());
-      this.accountRead++; this.accountLabel = ''; this.avatar = '';
+      this.leadDays = 7; this.accountRead++; this.accountLabel = ''; this.avatar = '';
     });
   }
   private async importKey(): Promise<void> {
@@ -356,11 +360,11 @@ struct Index {
       } finally { RenewalService.release('import-self'); }
     });
   }
-  private async renew(bundle: string): Promise<void> {
+  private async checkRenewal(bundle: string): Promise<void> {
     await this.action(async () => {
       if (RenewalService.busy()) throw new Error('已有续签任务，请稍候');
       await InstallerSetup.waitForPreparation();
-      await RenewalService.run(this.context(), bundle);
+      await RenewalService.checkResult(this.context(), bundle);
       const row = (await InstallationHistory.list(this.context())).find((item: InstallationRecord) => item.bundleName === bundle);
       if (!row) throw new Error('请先安装并保留原包');
       if (row.pendingJobId && !row.lastError) throw new Error('续签尚未完成，等待下次核对');
@@ -647,7 +651,7 @@ struct Index {
         Text('全部记录').fontSize(14).fontColor(this.palette().accent).padding(8)
           .onClick(() => { this.filter = 0; this.search = ''; this.onTabChanged(1); this.scrolls[1].scrollEdge(Edge.Top); })
       }.width('100%').padding({ top: 8, left: 8 })
-      RecordList({ rows: this.records.slice(0, 3), dark: this.dark(), compact: this.listWidth() < 360,
+      RecordList({ leadDays: this.leadDays, rows: this.records.slice(0, 3), dark: this.dark(), compact: this.listWidth() < 360,
         show: (bundle: string) => this.open('应用详情', bundle) })
     }
   }
@@ -659,7 +663,7 @@ struct Index {
     OptionStrip({ labels: ['全部', '已保留', '自动续签'], active: this.filter, dark: this.dark(),
       select: (index: number) => { this.filter = index; } })
     if (this.filtered().length) {
-      RecordList({ rows: this.filtered(), dark: this.dark(), compact: this.listWidth() < 360,
+      RecordList({ leadDays: this.leadDays, rows: this.filtered(), dark: this.dark(), compact: this.listWidth() < 360,
         selected: this.selected, show: (bundle: string) => this.open('应用详情', bundle) })
     } else {
       this.empty(this.records.length ? '没有符合条件的应用' : '暂无安装记录', $r('sys.symbol.square_stack_3d'))
@@ -667,7 +671,7 @@ struct Index {
   }
   @Builder private updatesPanel() {
     if (this.sources.length) {
-      SubscriptionList({ rows: this.sources, selected: this.selected, dark: this.dark(), blocked: this.blocked(),
+      SubscriptionList({ records: this.records, rows: this.sources, selected: this.selected, dark: this.dark(), blocked: this.blocked(),
         checking: this.checking || this.resolving, show: (bundle: string) => this.open('应用详情', bundle),
         run: (row: Source) => this.shortcut(row) })
     } else {
@@ -708,10 +712,10 @@ struct Index {
       this.info('原始安装包', row.originalPath ? '已保留' : '未保留')
       if (row.originalPath) {
         this.line()
-        this.setting('到期前 7 天自动续签', row.autoRenew, (on: boolean) => { this.toggle(row, on); },
+        this.setting(RenewalPolicy.label(row.expiresAt, row.installedAt, this.leadDays), row.autoRenew, (on: boolean) => { this.toggle(row, on); },
           !!row.pendingJobId || this.scanning)
-        this.line()
         if (!row.expiresAt && !row.pendingJobId) {
+          this.line()
           this.command('核对有效期', () => {
             this.action(async () => {
               await InstallerSetup.waitForPreparation();
@@ -719,9 +723,11 @@ struct Index {
               this.toast('已核对授权有效期');
             });
           })
-          this.line()
         }
-        this.command(row.pendingJobId ? '核对续签结果' : '立即续签', () => { this.renew(row.bundleName); })
+        if (row.pendingJobId) {
+          this.line()
+          this.command('核对续签结果', () => { this.checkRenewal(row.bundleName); })
+        }
         if (isCertificateLimit(row.lastError)) {
           this.line()
           this.menu('查看证书', '', () => this.open('调试证书'))
@@ -769,7 +775,7 @@ struct Index {
   }
   @Builder private detail(app: HomeApp) {
     Column({ space: 8 }) {
-      HistoryIcon({ bundleName: app.bundle, abilityName: app.record?.mainAbility || '' })
+      HistoryIcon({ bundleName: app.bundle, version: app.record?.versionCode ?? 0, abilityName: app.record?.mainAbility || '' })
       Text(app.name).fontSize(21).fontWeight(FontWeight.Bold).fontColor(this.palette().text).textAlign(TextAlign.Center)
       Text(app.version).fontSize(15).fontColor(this.palette().textBody)
       Text(app.bundle).fontSize(13).fontColor(this.palette().textSecondary).copyOption(CopyOptions.LocalDevice)

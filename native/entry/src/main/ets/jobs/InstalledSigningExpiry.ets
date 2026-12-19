@@ -149,10 +149,6 @@ export class InstalledSigningExpiry {
     return 0;
   }
 
-  static dueSoon(expiry: number, now: number = Date.now() / 1000): boolean {
-    return Number.isFinite(expiry) && expiry > 0 && expiry <= now + 7 * 24 * 3600;
-  }
-
   /** Read each retained file once per UI refresh, only decoding certificates for requested bundles. */
   static async estimateMaterials(context: common.UIAbilityContext, bundleNames: string[],
     active: () => boolean = (): boolean => true): Promise<SigningExpiryMaterial[]> {

@@ -72,10 +72,12 @@ test('legacy completion migrates only matching material near its immutable insta
 });
 test('seven-day and expired authorization are highlighted; unknown and later deadlines are not', () => {
   const f = fixture(), now = 1800000000;
-  assert.equal(f.Expiry.dueSoon(now + 7 * 86400, now), true);
-  assert.equal(f.Expiry.dueSoon(now + 7 * 86400 + 1, now), false);
-  assert.equal(f.Expiry.dueSoon(now - 1, now), true);
-  for (const expiry of [0, -1, NaN, Infinity]) assert.equal(f.Expiry.dueSoon(expiry, now), false);
+  const policy = require('./load_ets.cjs').loadEts('installer/RenewalPolicy').RenewalPolicy;
+  const due = expiry => policy.dueSoon(expiry, (now - 90 * 86400) * 1000, 7, now);
+  assert.equal(due(now + 7 * 86400), true);
+  assert.equal(due(now + 7 * 86400 + 1), false);
+  assert.equal(due(now - 1), true);
+  for (const expiry of [0, -1, NaN, Infinity]) assert.equal(due(expiry), false);
   assert.match(f.Expiry.label(0), /^预计到期 \d{4}-\d{2}-\d{2}$/); assert.match(f.Expiry.label(now), /^到期 /);
 });
 

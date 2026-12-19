@@ -109,6 +109,8 @@ export class DevEcoLogin {
     account.teamId = String(info['teamId'] ?? account.userId);
     account.site = site;
     account.displayName = String(info['nickName'] ?? '');
+    // Only accept an explicit boolean from the authenticated userInfo response.
+    if (typeof info['isDeveloper'] === 'boolean') account.developerVerified = info['isDeveloper'] as boolean;
     if (typeof info['realName'] === 'boolean') account.realNameVerified = info['realName'] as boolean;
     if (account.accessToken.length === 0 || account.userId.length === 0) {
       throw new Error(I18n.t('华为账号返回的信息不完整'));

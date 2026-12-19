@@ -16,6 +16,8 @@ export default class UpdateWorker extends WorkSchedulerExtensionAbility {
     const db = new Updates(this.context);
     const ui = InstallerRuntime.owner();
     if (ui) {
+      if (!this.stopped && !RenewalService.paused()) await RenewalService.run(ui).catch(() => {});
+      if (this.stopped || InstallerRuntime.owner() !== ui) return;
       await RenewalService.updates(() => UpdateFlow.scan(ui));
       return;
     }

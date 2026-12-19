@@ -75,7 +75,9 @@ export class AgcClient {
       const response = await request.request(huaweiAgcBase(this.account.site) + path, options);
       PrivacyConsent.assertBusinessAllowed();
       if (response.responseCode === 401 && !retried) {
+        const team = this.account.teamId;
         await AccountService.refresh(this.account, true);
+        if (team !== this.account.teamId) throw new ServiceFailure(FailureKind.ACCOUNT, '签名团队已变化');
         return this.request(path, body, method, true, appId, form);
       }
       if (response.responseCode !== 200 || typeof response.result !== 'string') {
@@ -90,7 +92,9 @@ export class AgcClient {
       if (ret && Number(ret['code'] ?? 0) !== 0) {
         const code = Number(ret['code']);
         if (code === 401 && !retried) {
+          const team = this.account.teamId;
           await AccountService.refresh(this.account, true);
+          if (team !== this.account.teamId) throw new ServiceFailure(FailureKind.ACCOUNT, '签名团队已变化');
           return this.request(path, body, method, true, appId, form);
         }
         throw new ServiceFailure(code === 401 ? FailureKind.ACCOUNT : FailureKind.INTERNAL,

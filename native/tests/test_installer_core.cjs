@@ -53,7 +53,10 @@ function historyFixture() {
  const io={accessSync:p=>f.files.has(p),mkdirSync:p=>f.files.set(p,''),statSync:p=>({size:Buffer.byteLength(f.files.get(p)||'')}),
   copyFile:async(a,b)=>{if(f.full)throw Error('no space');f.copied.push([a,b]);f.files.set(b,f.badCopy?'corrupt':f.files.get(a));},
   renameSync:(a,b)=>{f.files.set(b,f.files.get(a));f.files.delete(a);},unlinkSync:p=>f.files.delete(p)};
+ f.icons=new Set();
  const {InstallationHistory:H,InstallationRecord}=loadEts('installer/InstallationHistory',{
+  './HistoryIcons':{HistoryIcons:{capture:async(_c,b,v,p)=>{assert.ok(f.files.has(p));f.icons.add(b+':'+v);},
+    remove:(_c,b,v)=>f.icons.delete(b+':'+v)}},
   '@kit.ArkData':{preferences:{getPreferencesSync:()=>({getSync:(k,v)=>f.prefs.get(k)??v,putSync:(k,v)=>f.prefs.set(k,v),flush:async()=>{}}),getPreferences:async()=>({get:async(k,v)=>f.prefs.get(k)??v,put:async(k,v)=>f.prefs.set(k,v),flush:async()=>{}})}},
   '@kit.CoreFileKit':{fileIo:io,hash:{hash:async p=>{if(!f.files.has(p))throw Error('missing');return digest(f.files.get(p));}}},
   '../jobs/InstallJob':jobs,'../jobs/JobStore':{JobStore:{open:async()=>({pruneCompleted:async(_c,id)=>{f.pruned.push(id);f.files.delete(f.job.cachePath);}})}},
@@ -78,11 +81,18 @@ test('complete without retention preserves history; installer itself always keep
 for(const mode of ['badCopy','full'])test('failed archive never prunes the only original: '+mode,async()=>{
  const f=historyFixture();f[mode]=true;await assert.rejects(f.H.installed(f.context,f.job,true));assert.equal(f.files.get(f.job.cachePath),'original');assert.equal(f.pruned.length,0);assert.equal((await f.H.list(f.context)).length,0);
 });
-test('manual renewal respects disabled automation and removing original preserves history',async()=>{
+test('recording a completed renewal respects disabled automation and removing original preserves history',async()=>{
  const f=historyFixture();let row=await f.H.installed(f.context,f.job,true);row.autoRenew=false;await f.H.update(f.context,row);
  f.files.set(f.job.cachePath,'original');f.job.renewalRequestedAt=1;f.job.installedUpdateTime=200;
  row=await f.H.installed(f.context,f.job,true);assert.equal(row.autoRenew,false);assert.equal(row.events.length,2);
  await f.H.forgetOriginal(f.context,row.bundleName);row=(await f.H.list(f.context))[0];assert.equal(row.events.length,2);assert.equal(row.originalPath,'');assert.equal(row.autoRenew,false);
+});
+test('thumbnail survives cleanup without package retention but follows version and history deletion',async()=>{
+ const f=historyFixture();f.job.installedFingerprint='';await f.H.installed(f.context,f.job,false);
+ const key=f.job.bundleName+':';assert.deepEqual([...f.icons],[key+'7']);
+ f.files.set(f.job.cachePath,'original');f.job.versionCode=8;f.job.installedUpdateTime=200;
+ const row=await f.H.installed(f.context,f.job,false);assert.deepEqual([...f.icons],[key+'8']);
+ await f.H.remove(f.context,row,true);assert.equal(f.icons.size,0);
 });
 test('a pending receipt prevents deleting its original',async()=>{
  const f=historyFixture();const row=await f.H.installed(f.context,f.job,true);row.pendingJobId='pending';await f.H.update(f.context,row);await assert.rejects(f.H.forgetOriginal(f.context,row.bundleName),/等待/);assert.equal(await f.H.validOriginal(f.context,row),true);
@@ -119,7 +129,7 @@ test('account change and user invocation stop subsequent automatic renewals',asy
  for(const mode of ['account','interactive']){const f=renewalFixture();f.rows=[f.make('com.a.app'),f.make('com.b.app')];f.onInstall=async()=>{if(mode==='account')f.account={userId:'other',teamId:'t'};else f.interactive=true;};await f.R.run({});assert.deepEqual(f.calls.filter(x=>!x.startsWith('saved:')),['com.a.app']);}
 });
 test('external version or timestamp change cannot authorize old-package renewal',async()=>{
- for(const state of [{versionCode:8,updateTime:100,fingerprint:'A'.repeat(64)},{versionCode:7,updateTime:200,fingerprint:'A'.repeat(64)}]){const f=renewalFixture();f.rows=[f.make('com.a.app')];f.actual=state;await f.R.run({});assert.equal(f.calls.length,0);await assert.rejects(f.R.run({},'com.a.app'),/已保留|升级/);}
+ for(const state of [{versionCode:8,updateTime:100,fingerprint:'A'.repeat(64)},{versionCode:7,updateTime:200,fingerprint:'A'.repeat(64)}]){const f=renewalFixture();f.rows=[f.make('com.a.app')];f.actual=state;await f.R.run({});assert.equal(f.calls.length,0);await assert.rejects(f.R.checkResult({},'com.a.app'),/没有待核对/);}
 });
 test('corrupt retained originals pause automation without install calls',async()=>{const f=renewalFixture();f.rows=[f.make('com.a.app')];f.corrupt=true;await f.R.run({});assert.equal(f.calls.length,0);assert.equal(f.rows[0].autoRenew,false);});
 test('completed pending submission reconciles without resubmitting',async()=>{const f=renewalFixture();const r=f.make('com.a.app');r.pendingJobId='pending';f.rows=[r];f.actual={versionCode:7,updateTime:200,fingerprint:r.fingerprint};f.pending.set('pending',{bundleName:r.bundleName,versionCode:7,expectedSha256:r.sha256,renewalRequestedAt:1,installedUpdateTime:200,installedFingerprint:r.fingerprint,stage:jobs.InstallStage.INSTALLED});await f.R.run({});assert.deepEqual(f.calls,['saved:com.a.app']);});
@@ -147,7 +157,7 @@ test('submitted renewal only reconciles receipts, even when a previous failure m
  await f.R.recoverFailures({}); await f.R.run({});
  assert.equal(f.rows[0].pendingJobId,'old');assert.deepEqual(f.calls,[]);
  f.confirmed=true; f.actual={versionCode:7,updateTime:110,fingerprint:f.rows[0].fingerprint};
- await f.R.run({},f.self);assert.deepEqual(f.calls,['saved:'+f.self]);
+ await f.R.checkResult({},f.self);assert.deepEqual(f.calls,['saved:'+f.self]);
 });
 test('expiry checks cannot create a job, even without a receipt',async()=>{
  const f=renewalFixture(); const row=f.make('com.example.app');row.expiresAt=0;f.rows=[row];
@@ -186,7 +196,7 @@ test('an interrupted renewal cannot replace a subsequent external installation',
     f.pending.set('pending',{bundleName:row.bundleName, versionCode:7, expectedSha256:row.sha256,
       renewalRequestedAt:1, installedUpdateTime:200, installedFingerprint:row.fingerprint, stage});
     await f.R.run({});
-    await assert.rejects(f.R.run({}, row.bundleName), /已保留/);
+    await assert.rejects(f.R.checkResult({}, row.bundleName), /已保留/);
     assert.deepEqual(f.calls, []);
   }
 });

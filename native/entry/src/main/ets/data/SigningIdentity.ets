@@ -13,6 +13,7 @@ import { I18n } from './I18n';
 const INDEX_NAME = 'signing-identity';
 
 export class LocalSigningIdentity {
+  teamId: string = '';
   accountId: string = '';
   certId: string = '';
   privateKeyPath: string = '';
@@ -33,10 +34,13 @@ export class EnrollmentResult {
   identity: LocalSigningIdentity = new LocalSigningIdentity();
 }
 
+type RotationGuard = (certId: string, fingerprint: string) => Promise<boolean>;
+
 export class EnrollmentOptions {
+  guard?: RotationGuard;
   /** 重置时核对 AGC，不能把已被远端删除的本机证书当成可复用身份。 */
   refreshCertificate: boolean = false;
-  /** 用户主动续期时，跳过此时间之前到期的证书。 */
+  /** 自动续期时，跳过此时间之前到期的证书。 */
   renewBeforeSeconds: number = 0;
   /** AGC 签发明确拒绝的证书；核对列表后才能恢复，不能再次直接复用。 */
   rejectedCertId: string = '';
@@ -97,6 +101,7 @@ export class SigningIdentityRecovery {
       const row = JSON.parse(raw) as Record<string, Object>;
       const identity = new LocalSigningIdentity();
       identity.accountId = String(row['accountId'] ?? '');
+      if (row['teamId'] && String(row['teamId']) !== account.teamId) return undefined;
       identity.certId = String(row['certId'] ?? '');
       identity.privateKeyPath = String(row['privateKeyPath'] ?? '');
       identity.certificatePath = String(row['certificatePath'] ?? '');
@@ -134,6 +139,7 @@ export class SigningIdentityRecovery {
     if (!/^[0-9A-Fa-f]{64}$/.test(fingerprint)) return undefined;
     const current = await SigningIdentityRecovery.restore(context, account);
     if (!current) return undefined;
+    const retired = await SigningIdentityRecovery.retired(context, account);
     const wanted = fingerprint.toUpperCase();
     if (certificateFingerprint(current.certificatePath) === wanted) return current;
     const agc = new AgcClient(account);
@@ -141,12 +147,13 @@ export class SigningIdentityRecovery {
     const dir = SigningIdentityRecovery.materialDir(context);
     const index = await preferences.getPreferences(context, INDEX_NAME);
     const deletion = await index.get('deleting-cert', '') as string;
+    const rotating = await index.get('rotation:' + SigningIdentityRecovery.scope(account), '') as string;
     let incomplete = false;
     for (const row of rows) {
       if (Number(row['certType'] ?? 0) !== 1) continue;
       const id = String(row['id'] ?? '');
-      if (!/^\d{1,64}$/.test(id) || id === current.certId) continue;
-      if (deletion === 'pending:' + account.userId + ':' + id ||
+      if (!/^\d{1,64}$/.test(id) || id === current.certId || id === rotating) continue;
+      if (retired.includes(id) || deletion === 'pending:' + account.userId + ':' + id ||
         deletion === 'deleted:' + account.userId + ':' + id) continue;
       const expiry = SigningIdentityRecovery.expirySeconds(row['expireTime']);
       if (expiry > 0 && expiry <= Date.now() / 1000) continue;
@@ -195,7 +202,8 @@ export class SigningIdentityRecovery {
     if (!/^\d{1,64}$/.test(certId)) return undefined;
     const index = await preferences.getPreferences(context, INDEX_NAME);
     const deletion = await index.get('deleting-cert', '') as string;
-    if (deletion === 'pending:' + account.userId + ':' + certId ||
+    if (await index.get('rotation:' + SigningIdentityRecovery.scope(account), '') === certId ||
+      deletion === 'pending:' + account.userId + ':' + certId ||
       deletion === 'deleted:' + account.userId + ':' + certId) return undefined;
     const path = SigningIdentityRecovery.materialDir(context) + '/cert-' + certId + '.cer';
     if (!fileIo.accessSync(path)) return certId === current.certId ? current : undefined;
@@ -278,6 +286,7 @@ export class SigningIdentityRecovery {
         throw new Error(I18n.t('该证书与本机私钥不配对，无法使用'));
       }
       const identity = new LocalSigningIdentity();
+      identity.teamId = account.teamId;
       identity.accountId = account.userId;
       identity.certId = certId;
       identity.privateKeyPath = current.privateKeyPath;
@@ -416,6 +425,78 @@ export class SigningIdentityRecovery {
     await SigningIdentityRecovery.enroll(context, account, options);
   }
 
+  private static scope(account: DeveloperAccount): string {
+    return JSON.stringify([account.site, account.userId, account.teamId]);
+  }
+
+  static async retired(context: common.UIAbilityContext, account: DeveloperAccount): Promise<string[]> {
+    const store = await preferences.getPreferences(context, INDEX_NAME);
+    return JSON.parse(await store.get('retired:' + SigningIdentityRecovery.scope(account), '[]') as string) as string[];
+  }
+
+  // Creation receipts are recorded only after a successful add and key match.
+  // A name, a restored identity or a matching private key alone never proves ownership.
+  private static async owned(context: common.UIAbilityContext, scope: string): Promise<Record<string, string>> {
+    const store = await preferences.getPreferences(context, INDEX_NAME);
+    return JSON.parse(await store.get('created:' + scope, '{}') as string) as Record<string, string>;
+  }
+
+  private static async freeSlot(context: common.UIAbilityContext, account: DeveloperAccount,
+    agc: AgcClient, scope: string, inventory: string, guard: RotationGuard): Promise<boolean> {
+    const index = await preferences.getPreferences(context, INDEX_NAME);
+    const journal = 'rotation:' + scope;
+    if (!account.userId || !account.teamId || scope !== SigningIdentityRecovery.scope(account) ||
+      await index.get(journal, '')) return false;
+    const owned = await SigningIdentityRecovery.owned(context, scope);
+    if (!Object.keys(owned).length) return false;
+    const rows = await agc.certificates();
+    if (debugInventory(rows) !== inventory) return false;
+    const candidates = rows.filter((row: Record<string, Object>) => {
+      const id = String(row['id']);
+      return Number(row['certType']) === 1 && /^\d{1,64}$/.test(id) && /^[A-F0-9]{64}$/.test(owned[id] ?? '') &&
+        SigningIdentityRecovery.expirySeconds(row['expireTime']) > 0 && !!row['certObjectId'];
+    }).sort((a: Record<string, Object>, b: Record<string, Object>) =>
+      SigningIdentityRecovery.expirySeconds(a['expireTime']) - SigningIdentityRecovery.expirySeconds(b['expireTime']));
+    for (const candidate of candidates) {
+      const id = String(candidate['id']);
+      if (rows.filter((r: Record<string, Object>) => String(r['id']) === id).length !== 1) return false;
+      const bytes = await SigningIdentityRecovery.downloadNewCertificate(agc, candidate);
+      const dir = SigningIdentityRecovery.materialDir(context);
+      const probe = dir + '/rotation.cer.part';
+      try {
+        SigningIdentityRecovery.writeFile(probe, bytes);
+        if (!keyMatchesCertificate(dir + '/identity.pem', probe) ||
+          certificateFingerprint(probe) !== owned[id]) return false;
+      } finally { if (fileIo.accessSync(probe)) fileIo.unlinkSync(probe); }
+      if (!await guard(id, owned[id])) continue;
+      if (scope !== SigningIdentityRecovery.scope(account)) return false;
+      // Persist intent before the remote call. Ambiguous responses are reconciled by list,
+      // never by replaying DELETE or selecting a second certificate.
+      await index.put(journal, id);
+      await index.flush();
+      await SigningIdentityRecovery.beginCertificateDeletion(context, account, id);
+      try { await agc.deleteCertificates([id]); }
+      catch (error) {
+        const kind = (error as ClassifiedFailure).failureKind;
+        if (kind === FailureKind.ACCOUNT || kind === FailureKind.INTERNAL) {
+          await SigningIdentityRecovery.cancelCertificateDeletion(context, account, id);
+          await index.delete(journal);
+          await index.flush();
+          throw error as Error;
+        }
+        // A network error can also be a lost response; check the authoritative list.
+      }
+      const after = await agc.certificates();
+      if (scope !== SigningIdentityRecovery.scope(account) ||
+        after.some((row: Record<string, Object>) => String(row['id']) === id)) return false;
+      await SigningIdentityRecovery.finishCertificateDeletion(context, account, id);
+      await index.put(journal, 'released:' + id);
+      await index.flush();
+      return true;
+    }
+    return false;
+  }
+
   private static quotaKey(account: DeveloperAccount): string {
     return 'quota:' + JSON.stringify([account.userId, account.teamId]);
   }
@@ -431,12 +512,17 @@ export class SigningIdentityRecovery {
       await index.flush();
       return true;
     }
-    return previous === inventory;
+    if (previous !== inventory) return false;
+    const scope = SigningIdentityRecovery.scope(account);
+    const attempted = await index.get('attempt:' + scope, '') as string;
+    return attempted === inventory || !!await index.get('rotation:' + scope, '') ||
+      !Object.keys(await SigningIdentityRecovery.owned(context, scope)).length;
   }
 
   static async retryCertificate(context: common.UIAbilityContext, account: DeveloperAccount): Promise<void> {
     const index = await preferences.getPreferences(context, INDEX_NAME);
     await index.delete(SigningIdentityRecovery.quotaKey(account));
+    await index.delete('attempt:' + SigningIdentityRecovery.scope(account));
     await index.flush();
   }
 
@@ -454,11 +540,11 @@ export class SigningIdentityRecovery {
   static async enroll(context: common.UIAbilityContext, account: DeveloperAccount,
     options: EnrollmentOptions = new EnrollmentOptions()): Promise<EnrollmentResult> {
     const scope = JSON.stringify([context.filesDir, account.userId, account.teamId,
-      options.renewBeforeSeconds, options.refreshCertificate, options.rejectedCertId]);
+      options.renewBeforeSeconds, options.refreshCertificate, options.rejectedCertId, !!options.guard]);
     const pending = SigningIdentityRecovery.enrollment;
     if (pending !== undefined) {
       if (SigningIdentityRecovery.enrollmentScope === scope) return await pending;
-      // 手动续期与安装的策略可能不同，先等材料写完，再按各自策略核验。
+      // 自动续期与安装的策略可能不同，先等材料写完，再按各自策略核验。
       try { await pending; } catch (_) {}
       return SigningIdentityRecovery.enroll(context, account, options);
     }
@@ -487,20 +573,22 @@ export class SigningIdentityRecovery {
 
   /** A renewal rotates only when the existing certificate cannot outlive the previous authorization. */
   static async ensureForRenewal(context: common.UIAbilityContext, account: DeveloperAccount,
-    minimumExpiry: number): Promise<LocalSigningIdentity> {
+    minimumExpiry: number, guard?: RotationGuard): Promise<LocalSigningIdentity> {
     const options = new EnrollmentOptions();
     options.refreshCertificate = true;
     options.renewBeforeSeconds = minimumExpiry;
+    options.guard = guard;
     return (await SigningIdentityRecovery.enroll(context, account, options)).identity;
   }
 
   static async recoverRejectedCertificate(context: common.UIAbilityContext,
-    account: DeveloperAccount, certId: string, minimumExpiry: number = 0): Promise<LocalSigningIdentity> {
+    account: DeveloperAccount, certId: string, minimumExpiry: number = 0, guard?: RotationGuard): Promise<LocalSigningIdentity> {
     if (!/^\d{1,64}$/.test(certId)) throw new Error(I18n.t('签名证书编号无效'));
     const options = new EnrollmentOptions();
     options.refreshCertificate = true;
     options.rejectedCertId = certId;
     options.renewBeforeSeconds = minimumExpiry;
+    options.guard = guard;
     return (await SigningIdentityRecovery.enroll(context, account, options)).identity;
   }
 
@@ -508,6 +596,7 @@ export class SigningIdentityRecovery {
     account: DeveloperAccount, options: EnrollmentOptions): Promise<EnrollmentResult> {
     // 「确认没有身份」和「暂时核实不了」必须分开：后者接着往下走就会申请新证书，
     // 白占一个团队共享的槽位。所以这里把核实失败直接抛给用户重试。
+    const scope = SigningIdentityRecovery.scope(account);
     let reusable: LocalSigningIdentity | undefined = undefined;
     try {
       reusable = await SigningIdentityRecovery.restore(context, account, options.refreshCertificate);
@@ -521,7 +610,11 @@ export class SigningIdentityRecovery {
       throw new ServiceFailure(FailureKind.TRANSIENT,
         I18n.t('AGC 证书列表与签发状态尚未同步，已保留签名材料，稍后自动重试'));
     }
-    if (reusable && (options.renewBeforeSeconds <= 0 || reusable.certExpiry <= 0 ||
+    if (scope !== SigningIdentityRecovery.scope(account)) throw new Error('签名账号已变化');
+    if (reusable && options.renewBeforeSeconds > 0 && reusable.certExpiry <= 0) {
+      throw new ServiceFailure(FailureKind.TRANSIENT, '暂时无法核实签名证书有效期');
+    }
+    if (reusable && (options.renewBeforeSeconds <= 0 ||
       reusable.certExpiry > options.renewBeforeSeconds)) {
       const result = new EnrollmentResult();
       result.outcome = EnrollmentOutcome.RESTORED;
@@ -554,12 +647,24 @@ export class SigningIdentityRecovery {
     }
     const valid = SigningIdentityRecovery.validDebugCerts(rows);
     const index = await preferences.getPreferences(context, INDEX_NAME);
+    const retired = await SigningIdentityRecovery.retired(context, account);
+    const journal = 'rotation:' + scope;
+    const rotating = await index.get(journal, '') as string;
+    if (scope !== SigningIdentityRecovery.scope(account)) throw new Error('签名账号已变化');
+    if (rotating && !rotating.startsWith('released:')) {
+      if (rows.some((row: Record<string, Object>) => String(row['id']) === rotating)) {
+        throw new ServiceFailure(FailureKind.CERTIFICATE_LIMIT, CERTIFICATE_FULL);
+      }
+      await SigningIdentityRecovery.finishCertificateDeletion(context, account, rotating);
+      await index.put(journal, 'released:' + rotating);
+      await index.flush();
+    }
     let deletion = await index.get('deleting-cert', '') as string;
     const pendingPrefix = 'pending:' + account.userId + ':';
     if (deletion.startsWith(pendingPrefix)) {
       const pendingId = deletion.substring(pendingPrefix.length);
       if (rows.some((row: Record<string, Object>) => String(row['id'] ?? '') === pendingId)) {
-        throw new Error(I18n.t('上次证书删除尚未确认，请在证书管理中重新删除后再申请'));
+        throw new Error('上次证书轮换尚未确认');
       }
       await SigningIdentityRecovery.finishCertificateDeletion(context, account, pendingId);
       deletion = 'deleted:' + account.userId + ':' + pendingId;
@@ -573,9 +678,9 @@ export class SigningIdentityRecovery {
     let undownloaded = 0;
     for (const row of valid) {
       const expiry = SigningIdentityRecovery.expirySeconds(row['expireTime']);
-      if (options.renewBeforeSeconds > 0 && expiry > 0 && expiry <= options.renewBeforeSeconds) continue;
+      if (options.renewBeforeSeconds > 0 && expiry <= options.renewBeforeSeconds) continue;
       const id = String(row['id'] ?? '');
-      if (deletion === 'pending:' + account.userId + ':' + id ||
+      if (retired.includes(id) || deletion === 'pending:' + account.userId + ':' + id ||
         deletion === 'deleted:' + account.userId + ':' + id) continue;
       const objectId = String(row['certObjectId'] ?? '');
       if (objectId.length === 0) { undownloaded++; continue; }
@@ -604,7 +709,10 @@ export class SigningIdentityRecovery {
       await index.put(quotaKey, inventory);
       await index.flush();
     }
-    if (blocked === 'unknown' || blocked === inventory) {
+    const attempt = 'attempt:' + scope;
+    const canRotate = await index.get(attempt, '') !== inventory && !!options.guard && options.renewBeforeSeconds > 0 && !rotating &&
+      Object.keys(await SigningIdentityRecovery.owned(context, scope)).length > 0;
+    if ((blocked === 'unknown' || blocked === inventory) && !canRotate) {
       throw new ServiceFailure(FailureKind.CERTIFICATE_LIMIT, CERTIFICATE_FULL);
     }
     // CSR 必须由刚落盘的那把私钥产生，否则证书回来配不上。
@@ -621,22 +729,45 @@ export class SigningIdentityRecovery {
     try {
       created = await agc.createCertificate(csrPem, certName);
     } catch (error) {
-      if ((error as ClassifiedFailure).failureKind === FailureKind.CERTIFICATE_LIMIT) {
-        await index.put(quotaKey, inventory);
-        await index.flush();
+      if ((error as ClassifiedFailure).failureKind !== FailureKind.CERTIFICATE_LIMIT) throw error as Error;
+      await index.put(quotaKey, inventory);
+      if (canRotate) await index.put(attempt, inventory);
+      await index.flush();
+      if (!canRotate || !options.guard ||
+        !await SigningIdentityRecovery.freeSlot(context, account, agc, scope, inventory, options.guard)) {
+        throw error as Error;
       }
-      throw error as Error;
+      try {
+        created = await agc.createCertificate(csrPem, certName);
+      } catch (retryError) {
+        if ((retryError as ClassifiedFailure).failureKind === FailureKind.CERTIFICATE_LIMIT) {
+          await index.put(quotaKey, debugInventory(await agc.certificates()));
+          await index.flush();
+        }
+        throw retryError as Error;
+      }
     }
-    if (blocked) await SigningIdentityRecovery.retryCertificate(context, account);
+    if (scope !== SigningIdentityRecovery.scope(account)) throw new Error('签名账号已变化');
     const createdId = String(created['id'] ?? '');
     const createdBytes = await SigningIdentityRecovery.downloadNewCertificate(agc, created);
     if (!SigningIdentityRecovery.pairsWithKey(privateKeyPath, createdBytes, dir)) {
       // 新证书已经占了槽位但配不上：明确告诉用户删哪一张，不静默留下垃圾。
       throw new Error(I18n.t('新建的证书与本机私钥不配对；请在证书管理中删除「') + certName + I18n.t('」后重试'));
     }
-    return SigningIdentityRecovery.persist(context, account, createdId, createdBytes,
-      String(created['certName'] ?? certName), SigningIdentityRecovery.expirySeconds(
-        created['expireTime']), EnrollmentOutcome.CREATED);
+    if (!/^\d{1,64}$/.test(createdId) || scope !== SigningIdentityRecovery.scope(account)) throw new Error('无法核实新证书身份');
+    let expiry = SigningIdentityRecovery.expirySeconds(created['expireTime']);
+    if (!expiry) {
+      const confirmed = (await agc.certificates()).find(row => String(row['id']) === createdId &&
+        Number(row['certType']) === 1 && row['certObjectId'] === created['certObjectId']);
+      expiry = SigningIdentityRecovery.expirySeconds(confirmed?.['expireTime']);
+    }
+    if (expiry <= Math.max(options.renewBeforeSeconds, Date.now() / 1000)) {
+      throw new Error('新证书有效期不足，原签名材料已保留');
+    }
+    const result = await SigningIdentityRecovery.persist(context, account, createdId, createdBytes,
+      String(created['certName'] ?? certName), expiry, EnrollmentOutcome.CREATED);
+    await SigningIdentityRecovery.retryCertificate(context, account);
+    return result;
   }
 
   /**
@@ -736,8 +867,10 @@ export class SigningIdentityRecovery {
     certId: string, certificate: ArrayBuffer, certName: string, certExpiry: number,
     outcome: EnrollmentOutcome): Promise<EnrollmentResult> {
     const dir = SigningIdentityRecovery.materialDir(context);
+    const old = await SigningIdentityRecovery.load(context, account, true);
     const certTmp = dir + '/identity.cer.new';
     const identity = new LocalSigningIdentity();
+    identity.teamId = account.teamId;
     identity.accountId = account.userId;
     identity.certId = certId;
     identity.privateKeyPath = dir + '/identity.pem';
@@ -755,6 +888,16 @@ export class SigningIdentityRecovery {
       if (fileIo.accessSync(certTmp)) fileIo.unlinkSync(certTmp);
     }
     const store = await preferences.getPreferences(context, INDEX_NAME);
+    const scope = SigningIdentityRecovery.scope(account);
+    const retired = await SigningIdentityRecovery.retired(context, account);
+    if (old && old.certId !== certId && !retired.includes(old.certId)) retired.push(old.certId);
+    await store.put('retired:' + scope, JSON.stringify(retired));
+    if (outcome === EnrollmentOutcome.CREATED) {
+      const owned = await SigningIdentityRecovery.owned(context, scope);
+      owned[certId] = certificateFingerprint(identity.certificatePath);
+      await store.put('created:' + scope, JSON.stringify(owned));
+      await store.delete('rotation:' + scope);
+    }
     await store.put('identity', JSON.stringify(identity));
     await store.put('deleting-cert', '');
     await store.flush();

@@ -8,6 +8,7 @@ import { PackageArchive } from '../jobs/PackageArchive';
 import { InstalledSigningIdentity } from '../jobs/InstalledAppRegistry';
 import { StorageBudget } from '../jobs/StorageBudget';
 import { LocalBundles } from '../jobs/LocalBundles';
+import { HistoryIcons } from './HistoryIcons';
 import { AccountService } from '../data/AccountService';
 
 export class InstallationEvent {
@@ -72,6 +73,7 @@ export class InstallationHistory {
       if (previous && previous.versionCode !== row.versionCode) row.events = [];
       if (index >= 0) rows[index] = row; else rows.unshift(row);
       await InstallationHistory.save(context, rows);
+      if (previous && previous.versionCode !== row.versionCode) HistoryIcons.remove(context, previous.bundleName, previous.versionCode);
       if (previous?.originalPath && previous.originalPath !== row.originalPath) {
         await InstallationHistory.removeUnused(context, previous, rows);
       }
@@ -107,6 +109,7 @@ export class InstallationHistory {
       const remaining = rows.filter((item: InstallationRecord) => item.bundleName !== row.bundleName);
       await InstallationHistory.removeUnused(context, row, remaining);
       await InstallationHistory.save(context, remaining);
+      HistoryIcons.remove(context, row.bundleName, row.versionCode);
     });
   }
   /** Late results must never overwrite a replacement install or a user's changes. */
@@ -196,9 +199,12 @@ export class InstallationHistory {
       result.expiresAt = await InstalledSigningExpiry.read(job.bundleName, job.versionCode, [job]);
       if (retained && !result.expiresAt) result.lastError = '请核对授权有效期';
       try {
-        if (job.installedFingerprint && job.installedUpdateTime && job.expectedSha256 &&
-          (await hash.hash(job.cachePath, 'sha256')).toLowerCase() === job.expectedSha256) {
-          result.permissions = await PackageArchive.permissions(job.cachePath);
+        if (job.expectedSha256 && (await hash.hash(job.cachePath, 'sha256')).toLowerCase() === job.expectedSha256) {
+          await HistoryIcons.capture(context, job.bundleName, job.versionCode, job.cachePath, job.renewalRequestedAt > 0)
+            .catch(() => {});
+          if (job.installedFingerprint && job.installedUpdateTime) {
+            result.permissions = await PackageArchive.permissions(job.cachePath);
+          }
         }
       } catch (_) { /* Keep the installation receipt even if the source is no longer available. */ }
       result.installedAt = job.installedUpdateTime; result.fingerprint = job.installedFingerprint;
@@ -209,6 +215,7 @@ export class InstallationHistory {
       const next = rows.filter((item: InstallationRecord) => item.bundleName !== job.bundleName);
       next.unshift(result);
       await InstallationHistory.save(context, next);
+      if (old && old.versionCode !== result.versionCode) HistoryIcons.remove(context, old.bundleName, old.versionCode);
       if (old?.originalPath && old.originalPath !== archive) await InstallationHistory.removeUnused(context, old, next);
     });
     const store = await JobStore.open(context);

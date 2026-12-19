@@ -349,6 +349,34 @@ export class NativeJobRuntime implements JobRuntime {
     await this.ensureAccountProfile(job, identity);
   }
 
+  private async canRotate(job: InstallJob, certId: string, fingerprint: string): Promise<boolean> {
+    if (!this.account || !job.renewalRequestedAt || job.installTarget || this.device.isLocalDevice === false ||
+      !await this.device.connected()) return false;
+    const scope = JSON.stringify([this.account.userId, this.account.teamId]);
+    const rows = await InstallationHistory.list(this.context);
+    const target = rows.find(row => row.bundleName === job.bundleName);
+    if (!target?.autoRenew || target.pendingJobId !== job.id || target.account !== scope ||
+      target.sha256 !== job.expectedSha256 || target.versionCode !== job.versionCode) return false;
+    const self = LocalBundles.selfSigningFingerprint();
+    if (!self || (self === fingerprint && !rows.some(row =>
+      LocalBundles.isSelfBundle(row.bundleName) && row.fingerprint === self))) return false;
+    for (const row of rows) {
+      if (row.fingerprint !== fingerprint && row.bundleName !== job.bundleName) continue;
+      if (!row.autoRenew || row.account !== scope || (row.pendingJobId && row.pendingJobId !== job.id) ||
+        !row.expiresAt || !await InstallationHistory.validOriginal(this.context, row)) return false;
+      const current = await this.device.installedSigningIdentity(row.bundleName);
+      if (!current?.appIdentifier || current.fingerprint !== row.fingerprint ||
+        current.updateTime !== row.installedAt || current.versionCode !== row.versionCode) return false;
+    }
+    const jobs = await this.store.listAll();
+    if (jobs.some(other => other.id !== job.id && other.signingCertId === certId &&
+      ![InstallStage.INSTALLED, InstallStage.SKIPPED, InstallStage.TERMINAL_ERROR].includes(other.stage))) return false;
+    const active = await AccountService.current(this.context);
+    JobCancellation.assertActive(job.id);
+    return !!active && active.userId === this.account.userId && active.teamId === this.account.teamId &&
+      active.site === this.account.site && active.jwtToken === this.account.jwtToken;
+  }
+
   private async ensureAccountProfile(job: InstallJob, identity?: LocalSigningIdentity): Promise<void> {
     PrivacyConsent.assertBusinessAllowed();
     if (!this.account) throw new JobFailure(FailureKind.ACCOUNT, I18n.t('请先登录华为开发者账号'));
@@ -399,6 +427,7 @@ export class NativeJobRuntime implements JobRuntime {
         await this.store.save(job);
       }
     }
+    const guard = (id: string, fp: string): Promise<boolean> => this.canRotate(job, id, fp);
     const minimumExpiry = Math.max(Math.floor(Date.now() / 1000) + 3600, job.renewalPreviousExpiry || 0);
     if (fingerprint.length === 64) {
       try {
@@ -412,7 +441,7 @@ export class NativeJobRuntime implements JobRuntime {
       }
     }
     if (job.renewalRequestedAt > 0 && (!selected || selected.certExpiry <= minimumExpiry)) {
-      selected = await SigningIdentityRecovery.ensureForRenewal(this.context, this.account, minimumExpiry);
+      selected = await SigningIdentityRecovery.ensureForRenewal(this.context, this.account, minimumExpiry, guard);
     }
     if (!selected) throw new JobFailure(FailureKind.ACCOUNT, '请先准备签名身份');
     selected = await SigningIdentityRecovery.pinForJob(this.context, selected);
@@ -432,7 +461,7 @@ export class NativeJobRuntime implements JobRuntime {
       if (!isMissingCertificate(error as Error)) throw error as Error;
       JobCancellation.assertActive(job.id);
       selected = await SigningIdentityRecovery.recoverRejectedCertificate(this.context, this.account,
-        selected.certId, job.renewalRequestedAt > 0 ? minimumExpiry : 0);
+        selected.certId, job.renewalRequestedAt > 0 ? minimumExpiry : 0, guard);
       JobCancellation.assertActive(job.id);
       selected = await SigningIdentityRecovery.pinForJob(this.context, selected);
       JobCancellation.assertActive(job.id);
@@ -450,6 +479,7 @@ export class NativeJobRuntime implements JobRuntime {
     job.profileSha256 = (await hash.hash(job.profilePath, 'sha256')).toLowerCase();
     if (job.renewalRequestedAt > 0) {
       job.renewalExpiresAt = AgcProfile.effectiveExpiry(job.profilePath, selected.certExpiry);
+      if (!(job.renewalExpiresAt > minimumExpiry)) throw new JobFailure(FailureKind.TRANSIENT, '新授权未延长有效期');
       job.renewalPreparedAt = job.renewalRequestedAt;
     }
     await this.store.save(job);

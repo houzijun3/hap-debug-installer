@@ -406,7 +406,8 @@ struct Welcome {
       }
     } else if (this.step === GuideStep.Retain) {
       this.item('保留原始安装包', '启用后，新安装的应用会在本机保留一份原包，占用部分存储空间。安装器自身的原包单独管理。')
-      this.item('提前 7 天检查', '请在授权到期前打开安装器并保持无线调试可用。安装器会检查 7 天内到期的授权，尝试重新签名并覆盖安装。')
+      this.item(this.account?.developerVerified === true ? '提前 30 天检查' : '提前 7 天检查',
+        '到期前请打开安装器并保持无线调试可用。短期授权会在有效期过半后自动续签。')
       this.item('随时可以关闭', '可在「我的」中调整默认设置。已有应用的续期选择不变，可在「管理」中单独关闭或删除原包。')
     } else if (this.step === GuideStep.Tutorial) {
       ForEach(demo, (label: string, index: number) => {

@@ -66,6 +66,7 @@ export class AccountService {
     account.teamId = fresh.teamId;
     account.displayName = fresh.displayName;
     account.avatarUrl = fresh.avatarUrl;
+    account.developerVerified = fresh.developerVerified;
     account.realNameVerified = fresh.realNameVerified;
     return account;
   }

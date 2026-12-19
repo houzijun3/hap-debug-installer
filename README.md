@@ -2,11 +2,11 @@
 
 用于 HarmonyOS 手机和平板的本机调测安装工具。基于 [QSStore](https://github.com/thx853068675-dev/QSStore) 独立维护，主体按 [AGPL-3.0-only](LICENSE) 开源。独立应用调用公开接口享有豁免。[SDK 和示例](sdk/) 采用 MIT，允许商业及闭源接入。历史版本许可不变。
 
-0.1.13 重排四个主页，新增应用搜索、统一详情和宽屏分栏，自动更新按状态分组。
+0.1.14 新增「关于」，支持离线查看开放源代码许可和隐私声明，精简首次引导。
 
 发布包未签名，首次安装请先阅读[使用与恢复说明](USAGE.md)。
 
-[下载](https://github.com/houzijun3/hap-debug-installer/releases) · [构建](native/README.md) · [开源鸣谢](THIRD_PARTY_NOTICES.md)
+[下载](https://github.com/houzijun3/hap-debug-installer/releases) · [构建](native/README.md) · [开放源代码许可](THIRD_PARTY_NOTICES.md)
 
 ## 第三方应用接入
 

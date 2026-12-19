@@ -15,27 +15,16 @@ import { InstallerWindow, WindowInsets } from '../theme/InstallerWindow';
 import { StoreMaterial } from '../theme/InstallerDock';
 import { GuideLights } from '../theme/GuideLights';
 import { Palette } from '../theme/Palette';
+import { PRIVACY, PrivacySection } from './PrivacyText';
 
-class Credit {
-  name: string;
-  author: string;
-  license: string;
-  url: string;
-  constructor(name: string, author: string, license: string, url: string) {
-    this.name = name; this.author = author; this.license = license; this.url = url;
-  }
-}
-const credits: Credit[] = [
-  new Credit('HAP调测安装器', 'houzijun3 · 公开接口调用豁免 · SDK 为 MIT', 'AGPL-3.0-only', 'https://github.com/houzijun3/hap-debug-installer'),
-  new Credit('QSStore', 'tonghongxiang 和 QuietStart 贡献者', 'MIT', 'https://github.com/thx853068675-dev/QSStore'),
-  new Credit('Muka Rust HDC', 'Attect 和 Qingqi 贡献者', 'MIT', 'https://github.com/Attect/muka_rust_hdc'),
-  new Credit('hapsigner-rs', 'richerfu', 'MIT', 'https://github.com/harmony-contrib/hapsigner-rs'),
-  new Credit('libarchive', 'Tim Kientzle 和贡献者', 'BSD', 'https://github.com/libarchive/libarchive'),
-  new Credit('bzip2', 'Julian Seward', 'bzip2', 'https://sourceware.org/bzip2/'),
-  new Credit('XZ Utils', 'Tukaani 贡献者', '0BSD 等', 'https://github.com/tukaani-project/xz'),
-  new Credit('num-bigint-dig', 'num-bigint-dig 贡献者', 'MIT / Apache-2.0', 'https://github.com/dignifiedquire/num-bigint')
-];
-const titles: string[] = ['欢迎使用', '隐私声明', '开源致谢', '登录华为开发者账号', '延长调试有效期', '准备签名', '自动续期', '打开，即可安装', '一切准备就绪'];
+const titles: Map<GuideStep, string> = new Map<GuideStep, string>([
+  [GuideStep.Welcome, '欢迎使用'], [GuideStep.Privacy, '隐私声明'],
+  [GuideStep.Login, '登录华为开发者账号'], [GuideStep.Verify, '延长调试有效期'],
+  [GuideStep.Prepare, '准备签名'], [GuideStep.Retain, '自动续期'],
+  [GuideStep.Tutorial, '打开，即可安装'], [GuideStep.Ready, '一切准备就绪']
+]);
+const steps: GuideStep[] = [GuideStep.Privacy, GuideStep.Login, GuideStep.Verify,
+  GuideStep.Prepare, GuideStep.Retain, GuideStep.Tutorial];
 const demo: string[] = ['在文件管理中找到 HAP 文件', '轻触文件，选择打开方式', '选择 HAP调测安装器', '等待检查、签名与验签', '确认应用后点击安装或更新', '安装完成，点击打开'];
 
 @Component
@@ -257,9 +246,9 @@ struct Welcome {
     await InstallerSetup.connect(context, this.port.trim());
     if (token === this.generation) this.linked = true;
   }
-  private link(url: string, verify: boolean = false): void {
-    this.returning = verify;
-    this.ctx().startAbility({ action: 'ohos.want.action.viewData', uri: url }).catch(() => {
+  private openVerification(): void {
+    this.returning = true;
+    this.ctx().startAbility({ action: 'ohos.want.action.viewData', uri: 'https://developer.huawei.com/consumer/cn/console' }).catch(() => {
       this.returning = false; this.message = '无法打开网页，请检查浏览器设置。';
     });
   }
@@ -342,11 +331,12 @@ struct Welcome {
     } else if (this.step === GuideStep.Welcome) {
       this.action('开始使用', () => this.go(GuideStep.Privacy))
     } else if (this.step === GuideStep.Privacy) {
-      this.action(this.replay ? '继续' : '同意并继续', () => this.go(GuideStep.Credits))
+      this.action(this.replay ? '继续' : '同意并继续', () => {
+        this.go(GuideStep.Login);
+        if (this.step === GuideStep.Login) this.restore(this.step);
+      })
       if (this.replay) { this.secondary('返回我的', () => { this.getUIContext().getRouter().back(); }) }
       else { this.secondary('不同意并退出', () => { this.ctx().terminateSelf().catch(() => {}); }) }
-    } else if (this.step === GuideStep.Credits) {
-      this.action('继续', () => { this.go(GuideStep.Login); if (this.step === GuideStep.Login) this.restore(this.step); })
     } else if (this.step === GuideStep.Login) {
       if (this.name) {
         this.action('继续', () => this.go(FirstRun.afterLogin(this.account?.realNameVerified)))
@@ -360,7 +350,7 @@ struct Welcome {
         if (this.message) { this.secondary('重新核对已有账号', () => this.restore(GuideStep.Login)) }
       }
     } else if (this.step === GuideStep.Verify) {
-      this.action('前往认证', () => this.link('https://developer.huawei.com/consumer/cn/console', true))
+      this.action('前往认证', () => this.openVerification())
       this.secondary('暂不升级', () => this.go(GuideStep.Prepare))
     } else if (this.step === GuideStep.Prepare) {
       if (this.linked && this.certificate) {
@@ -384,23 +374,10 @@ struct Welcome {
   }
   @Builder private info() {
     if (this.step === GuideStep.Privacy) {
-      this.item('更新与网络', '检查更新会访问 GitHub，外部更新会访问指定下载站。对方可见 IP 和请求路径。订阅、摘要和调用结果保存在本机。仅在你信任仓库后，才会自动下载、签名并更新。')
-      this.item('应用权限', '安装包权限在本机解析，权限快照随安装记录保存。打开安装包后会自动准备签名。申请调试授权时会向华为提交所需的权限声明。')
-      this.item('华为账号与签名', '登录和申请调试授权时会访问华为服务，提交公钥、应用包名及设备标识。账号授权和签名私钥保存在本机，请妥善备份原签名材料。')
-      this.item('本机无线调试', '通过你授权的本机连接，读取设备和已安装应用信息，用于检查版本、安装、打开和续期。')
-      this.item('安装包与记录', '安装历史保存在本机。启用自动续期会保留原包，可在「管理」中删除。安装器会单独保留自身原包，必要时从 GitHub 获取并校验。')
-      this.item('你的选择', '可在「我的」中退出账号或更改续期设置。' + (this.replay ? '重看时可随时返回。' : '不同意将退出向导。'))
-    } else if (this.step === GuideStep.Credits) {
-      ForEach(credits, (credit: Credit) => {
-        Row({ space: 10 }) {
-          SymbolGlyph($r('sys.symbol.square_stack_3d')).fontSize(21).fontColor([this.colors().accent])
-          Column({ space: 4 }) {
-            Text(credit.name).fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.colors().text)
-            Text(credit.author + ' · ' + credit.license).fontSize(12).fontColor(this.colors().textBody)
-          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-          Text('↗').fontSize(17).fontColor(this.colors().accent)
-        }.width('100%').constraintSize({ minHeight: 44 }).onClick(() => this.link(credit.url))
-      }, (item: Credit) => item.name)
+      ForEach(PRIVACY, (section: PrivacySection) => {
+        this.item(section.title, section.text + (section.choice ?
+          (this.replay ? '重看时可随时返回。' : '不同意将退出向导。') : ''))
+      }, (section: PrivacySection) => section.title)
     } else if (this.step === GuideStep.Login) {
       if (this.name) {
         Row({ space: 12 }) {
@@ -442,16 +419,14 @@ struct Welcome {
     }
   }
   @Builder private detailPanel() {
-    Column({ space: this.step === GuideStep.Credits ? 8 : this.compact() || this.step === GuideStep.Privacy ? 12 : 18 }) { this.info() }
-      .padding(this.compact() || this.step === GuideStep.Privacy || this.step === GuideStep.Credits ? 16 : 22).width('100%')
+    Column({ space: this.compact() || this.step === GuideStep.Privacy ? 12 : 18 }) { this.info() }
+      .padding(this.compact() || this.step === GuideStep.Privacy ? 16 : 22).width('100%')
   }
   @Builder private illustration() {
     if (this.step === GuideStep.Login || this.step === GuideStep.Verify) {
       SymbolGlyph($r('sys.symbol.person_fill')).fontSize(38).fontColor([this.colors().accent])
     } else if (this.step === GuideStep.Privacy) {
       SymbolGlyph($r('sys.symbol.lock_fill')).fontSize(38).fontColor([this.colors().accent])
-    } else if (this.step === GuideStep.Credits) {
-      SymbolGlyph($r('sys.symbol.heart_fill')).fontSize(38).fontColor([this.colors().accent])
     } else if (this.step === GuideStep.Retain) {
       SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize(38).fontColor([this.colors().accent])
     } else if (this.step === GuideStep.Tutorial && this.demoStep < 2) {
@@ -473,15 +448,14 @@ struct Welcome {
           .onAreaChange((_old: Area, area: Area) => {
             this.lights.center = Number(area.globalPosition.y) + Number(area.height) / 2; this.lights.draw();
           })
-        Text(titles[this.step]).fontSize(this.compact() ? 29 : 36).fontWeight(FontWeight.Bold).fontColor(this.colors().text)
+        Text(titles.get(this.step) || '').fontSize(this.compact() ? 29 : 36).fontWeight(FontWeight.Bold).fontColor(this.colors().text)
           .margin({ top: this.compact() ? 46 : 86 }).textAlign(TextAlign.Center)
         Text('HAP调测安装器').fontSize(21).fontWeight(FontWeight.Medium).fontColor(this.colors().text)
         this.textLine(this.step === GuideStep.Ready ? '轻触屏幕，开始体验' : '安装、管理和续期，都在这台设备上完成。')
       }.width('100%').padding({ top: Math.max(56, this.viewHeight * 0.23), bottom: 24 })
     } else {
       Stack() { this.surface(); this.illustration() }.width(56).height(56).margin({ top: 6 })
-      Text(titles[this.step]).fontSize(26).fontWeight(FontWeight.Bold).fontColor(this.colors().text).textAlign(TextAlign.Center)
-      if (this.step === GuideStep.Credits) { this.textLine('感谢这些开源项目与贡献者，轻触可访问项目。') }
+      Text(titles.get(this.step) || '').fontSize(26).fontWeight(FontWeight.Bold).fontColor(this.colors().text).textAlign(TextAlign.Center)
       if (this.step === GuideStep.Tutorial) { this.textLine('在文件管理中打开 HAP，按系统提示选择默认打开方式。') }
       if (this.step === GuideStep.Prepare) { this.textLine('准备好签名和本机连接，就可以安装应用了。') }
       if (deviceInfo.sdkApiVersion >= 26 && this.supported) {
@@ -508,7 +482,7 @@ struct Welcome {
           }.layoutWeight(1).width('100%').scrollBar(BarState.Auto).align(Alignment.Top)
           if (!this.hero()) {
             Row({ space: 6 }) {
-              ForEach([1, 2, 3, 4, 5, 6, 7], (id: number) => {
+              ForEach(steps, (id: GuideStep) => {
                 if (id !== GuideStep.Verify || this.account?.realNameVerified === false) {
                   Row().width(this.step === id ? 18 : 6).height(6).borderRadius(3)
                     .backgroundColor(this.step === id ? this.colors().accent : this.colors().textTertiary)

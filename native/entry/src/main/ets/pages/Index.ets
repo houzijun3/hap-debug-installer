@@ -16,6 +16,8 @@ import { InstallerSetup } from '../installer/InstallerSetup';
 import { SigningIdentityRecovery } from '../data/SigningIdentity';
 import { LocalBundles } from '../jobs/LocalBundles';
 import { HistoryIcon, OptionStrip, RecordList, SubscriptionList } from './HomeLists';
+import { LicenseReader } from './LicenseReader';
+import { PRIVACY, PrivacySection } from './PrivacyText';
 import { HomeApp, HomeModel } from './HomeModel';
 import { window, SymbolGlyphModifier } from '@kit.ArkUI';
 import { deviceInfo } from '@kit.BasicServicesKit';
@@ -31,6 +33,7 @@ struct Index {
   @State private tab: number = 0;
   @State private mounted: boolean[] = [true, false, false, false];
   @State private stack: string[] = [];
+  @State private licenseTitle: string = '';
   @State private selected: string = '';
   @State private search: string = '';
   @State private accountLoaded: boolean = false;
@@ -72,6 +75,7 @@ struct Index {
   }
   private back(): void {
     if (!this.stack.length) return;
+    if (this.licenseTitle) { this.licenseTitle = ''; return; }
     this.generation++;
     if (this.page() === '无线调试') {
       this.manualPort = false;
@@ -824,37 +828,40 @@ struct Index {
         });
       })
     }.group()
-    this.section('关于')
     Column() {
-      this.menu('检查更新', LocalBundles.selfVersionName(), () => { this.action(() => this.checkSelf(true)); })
+      this.menu('关于', LocalBundles.selfVersionName(), () => this.open('关于'))
+    }.group()
+  }
+  @Builder private aboutPanel() {
+    Column({ space: 8 }) {
+      Image($r('app.media.app_icon')).width(88).height(88).borderRadius(22).margin({ bottom: 8 })
+      Text('HAP调测安装器').fontSize(23).fontWeight(FontWeight.Bold).fontColor(this.palette().text)
+        .textAlign(TextAlign.Center)
+      Text(LocalBundles.selfVersionName()).fontSize(16).fontColor(this.palette().textSecondary)
+        .copyOption(CopyOptions.LocalDevice)
+    }.width('100%').padding({ top: 24, bottom: 26 })
+    Column() {
+      this.menu('检查更新', '', () => { this.action(() => this.checkSelf(true)); }, $r('sys.symbol.arrow_clockwise'))
+    }.group()
+    Column() {
+      this.menu('隐私声明', '', () => this.open('隐私声明'))
       this.line()
-      this.menu('开源致谢', '', () => this.open('开源致谢'))
+      this.menu('开放源代码许可', '', () => this.open('开放源代码许可'))
       this.line()
       this.menu('项目源码与反馈', 'GitHub', () => this.openProject())
     }.group()
+    Text('houzijun3').fontSize(14).fontColor(this.palette().textTertiary).margin({ top: 20 })
   }
-  @Builder private credits() {
-    this.section('HAP调测安装器')
-    this.note('主体采用 AGPL-3.0-only，独立应用调用公开接口享有豁免。SDK 和示例采用 MIT。')
-    this.section('开源项目')
-    Column() {
-      this.info('QSStore', 'tonghongxiang 和 QuietStart contributors · MIT')
-      this.line()
-      this.info('Muka Rust HDC', 'Attect 和 Qingqi contributors · MIT')
-      this.line()
-      this.info('hapsigner-rs', 'richerfu · MIT')
-      this.line()
-      this.info('归档组件', 'libarchive、bzip2、XZ Utils')
-      this.line()
-      this.info('num-bigint-dig', 'MIT / Apache-2.0')
-      this.line()
-      this.menu('完整许可与致谢', 'GitHub', () => {
-        this.action(async () => {
-          await this.context().startAbility({ action: 'ohos.want.action.viewData',
-            uri: 'https://github.com/' + SELF_REPO + '/blob/main/THIRD_PARTY_NOTICES.md' });
-        });
-      })
-    }.group()
+  @Builder private privacyPanel() {
+    Column({ space: 20 }) {
+      ForEach(PRIVACY, (section: PrivacySection) => {
+        Column({ space: 6 }) {
+          Text(section.title).fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.palette().text)
+          Text(section.text).fontSize(15).lineHeight('23fp').fontColor(this.palette().textBody)
+            .copyOption(CopyOptions.LocalDevice)
+        }.width('100%').alignItems(HorizontalAlign.Start)
+      }, (section: PrivacySection) => section.title)
+    }.group().padding(18)
   }
   @Builder private settingsPanel() {
     if (this.page() === '账号') {
@@ -913,7 +920,8 @@ struct Index {
         this.line()
         this.info('已保留原包', String(this.records.filter((r: InstallationRecord) => !!r.originalPath).length))
       }.group()
-    } else if (this.page() === '开源致谢') { this.credits() }
+    } else if (this.page() === '关于') { this.aboutPanel() }
+    else if (this.page() === '隐私声明') { this.privacyPanel() }
   }
   private navigationColor(selected: boolean, icon: boolean = false): ResourceColor {
     if (!StoreMaterial.supported()) return this.dark() ? '#FFFFFF' : '#000000';
@@ -1057,18 +1065,23 @@ struct Index {
           SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(20).fontColor([this.palette().text])
         }.width(42).height(42).backgroundColor(this.palette().surface).accessibilityText('返回')
           .onClick(() => this.back())
-        Text(detail ? '应用详情' : this.page()).fontSize(22).fontWeight(FontWeight.Bold)
+        Text(detail ? '应用详情' : this.licenseTitle || this.page()).fontSize(22).fontWeight(FontWeight.Bold)
           .fontColor(this.palette().text).layoutWeight(1).minFontSize(16).maxFontSize(22).maxLines(1)
         if (this.busy || this.scanning) { LoadingProgress().width(24).height(24).color(this.palette().accent) }
       }.width('100%').padding({ top: this.top + 10, bottom: 14, left: this.gap(), right: this.gap() })
-      Scroll(detail ? this.detailScroll : this.subScroll) {
-        Column({ space: 12 }) {
-          if (detail) { this.selectedPanel(false) }
-          else if (this.page() === '安装与续签历史') { this.selectedPanel(true) }
-          else if (this.page() === '添加订阅') { this.addPanel() }
-          else { this.settingsPanel() }
-        }.width('100%').padding({ left: this.gap(), right: this.gap(), bottom: this.pane() ? this.clearance() : this.bottom + 24 })
-      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+      if (!detail && this.page() === '开放源代码许可') {
+        LicenseReader({ title: $licenseTitle, dark: this.dark(), bottom: this.bottom })
+          .width('100%').layoutWeight(1).padding({ left: this.gap(), right: this.gap() })
+      } else {
+        Scroll(detail ? this.detailScroll : this.subScroll) {
+          Column({ space: 12 }) {
+            if (detail) { this.selectedPanel(false) }
+            else if (this.page() === '安装与续签历史') { this.selectedPanel(true) }
+            else if (this.page() === '添加订阅') { this.addPanel() }
+            else { this.settingsPanel() }
+          }.width('100%').padding({ left: this.gap(), right: this.gap(), bottom: this.pane() ? this.clearance() : this.bottom + 24 })
+        }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+      }
     }.width(Math.min(680, this.usableWidth() - (this.pane() ? this.listWidth() : 0))).height('100%')
       .position({ left: this.startX() + (this.pane() ? this.listWidth() : 0), top: 0 })
       .visibility((this.page() === '应用详情') === detail ? Visibility.Visible : Visibility.Hidden)

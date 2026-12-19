@@ -54,7 +54,7 @@ test('interrupted setup resumes at its last durable step and a failed write cann
     assert.equal(f.read({}), s.Welcome);
   }
   assert.throws(() => f.save({}, s.Login));
-  for (const step of [s.Privacy, s.Credits, s.Login, s.Prepare, s.Retain, s.Tutorial]) {
+  for (const step of [s.Privacy, s.Login, s.Prepare, s.Retain, s.Tutorial]) {
     f.save({}, step);
     assert.equal(reload().FirstRun.read({}), step);
   }
@@ -67,6 +67,26 @@ test('interrupted setup resumes at its last durable step and a failed write cann
   f.save({}, s.Complete);
   f.save({}, s.Privacy);
   assert.equal(reload().FirstRun.complete({}), true);
+});
+
+test('legacy progress preserves consent, interrupted login and completed guides', () => {
+  const { FirstRun: f, GuideStep: s, prefs, reload } = fixture();
+  const checkpoints = [s.Welcome, s.Privacy, s.Login, s.Login, s.Verify, s.Prepare,
+    s.Retain, s.Tutorial, s.Ready, s.Complete];
+  for (const [value, step] of checkpoints.entries()) {
+    prefs.step = value;
+    assert.equal(reload().FirstRun.read({}), step);
+    assert.equal(f.complete({}), value === 9);
+  }
+  prefs.step = 1;
+  assert.throws(() => f.save({}, s.Prepare));
+  prefs.full = true;
+  assert.throws(() => f.save({}, s.Login));
+  assert.equal(f.read({}), s.Privacy);
+  prefs.full = false;
+  prefs.step = 2;
+  f.save({}, s.Prepare);
+  assert.equal(f.read({}), s.Prepare);
 });
 
 test('only a negative verification result presents the optional certification step', () => {

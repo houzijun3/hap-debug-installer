@@ -2,7 +2,8 @@ import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 
 export enum GuideStep {
-  Welcome, Privacy, Credits, Login, Verify, Prepare, Retain, Tutorial, Ready, Complete
+  Welcome = 0, Privacy = 1, Login = 3, Verify = 4, Prepare = 5,
+  Retain = 6, Tutorial = 7, Ready = 8, Complete = 9
 }
 
 /** A single durable checkpoint for both UIAbilities. Never persist a file grant or account here. */
@@ -20,6 +21,8 @@ export class FirstRun {
   static read(context: common.UIAbilityContext): GuideStep {
     try {
       const step = FirstRun.store(context).getSync('step', 0);
+      // 0.1.13 and earlier saved 2 after privacy consent, before login.
+      if (step === 2) return GuideStep.Login;
       if (typeof step === 'number' && Number.isInteger(step) && step >= 0 && step <= GuideStep.Complete) return step;
     } catch (_) { /* No business services until a valid checkpoint is available. */ }
     return GuideStep.Welcome;
@@ -31,7 +34,10 @@ export class FirstRun {
     const store = FirstRun.store(context);
     const previous = FirstRun.read(context);
     if (previous === GuideStep.Complete) return;
-    if (previous < GuideStep.Credits && next > previous + 1) throw new Error('请先阅读隐私声明');
+    if (previous === GuideStep.Welcome && next > GuideStep.Privacy ||
+      previous === GuideStep.Privacy && next > GuideStep.Privacy && next !== GuideStep.Login) {
+      throw new Error('请先阅读隐私声明');
+    }
     if (next === GuideStep.Complete && previous !== GuideStep.Ready) throw new Error('请先完成设置');
     try {
       store.putSync('step', next);

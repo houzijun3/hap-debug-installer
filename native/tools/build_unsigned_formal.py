@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import zipfile
 
+from license_catalog import verify_catalog
 from verify_release_hap import verify_release
 from verify_unsigned_hap import verify_unsigned
 
@@ -29,6 +30,7 @@ def main():
     verify_unsigned(hap)
     result = verify_release(hap)
     with zipfile.ZipFile(hap) as archive:
+        verify_catalog(archive)
         manifest = json.loads(archive.read('module.json'))
         if any(manifest['app'][key] != app[key] for key in ('bundleName', 'versionName', 'versionCode')):
             raise ValueError('Release identity mismatch')

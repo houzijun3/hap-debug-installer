@@ -534,6 +534,7 @@ struct Installer {
                 Text(this.releaseText).width('100%').fontSize(14).lineHeight('21fp').fontColor(this.dark() ? '#CCCCCC' : '#56585C')
                   .onSizeChange((_old: SizeOptions, area: SizeOptions) => this.measured('notes', area))
               }.constraintSize({ maxHeight: this.fit.notesMax })
+                .scrollBar(BarState.Off)
                 .enableScrollInteraction(this.notesHeight > this.fit.notesMax)
                 .edgeEffect(EdgeEffect.None)
                 .nestedScroll({ scrollForward: NestedScrollMode.SELF_ONLY, scrollBackward: NestedScrollMode.SELF_ONLY })

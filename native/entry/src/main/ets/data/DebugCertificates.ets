@@ -10,6 +10,8 @@ export class DebugCertificate {
   used: boolean = false;
   status: string = '';
   deadline: string = '';
+  canDelete: boolean = true;
+  deleteReason: string = '';
 }
 
 export async function debugCertificates(context: common.UIAbilityContext): Promise<DebugCertificate[]> {
@@ -23,8 +25,12 @@ export async function debugCertificates(context: common.UIAbilityContext): Promi
     throw new Error('账号已变化，请刷新');
   }
   const items: DebugCertificate[] = [];
-  for (const row of rows) {
-    if (Number(row['certType']) !== 1) continue;
+  const debugRows = rows.filter((row: Record<string, Object>) => Number(row['certType']) === 1);
+  const validDebugCount = debugRows.filter((row: Record<string, Object>) => {
+    const expiry = SigningIdentityRecovery.expirySeconds(row['expireTime']);
+    return expiry <= 0 || expiry > Date.now() / 1000;
+  }).length;
+  for (const row of debugRows) {
     const item = new DebugCertificate();
     item.id = String(row['id']);
     item.name = String(row['certName'] ?? '').trim() || '调试证书 ' + item.id.slice(-6);
@@ -33,6 +39,8 @@ export async function debugCertificates(context: common.UIAbilityContext): Promi
     item.used = !expired && identity?.certId === item.id;
     item.status = item.used ? '本机使用中' : expired ? '已过期' : retired.includes(item.id) ? '已停用' : expiry ? '有效' : '待核对';
     item.deadline = expiry ? '有效期至 ' + localDate(expiry * 1000) : '有效期待核对';
+    item.canDelete = !(item.used && validDebugCount <= 1);
+    item.deleteReason = item.canDelete ? '' : '当前证书正在使用，且没有可切换的替代证书';
     items.push(item);
   }
   return items.sort((a: DebugCertificate, b: DebugCertificate) => Number(b.used) - Number(a.used));

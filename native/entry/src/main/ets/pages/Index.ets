@@ -18,6 +18,7 @@ import { InstallRequests } from '../installer/InstallRequests';
 import { AccountService } from '../data/AccountService';
 import { InstallerSetup } from '../installer/InstallerSetup';
 import { SigningIdentityRecovery } from '../data/SigningIdentity';
+import { CertificateManager } from '../data/CertificateManager';
 import { LocalBundles } from '../jobs/LocalBundles';
 import { HistoryIcon, OptionStrip, RecordList, SubscriptionList } from './HomeLists';
 import { LicenseReader } from './LicenseReader';
@@ -205,6 +206,7 @@ struct Index {
   }
   @State private certificates: DebugCertificate[] = [];
   @State private certificateMessage: string = '';
+  @State private deletingCertificate: string = '';
   private certRead: number = 0;
   private async readCertificates(): Promise<void> {
     const id = ++this.certRead;
@@ -225,6 +227,35 @@ struct Index {
   private accountChanged(): void {
     this.readAccount();
     if (this.page() === '调试证书') this.readCertificates();
+  }
+  private deleteCertificate(item: DebugCertificate): void {
+    if (!item.canDelete) {
+      this.toast(item.deleteReason || '当前证书无法删除');
+      return;
+    }
+    this.action(async () => {
+      const result = await this.getUIContext().getPromptAction().showDialog({
+        title: '删除云端调试证书？',
+        message: item.name + '\n' + item.deadline + '\n删除后关联 Profile 可能失效，已安装应用和应用数据会保留。',
+        buttons: [{ text: '取消', color: this.palette().textSecondary },
+          { text: '删除', color: this.palette().danger }] });
+      if (result.index !== 1) return;
+      RenewalService.hold('delete-certificate');
+      this.deletingCertificate = item.id;
+      try {
+        await InstallerSetup.waitForPreparation();
+        await RenewalService.waitForCurrent();
+        if (InstallRequests.pending() || JobScheduler.runningJobIds().length) {
+          throw new Error('请先完成当前安装');
+        }
+        await CertificateManager.remove(this.context(), item.id);
+        this.toast('已删除云端调试证书');
+        await this.readCertificates();
+      } finally {
+        this.deletingCertificate = '';
+        RenewalService.release('delete-certificate');
+      }
+    });
   }
   private async readAccount(): Promise<void> {
     const revision = ++this.accountRead;
@@ -956,6 +987,17 @@ struct Index {
                 Text(item.status).fontSize(14).fontColor(item.used ? this.palette().accent : this.palette().textSecondary)
               }.width('100%')
               Text(item.deadline).fontSize(14).fontColor(this.palette().textSecondary)
+              Row({ space: 10 }) {
+                Button(this.deletingCertificate === item.id ? '删除中…' : '删除', { type: ButtonType.Normal })
+                  .fontSize(14).fontColor(item.canDelete ? this.palette().danger : this.palette().textTertiary)
+                  .backgroundColor(this.palette().surface).borderRadius(14)
+                  .enabled(item.canDelete && this.deletingCertificate !== item.id && !this.blocked())
+                  .onClick(() => { this.deleteCertificate(item); })
+                if (!item.canDelete) {
+                  Text(item.deleteReason).fontSize(12).fontColor(this.palette().textTertiary)
+                    .layoutWeight(1).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+                }
+              }.width('100%')
             }.alignItems(HorizontalAlign.Start).width('100%').padding(16)
           }, (item: DebugCertificate) => item.id + ':' + item.status + ':' + item.name + ':' + item.deadline)
         }.group()

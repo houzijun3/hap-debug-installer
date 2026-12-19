@@ -15,8 +15,9 @@ import { AccountService } from '../data/AccountService';
 import { InstallerSetup } from '../installer/InstallerSetup';
 import { SigningIdentityRecovery } from '../data/SigningIdentity';
 import { LocalBundles } from '../jobs/LocalBundles';
-import { image } from '@kit.ImageKit';
-import { window, SymbolGlyphModifier, LengthMetrics } from '@kit.ArkUI';
+import { HistoryIcon, OptionStrip, RecordList, SubscriptionList } from './HomeLists';
+import { HomeApp, HomeModel } from './HomeModel';
+import { window, SymbolGlyphModifier } from '@kit.ArkUI';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { HdsTabs } from '@kit.UIDesignKit';
 import { StoreLayout, StoreMaterial, MaterialPreferences, StoreNavigationSurface } from '../theme/InstallerDock';
@@ -24,65 +25,96 @@ import { InstallerWindow } from '../theme/InstallerWindow';
 import { Palette } from '../theme/Palette';
 import { preferences } from '@kit.ArkData';
 
-@Component
-struct HistoryIcon {
-  bundleName: string = '';
-  abilityName: string = '';
-  @State private pixels: image.PixelMap | undefined = undefined;
-  private active: boolean = false;
-  aboutToAppear(): void {
-    this.active = true;
-    const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
-    LocalBundles.liveInstalledState(this.bundleName).then(() => LocalBundles.installedIcon(context, this.bundleName, this.abilityName || 'EntryAbility'))
-      .then((pixels?: image.PixelMap) => {
-        if (this.active) this.pixels = pixels;
-        else pixels?.release();
-      }).catch(() => {});
-  }
-  aboutToDisappear(): void { this.active = false; this.pixels?.release(); this.pixels = undefined; }
-  build() {
-    if (this.pixels || this.bundleName === SelfRenewal.BUNDLE) {
-      Image(this.pixels ?? $r('app.media.app_icon')).width(46).height(46).borderRadius(12)
-    } else {
-      SymbolGlyph($r('sys.symbol.square_stack_3d_fill')).fontSize(28).fontColor(['#6788C6']).width(46).height(46)
-    }
-  }
-}
-
-@Component
-struct OptionStrip {
-  labels: string[] = [];
-  @Prop active: number = 0;
-  @Prop dark: boolean = false;
-  select: (index: number) => void = () => {};
-  build() {
-    Row({ space: 4 }) {
-      ForEach(this.labels, (label: string, index: number) => {
-        Button(label).labelStyle({ minFontSize: 10, maxFontSize: 14, maxLines: 1 })
-          .layoutWeight(1).height(36).padding(0).fontSize(14)
-          .backgroundColor(this.active === index ? Palette.forMode(this.dark).accentSoft : Color.Transparent)
-          .fontColor(this.active === index ? Palette.forMode(this.dark).accent : Palette.forMode(this.dark).textSecondary)
-          .animation({ duration: 150, curve: Curve.EaseOut })
-          .accessibilitySelected(this.active === index).onClick(() => this.select(index))
-      }, (label: string) => label)
-    }.width('100%').padding(4).backgroundColor(Palette.forMode(this.dark).surface).borderRadius(22)
-  }
-}
-
 @Entry
 @Component
 struct Index {
-  @State @Watch('resetScroll') private tab: number = 0;
+  @State private tab: number = 0;
+  @State private mounted: boolean[] = [true, false, false, false];
+  @State private stack: string[] = [];
+  @State private selected: string = '';
+  @State private search: string = '';
+  @State private accountLoaded: boolean = false;
+  @State private manualPort: boolean = false;
+  @State private scanning: boolean = false;
+  @State private checking: string = '';
+  @State private resolving: string = '';
+  @State private addTarget: string = '';
+  @State private loadedRevision: number = 0;
+  @State private addError: string = '';
+  @StorageProp('wirelessDebugRestoring') private restoring: boolean = false;
+  private scrolls: Scroller[] = [new Scroller(), new Scroller(), new Scroller(), new Scroller()];
+  private detailScroll: Scroller = new Scroller();
+  private subScroll: Scroller = new Scroller();
+  private generation: number = 0;
+  private titles: string[] = ['本地', '管理', '自动更新', '我的'];
+
+  private page(): string { return this.stack[this.stack.length - 1] || ''; }
+  private split(): boolean { return this.usableWidth() >= 840 && (this.tab === 1 || this.tab === 2); }
+  private pane(): boolean { return this.split() && (!this.page() || this.page() === '应用详情'); }
+  private listWidth(): number { return this.pane() ? Math.min(this.usableWidth() * 0.43, 510) : Math.min(this.usableWidth(), 680); }
+  private blocked(): boolean { return this.busy || this.scanning; }
+  private app(): HomeApp { return HomeModel.app(this.selected, this.records, this.sources); }
+  private open(page: string, bundle: string = ''): void {
+    this.generation++;
+    if (page === '应用详情') {
+      this.selected = bundle;
+      if (this.page() === page) {
+        this.detailScroll.scrollEdge(Edge.Top);
+        return;
+      }
+    }
+    if (page === '添加订阅') {
+      this.addTarget = bundle;
+      this.repo = ''; this.channel = bundle && this.app().source?.preview ? 1 : 0; this.addError = '';
+    }
+    if (page === '无线调试') this.manualPort = false;
+    this.stack = this.stack.concat([page]);
+  }
+  private back(): void {
+    if (!this.stack.length) return;
+    this.generation++;
+    if (this.page() === '无线调试') {
+      this.manualPort = false;
+      AppStorage.setOrCreate<boolean>('deviceAddressEditing', false);
+    }
+    if (this.page() === '应用详情') this.selected = '';
+    this.stack = this.stack.slice(0, -1);
+  }
+  onBackPress(): boolean {
+    if (!this.stack.length) return false;
+    this.back();
+    return true;
+  }
+  private toast(message: string): void {
+    if (!message || !this.visible) return;
+    try { this.getUIContext().getPromptAction().showToast({ message: message, duration: 2400 }); }
+    catch (_) { /* The window may have closed while an action was running. */ }
+  }
+  private issue(): string {
+    if (!this.accountLoaded) return '';
+    return HomeModel.issue(!!this.accountLabel, this.reauth, this.identityStatus, this.linked,
+      this.restoring || this.connecting, this.selfStatus, this.records);
+  }
+  private issueText(): string {
+    switch (this.issue()) {
+      case '账号': return this.reauth ? '请重新登录华为账号' : '登录华为账号以准备签名';
+      case '无线调试': return '连接本机无线调试';
+      case '签名身份': return '签名身份需要处理';
+      case '自身续签': return '安装器续签需要处理';
+      default: return (this.records.find((r: InstallationRecord) => HomeModel.problem(r))?.name || '应用') + ' · 续签待处理';
+    }
+  }
+  @State private connecting: boolean = false;
+  private retrySetup(): void {
+    this.action(async () => { InstallerSetup.reset(); await InstallerSetup.resume(this.context()); });
+  }
   @State private filter: number = 0;
-  @State private expanded: string = '';
   @State private retainAndRenew: boolean = false;
-  @State private advanced: boolean = false;
   @State private records: InstallationRecord[] = [];
   @State private accountLabel: string = '';
   @State private avatar: string = '';
   @State private port: string = '';
   @State private linked: boolean = false;
-  @State private notice: string = '';
   @State private busy: boolean = false;
   @State private mode: number = 0;
   @State private viewportWidth: number = 360;
@@ -101,14 +133,12 @@ struct Index {
   @StorageProp('installationHistoryRevision') @Watch('historyChanged') private historyRevision: number = 0;
   @StorageProp('wirelessLinkRevision') @Watch('connectionChanged') private connectionRevision: number = 0;
   private frame: InstallerWindow = new InstallerWindow();
-  private scroller: Scroller = new Scroller();
   private visible: boolean = false;
   private accountRead: number = 0;
   private historyRead: number = 0;
   private context(): common.UIAbilityContext { return this.getUIContext().getHostContext() as common.UIAbilityContext; }
   private palette(): Palette { return Palette.forMode(this.dark()); }
   private dark(): boolean { return this.mode === 2 || (this.mode === 0 && this.systemDark); }
-  private resetScroll(): void { this.scroller.scrollEdge(Edge.Top); }
   private bars(): void {
     try { this.applyBars(); } catch (_) { /* Window may already be detached. */ }
   }
@@ -126,7 +156,7 @@ struct Index {
     AppStorage.setOrCreate<number>('installerAppearance', this.mode);
     if (value !== undefined) {
       store.putSync('appearance', value);
-      store.flush().catch(() => { this.notice = '外观偏好未保存'; });
+      store.flush().catch(() => { this.toast('外观偏好未保存'); });
     }
     this.bars();
   }
@@ -142,7 +172,7 @@ struct Index {
     this.visible = true;
     this.foregroundCheck();
     this.frame.watch(this.getUIContext(), () => this.bars());
-    try { this.appearance(); this.retainAndRenew = InstallationHistory.defaultRetention(this.context()); } catch (_) { this.notice = '暂时无法读取外观偏好'; }
+    try { this.appearance(); this.retainAndRenew = InstallationHistory.defaultRetention(this.context()); } catch (_) { this.toast('暂时无法读取外观偏好'); }
     this.reload();
   }
   onPageHide(): void { this.frame.stop(); this.visible = false; AppStorage.setOrCreate<boolean>('deviceAddressEditing', false); }
@@ -151,18 +181,22 @@ struct Index {
     if (!this.visible) return;
     const revision = ++this.historyRead;
     InstallationHistory.list(this.context()).then((records: InstallationRecord[]) => {
-      if (this.visible && this.historyRead === revision) this.records = records.sort((a, b) => b.installedAt - a.installedAt);
-    }).catch(() => { if (this.historyRead === revision) this.notice = '暂时无法读取安装历史'; });
+      if (this.visible && this.historyRead === revision) {
+        this.records = records.sort((a, b) => b.installedAt - a.installedAt);
+        this.loadedRevision = this.historyRevision;
+      }
+    }).catch(() => { if (this.historyRead === revision) this.toast('暂时无法读取安装历史'); });
   }
   private async readAccount(): Promise<void> {
     const revision = ++this.accountRead;
     try {
       const account = await AccountService.current(this.context());
       if (this.visible && this.accountRead === revision) {
+        this.accountLoaded = true;
         this.accountLabel = account?.label || '';
         this.avatar = account?.avatarUrl || '';
       }
-    } catch (_) { if (this.accountRead === revision) this.notice = '暂时无法读取账号'; }
+    } catch (_) { if (this.accountRead === revision) this.toast('暂时无法读取账号'); }
   }
   private connectionChanged(): void {
     const restored = !this.linked && HdcDeviceBridge.deviceLinked();
@@ -173,15 +207,20 @@ struct Index {
     if (!this.visible) return;
     this.readUpdates(); this.readAccount(); this.historyChanged(); this.connectionChanged();
     new HdcDeviceBridge(this.context()).savedPort().then((port: number) => {
-      if (this.visible && !this.port && port) this.port = String(port);
+      if (this.visible && !this.manualPort) this.port = port ? String(port) : '';
     }).catch(() => {});
   }
   private async action(work: () => Promise<void>): Promise<void> {
-    if (this.busy) return;
-    this.busy = true; this.notice = '';
+    if (this.blocked()) { this.toast('请等待当前任务完成'); return; }
+    const generation = this.generation;
+    this.busy = true;
     try { await work(); } catch (error) {
       const message = String(error).replace(/^Error: /, '');
-      if (message !== '未选择安装文件') this.notice = message;
+      if (generation !== this.generation && this.resolving) return;
+      if (message !== '未选择安装文件' && message !== '已取消选择') {
+        if (this.page() === '添加订阅' && this.resolving) this.addError = message;
+        else this.toast(message);
+      }
     } finally { this.busy = false; this.reload(); }
   }
   private async choose(): Promise<void> {
@@ -242,7 +281,7 @@ struct Index {
           const bytes = new ArrayBuffer(size);
           if (fileIo.readSync(file.fd, bytes) !== size) throw new Error('私钥文件读取不完整');
           await SigningIdentityRecovery.importInitialKey(this.context(), new util.TextDecoder('utf-8', { fatal: true }).decodeToString(new Uint8Array(bytes)));
-          this.notice = '已导入原签名私钥';
+          this.toast('已导入原签名私钥');
         } finally { fileIo.closeSync(file); }
       } finally { RenewalService.release('key-import'); }
       InstallerSetup.reset(); InstallerSetup.resume(this.context());
@@ -251,7 +290,15 @@ struct Index {
   private connect(): void {
     this.action(async () => {
       AppStorage.setOrCreate<boolean>('deviceAddressEditing', false);
-      await InstallerSetup.connect(this.context(), this.port.trim());
+      this.connecting = true;
+      const generation = this.generation;
+      try {
+        await InstallerSetup.connect(this.context(), this.manualPort ? this.port.trim() : '');
+        if (generation === this.generation) this.manualPort = false;
+      } catch (error) {
+        if (generation === this.generation) this.manualPort = true;
+        throw error as Error;
+      } finally { this.connecting = false; }
       InstallerSetup.resume(this.context(), true);
     });
   }
@@ -265,8 +312,9 @@ struct Index {
         const preview = await LocalImport.pickPreview(context);
         try {
           const row = await SelfRenewal.prepare(context, preview.cachePath);
-          this.notice = row.lastError || '自身原包已核对';
-          AppStorage.setOrCreate<string>('selfStatus', this.notice);
+          const status = row.lastError || '自身原包已核对';
+          this.toast(status);
+          AppStorage.setOrCreate<string>('selfStatus', status);
         } finally { LocalImport.discardPreview(context, preview); }
       } finally { RenewalService.release('import-self'); }
     });
@@ -279,7 +327,7 @@ struct Index {
       const row = (await InstallationHistory.list(this.context())).find((item: InstallationRecord) => item.bundleName === bundle);
       if (!row) throw new Error('请先安装并保留原包');
       if (row.pendingJobId && !row.lastError) throw new Error('续签尚未完成，等待下次核对');
-      this.notice = row.lastError || '续签结果已核对';
+      this.toast(row.lastError || '续签结果已核对');
       if (bundle === SelfRenewal.BUNDLE) AppStorage.setOrCreate<string>('selfStatus', row.lastError || (row.autoRenew ? '自身续签已就绪' : '自动续签已关闭'));
     });
   }
@@ -316,7 +364,7 @@ struct Index {
         await RenewalService.waitForCurrent();
         if (InstallRequests.pending() || JobScheduler.runningJobIds().length) throw new Error('请先完成当前安装');
         await InstallationHistory.remove(context, row, true);
-        this.expanded = '';
+        if (this.page() === '应用详情' && this.selected === row.bundleName && !this.app().source) this.back();
         if (row.bundleName === SelfRenewal.BUNDLE) {
           AppStorage.setOrCreate<string>('selfStatus', '已移除，可在高级设置导入原包恢复');
         }
@@ -325,114 +373,34 @@ struct Index {
   }
   private openProject(): void {
     this.context().startAbility({ action: 'ohos.want.action.viewData', uri: 'https://github.com/houzijun3/hap-debug-installer' })
-      .catch((error: Error) => { this.notice = String(error); });
+      .catch((error: Error) => { this.toast(String(error)); });
   }
-  private remaining(row: InstallationRecord): string {
-    if (!row.expiresAt) return '到期时间待核实';
-    const days = Math.ceil((row.expiresAt - Date.now() / 1000) / 86400);
-    return days > 0 ? '剩余 ' + days + ' 天' : '授权已到期';
-  }
-  private filtered(): InstallationRecord[] {
-    return this.records.filter((row: InstallationRecord) => this.filter === 0 ||
-      (this.filter === 1 ? !!row.originalPath : row.autoRenew));
-  }
-  @Builder private heading(label: string) {
-    Text(label).fontSize(17).fontWeight(FontWeight.Medium).fontColor(this.palette().text).width('100%')
-  }
-  @Builder private note(label: string) {
-    Text(label).fontSize(13).lineHeight('20fp').fontColor(this.palette().textSecondary).width('100%')
-  }
-  @Builder private command(label: string, handler: () => void) {
-    Button(label).labelStyle({ maxLines: 1, minFontSize: 11, maxFontSize: 14 }).height(40).fontSize(14).fontColor(this.palette().accent).backgroundColor(this.palette().accentSoft)
-      .borderRadius(20).enabled(!this.busy).onClick(handler)
-  }
-  @Builder private expiry(row: InstallationRecord) {
-    Text(this.remaining(row)).fontSize(12).fontColor(!row.expiresAt ? this.palette().textSecondary :
-          row.expiresAt <= Date.now() / 1000 + 604800 ? this.palette().danger : this.palette().success).constraintSize({ maxWidth: this.narrow() ? '100%' : '38%' })
-  }
-  @Builder private item(row: InstallationRecord) {
-    Column({ space: 14 }) {
-      Row({ space: 12 }) {
-        HistoryIcon({ bundleName: row.bundleName, abilityName: row.mainAbility })
-        Column({ space: 5 }) {
-          Text(row.name || row.bundleName).fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.palette().text)
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text((row.versionName || String(row.versionCode)) + '  ·  ' + (row.pendingJobId ? '待核对' :
-            row.autoRenew ? (row.lastError ? '续签待处理' : '自动续签') : row.originalPath ? '已保留' : '仅记录'))
-            .fontSize(12).fontColor(this.palette().textSecondary)
-          if (this.narrow()) { this.expiry(row) }
-        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-        if (!this.narrow()) { this.expiry(row) }
-      }.width('100%').onClick(() => {
-        if (this.tab === 0) { this.filter = 0; this.tab = 1; }
-        this.expanded = this.expanded === row.bundleName ? '' : row.bundleName;
-      })
-      if (this.tab === 1 && this.expanded === row.bundleName) {
-        Divider().color(this.palette().border)
-        this.note(row.bundleName)
-        if (row.expiresAt) { this.note('授权到期日  ' + new Date(row.expiresAt * 1000).toLocaleDateString()) }
-        if (row.lastError) { Text(row.lastError).fontSize(13).fontColor(this.palette().danger).width('100%') }
-        if (row.originalPath) {
-          Row() {
-            Text('到期前 7 天自动续签').fontSize(15).fontColor(this.palette().text).layoutWeight(1)
-            Toggle({ type: ToggleType.Switch, isOn: row.autoRenew }).selectedColor(this.palette().accent)
-              .enabled(!this.busy && !row.pendingJobId).onChange((enabled: boolean) => { this.toggle(row, enabled); })
-          }.width('100%')
-          Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(10), cross: LengthMetrics.vp(8) } }) {
-            this.command('立即续签', () => { this.renew(row.bundleName); })
-            if (row.bundleName !== SelfRenewal.BUNDLE && !row.pendingJobId) {
-              this.command('删除原包', () => { this.removeOriginal(row); })
-            }
-          }.width('100%')
-        } else { this.note('可在“我的”开启默认保存安装包并自动续签，下次安装时生效。') }
-        ForEach(row.events.slice().reverse(), (event: InstallationEvent) => {
-          this.note((event.renewal ? '续签  ' : '安装  ') + event.versionName + '  ·  ' + new Date(event.at).toLocaleString())
-        }, (event: InstallationEvent) => String(event.at))
-        Button(row.originalPath ? '删除记录和安装包' : '删除记录').width('100%').height(40).fontSize(14)
-          .backgroundColor(Color.Transparent).fontColor(this.palette().danger).enabled(!this.busy)
-          .onClick(() => this.removeRecord(row))
-      }
-    }.width('100%').padding(16).borderRadius(20).backgroundColor(this.palette().surface)
-  }
-  @Builder private localPanel() {
-    Column({ space: 14 }) {
-      SymbolGlyph($r('sys.symbol.folder_fill')).fontSize(54).fontColor([this.palette().accent]).margin({ top: 10 })
-      Text('安装本地应用').fontSize(21).fontWeight(FontWeight.Bold).fontColor(this.palette().text)
-      Text('支持 HAP 和 APP 格式').fontSize(14).fontColor(this.palette().textSecondary)
-      Button('选择安装包').width('100%').height(46).fontSize(16).fontColor(this.palette().onAccent)
-        .backgroundColor(this.palette().accent).enabled(!this.busy).margin({ top: 10 }).onClick(() => { this.choose(); })
-    }.padding(22).width('100%').borderRadius(24).backgroundColor(this.palette().surface)
-    Row({ space: 10 }) {
-      SymbolGlyph($r('sys.symbol.person_fill')).fontSize(18).fontColor([this.palette().accent])
-      Text(this.reauth ? '请重新登录' : this.accountLabel || '尚未登录').fontColor(this.palette().textBody)
-        .fontSize(14).layoutWeight(1).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-      Text(this.linked ? '本机已连接' : '本机未连接').fontSize(13).fontColor(this.linked ? this.palette().success : this.palette().textSecondary)
-    }.width('100%').padding(16).borderRadius(18).backgroundColor(this.palette().surface).onClick(() => { this.tab = 3; })
-    Row() {
-      Text('最近安装').fontSize(18).fontWeight(FontWeight.Medium).layoutWeight(1).fontColor(this.palette().text)
-      Text('全部记录').fontSize(14).fontColor(this.palette().accent).onClick(() => { this.filter = 0; this.tab = 1; })
-    }.width('100%').padding({ top: 12, left: 4, right: 4 })
-    if (!this.records.length) {
-      this.note('安装完成后，记录会显示在这里。也可以在文件管理中打开 HAP。')
-    } else {
-      ForEach(this.records.slice(0, 3), (row: InstallationRecord) => { this.item(row) },
-        (row: InstallationRecord) => row.bundleName + ':' + this.historyRevision)
+  private async scan(bundle: string = ''): Promise<void> {
+    if (this.blocked()) return;
+    this.scanning = true;
+    try {
+      await RenewalService.updates(() => UpdateFlow.scan(this.context(), true, false, bundle,
+        (current: string) => { this.checking = current; }));
+      this.toast('检查完成');
+    } catch (error) {
+      this.toast(String(error).replace(/^Error: /, ''));
+    } finally {
+      this.checking = ''; this.scanning = false; this.reload();
     }
   }
-  @Builder private managementPanel() {
-    OptionStrip({ labels: ['全部', '已保留', '自动续签'], active: this.filter, dark: this.dark(),
-      select: (index: number) => { this.filter = index; } })
-    if (!this.filtered().length) {
-      Column({ space: 14 }) {
-        SymbolGlyph($r('sys.symbol.square_stack_3d')).fontSize(44).fontColor([this.palette().textTertiary])
-        Text(this.filter === 0 ? '暂无安装记录' : '暂无符合条件的应用').fontSize(16).fontColor(this.palette().textBody)
-        this.command('选择安装包', () => { this.choose(); })
-      }.width('100%').padding(32).borderRadius(22).backgroundColor(this.palette().surface)
-    } else {
-      ForEach(this.filtered(), (row: InstallationRecord) => { this.item(row) },
-        (row: InstallationRecord) => row.bundleName + ':' + this.historyRevision)
-    }
-    this.note('打开应用或退出安装页时，会检查未来 7 天内到期的授权。请在到期前连接本机，安装器自身最后续签。')
+  private shortcut(row: Source): void {
+    if (row.paused || HomeModel.shortcut(row) === '立即更新') this.resolveUpdate(row);
+    else this.scan(row.bundle);
+  }
+  private pause(row: Source): void {
+    this.action(async () => {
+      const db = new Updates(this.context());
+      const current = db.find(row.bundle);
+      if (!current || current.revision !== row.revision) throw new Error('订阅已变化，请重试');
+      current.paused = true;
+      current.status = '';
+      db.save(current);
+    });
   }
   @StorageProp('updateRevision') @Watch('readUpdates') private updateRevision: number = 0;
   @StorageProp('entryForeground') @Watch('foregroundCheck') private foreground: number = 0;
@@ -450,7 +418,7 @@ struct Index {
     if (this.visible && !this.busy) this.checkSelf(false).catch(() => {});
   }
   private async checkSelf(manual: boolean): Promise<void> {
-    if (this.selfChecking) return;
+    if (this.selfChecking) { if (manual) this.toast('正在检查更新'); return; }
     this.selfChecking = true;
     try {
       const db = new Updates(this.context());
@@ -467,7 +435,7 @@ struct Index {
       }
       const tag = item.source.tag;
       if (!Policy.higher(tag, LocalBundles.selfVersionName())) {
-        if (manual) this.notice = '安装器已是最新版本';
+        if (manual) this.toast('安装器已是最新版本');
         return;
       }
       if (!this.visible || (!manual && this.busy) || !Policy.remind(tag, LocalBundles.selfVersionName(), db.get('ignored'), manual)) return;
@@ -500,20 +468,28 @@ struct Index {
     }
   }
   private resolveUpdate(row?: Source, changeChannel: boolean = false): void {
+    if (this.blocked()) return;
+    const generation = this.generation;
+    const expected = row?.bundle || this.addTarget;
+    const active = (): boolean => this.visible && generation === this.generation;
+    this.resolving = expected || 'new';
+    this.addError = '';
     this.action(async () => {
       const context = this.context();
       const db = new Updates(context);
       const repo = row?.repo || Policy.repo(this.repo);
       const preview = row ? (changeChannel ? !row.preview : row.preview) : this.channel === 1;
       const ui = this.getUIContext();
-      this.notice = '正在获取发布信息和安装包…';
       const item = await UpdateFlow.github(db, repo, preview, row?.pattern || '', ui);
-      const job = await UpdateFlow.inspect(context, item, row?.bundle);
+      if (!active()) return;
+      const job = await UpdateFlow.inspect(context, item, expected);
       let staged = false;
       try {
+        if (!active()) return;
         const source = item.source;
         if (source.bundle === SELF_BUNDLE) throw new Error('请在「我的」中检查安装器更新');
         const previous = db.find(source.bundle);
+        if (row && row.revision !== previous?.revision) throw new Error('订阅已变化，请重试');
         if (previous?.queryRetryAt) {
           previous.queryRetryAt = 0;
           db.save(previous);
@@ -523,166 +499,421 @@ struct Index {
         const reason = previous ? Policy.changes(previous, source) : '';
         item.warning = [reason, item.warning].filter((s: string) => !!s).join('\n');
         if (!row || row.paused || changeChannel || reason || row.pattern !== source.pattern) {
-          if (!await UpdateFlow.trust(ui, item)) { this.notice = ''; return; }
+          if (!await UpdateFlow.trust(ui, item) || !active()) return;
           item.subscribe = true;
         }
         if (!item.digest && item.version && job.versionCode > item.version && item.subscribe) source.paused = true;
         if (item.version && (!row || changeChannel || job.versionCode <= item.version)) {
           if (item.subscribe) UpdateFlow.bind(db, item);
-          this.notice = source.paused ? (source.status || '订阅已暂停，请手动确认无摘要版本') : item.subscribe ? '已启用自动更新' : '未发现更高的内部版本';
+          if (!row && this.page() === '添加订阅') this.back();
+          this.toast(source.paused ? (source.status || '订阅已暂停，请手动确认无摘要版本') : item.subscribe ? '已启用自动更新' : '未发现更高的内部版本');
           return;
         }
-        this.notice = '';
+        if (!row && this.page() === '添加订阅') this.back();
         staged = true;
         await this.showUpdate(item);
       } finally { if (!staged) LocalImport.discardPreview(context, job); }
-    });
+    }).finally(() => { this.resolving = ''; });
   }
   private removeSource(row: Source): void {
     this.action(async () => {
       const result = await this.getUIContext().getPromptAction().showDialog({
         title: '移除订阅？', message: row.title + ' 将停止自动更新。已安装应用、数据和续签记录会保留。',
         buttons: [{ text: '取消', color: this.palette().textSecondary }, { text: '移除', color: this.palette().danger }] });
-      if (result.index === 1) new Updates(this.context()).save(row, true);
+      if (result.index === 1) {
+        new Updates(this.context()).save(row, true);
+        if (this.page() === '应用详情' && this.selected === row.bundle && !this.app().record) this.back();
+      }
     });
   }
-  @Builder private updatesPanel() {
+  @Styles private group() {
+    .width('100%').borderRadius(22).backgroundColor(this.palette().surface).clip(true)
+  }
+  @Builder private section(title: string) {
+    Text(title).fontSize(14).fontWeight(FontWeight.Medium).fontColor(this.palette().textSecondary)
+      .width('100%').padding({ top: 8, left: 12, right: 12 })
+  }
+  @Builder private note(text: string) {
+    Text(text).fontSize(14).fontColor(this.palette().textSecondary).width('100%')
+      .padding({ left: 12, right: 12 })
+  }
+  @Builder private line() {
+    Divider().color(this.palette().border).padding({ left: 16, right: 16 })
+  }
+  @Builder private arrow() {
+    SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([this.palette().textTertiary])
+  }
+  @Builder private menu(title: string, value: string, action: () => void, icon?: Resource) {
+    Row({ space: 10 }) {
+      if (icon) { SymbolGlyph(icon).fontSize(21).fontColor([this.palette().accent]).width(24) }
+      Text(title).fontSize(16).fontColor(this.palette().text).layoutWeight(1)
+      if (value) {
+        Text(value).fontSize(14).fontColor(this.palette().textSecondary)
+          .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: '46%' })
+      }
+      this.arrow()
+    }.width('100%').constraintSize({ minHeight: 56 }).padding({ left: 16, right: 16, top: 12, bottom: 12 })
+      .onClick(action)
+  }
+  @Builder private info(title: string, value: string) {
+    Row({ space: 14 }) {
+      Text(title).fontSize(15).fontColor(this.palette().textBody).constraintSize({ maxWidth: '42%' })
+      Text(value).fontSize(15).textAlign(TextAlign.End).fontColor(this.palette().text).layoutWeight(1)
+        .wordBreak(WordBreak.BREAK_ALL).copyOption(CopyOptions.LocalDevice)
+    }.width('100%').padding(16)
+  }
+  @Builder private setting(label: string, on: boolean, change: (value: boolean) => void, disabled: boolean = false) {
+    Row({ space: 12 }) {
+      Text(label).fontSize(16).fontColor(this.palette().text).layoutWeight(1)
+      Toggle({ type: ToggleType.Switch, isOn: on }).selectedColor(this.palette().accent)
+        .enabled(!disabled && !this.busy).onChange(change)
+    }.width('100%').constraintSize({ minHeight: 58 }).padding({ left: 16, right: 12, top: 10, bottom: 10 })
+  }
+  @Builder private command(label: string, action: () => void, danger: boolean = false) {
+    Button(label, { type: ButtonType.Normal }).fontSize(16).width('100%').height(52)
+      .fontColor(danger ? this.palette().danger : this.palette().accent)
+      .backgroundColor(this.palette().surface).borderRadius(18).enabled(!this.blocked()).onClick(action)
+  }
+  @Builder private primary(label: string, action: () => void) {
+    Button(label).fontSize(16).fontWeight(FontWeight.Medium).width('100%').height(48)
+      .backgroundColor(this.palette().accent).fontColor(this.palette().onAccent).enabled(!this.blocked()).onClick(action)
+  }
+  @Builder private empty(label: string, icon: Resource) {
+    Column({ space: 14 }) {
+      SymbolGlyph(icon).fontSize(46).fontColor([this.palette().textTertiary])
+      Text(label).fontSize(16).fontColor(this.palette().textSecondary).textAlign(TextAlign.Center)
+    }.width('100%').padding(36)
+  }
+  @Builder private localPanel() {
     Column({ space: 12 }) {
-      this.heading('添加 GitHub 仓库')
-      TextInput({ text: this.repo, placeholder: '仓库网址或 owner/repo' }).maxLength(240)
-        .fontColor(this.palette().text).onChange((s: string) => { this.repo = s; })
-      OptionStrip({ labels: ['仅正式版', '包含预发布版'], active: this.channel, dark: this.dark(),
-        select: (i: number) => { this.channel = i; } })
-      this.note('自动签名更新风险较高。请仅添加信任的仓库。添加同一应用的新仓库可更换来源。')
-      Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
-        this.command('添加仓库', () => { this.resolveUpdate(); })
-        this.command('全部检查', () => {
+      Stack() {
+        SymbolGlyph($r('sys.symbol.folder_fill')).fontSize(46).fontColor([this.palette().accent])
+      }.width(84).height(84).borderRadius(42).backgroundColor(this.palette().surface).margin({ top: 6, bottom: 4 })
+      this.primary('选择安装包', () => { this.choose(); })
+      Text('支持 HAP 和 APP 格式').fontSize(13).fontColor(this.palette().textSecondary)
+    }.width('100%').padding(22).borderRadius(26)
+      .linearGradient({ angle: 155, colors: [[this.palette().accentSoft, 0], [this.palette().surface, 1]] })
+    if (this.issue()) {
+      Row({ space: 12 }) {
+        SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill')).fontSize(21).fontColor([this.palette().star])
+        Text(this.issueText()).layoutWeight(1).fontSize(15).fontColor(this.palette().text)
+        this.arrow()
+      }.group().padding(16).onClick(() => {
+        const target = this.issue();
+        if (target) this.open(target, target === '应用详情' ?
+          this.records.find((r: InstallationRecord) => HomeModel.problem(r))?.bundleName || '' : '');
+      })
+    }
+    if (this.records.length) {
+      Row() {
+        Text('最近安装').fontSize(18).fontWeight(FontWeight.Medium).layoutWeight(1).fontColor(this.palette().text)
+        Text('全部记录').fontSize(14).fontColor(this.palette().accent).padding(8)
+          .onClick(() => { this.filter = 0; this.search = ''; this.onTabChanged(1); this.scrolls[1].scrollEdge(Edge.Top); })
+      }.width('100%').padding({ top: 8, left: 8 })
+      RecordList({ rows: this.records.slice(0, 3), dark: this.dark(), compact: this.listWidth() < 360,
+        show: (bundle: string) => this.open('应用详情', bundle) })
+    }
+  }
+  private filtered(): InstallationRecord[] { return HomeModel.records(this.records, this.search, this.filter); }
+  @Builder private managementPanel() {
+    Search({ value: this.search, placeholder: '搜索应用名称或包名' }).height(46)
+      .fontColor(this.palette().text).backgroundColor(this.palette().surface)
+      .onChange((value: string) => { this.search = value; })
+    OptionStrip({ labels: ['全部', '已保留', '自动续签'], active: this.filter, dark: this.dark(),
+      select: (index: number) => { this.filter = index; } })
+    if (this.filtered().length) {
+      RecordList({ rows: this.filtered(), dark: this.dark(), compact: this.listWidth() < 360,
+        selected: this.selected, show: (bundle: string) => this.open('应用详情', bundle) })
+    } else {
+      this.empty(this.records.length ? '没有符合条件的应用' : '暂无安装记录', $r('sys.symbol.square_stack_3d'))
+    }
+  }
+  @Builder private updatesPanel() {
+    if (this.sources.length) {
+      SubscriptionList({ rows: this.sources, selected: this.selected, dark: this.dark(), blocked: this.blocked(),
+        checking: this.checking || this.resolving, show: (bundle: string) => this.open('应用详情', bundle),
+        run: (row: Source) => this.shortcut(row) })
+    } else {
+      this.empty('点右上角的 ＋ 添加订阅', $r('sys.symbol.arrow_clockwise'))
+    }
+  }
+  @Builder private addPanel() {
+    if (this.addTarget) { this.note(this.app().name + ' · ' + this.addTarget) }
+    this.section('GitHub 仓库')
+    TextInput({ text: this.repo, placeholder: '仓库网址或 owner/repo' }).maxLength(240)
+      .height(52).fontColor(this.palette().text).backgroundColor(this.palette().surface).enabled(!this.resolving)
+      .onChange((input: string) => { this.repo = input; this.addError = ''; })
+    this.section('更新通道')
+    OptionStrip({ labels: ['仅正式版', '包含预发布版'], active: this.channel, dark: this.dark(),
+      select: (index: number) => { if (!this.resolving) this.channel = index; } })
+    this.note('自动更新风险较高，请仅添加你信任的仓库。')
+    if (this.addError) {
+      Text(this.addError).fontSize(14).fontColor(this.palette().danger).width('100%').padding(12)
+    }
+    this.primary(this.resolving ? '正在读取安装包…' : this.addError ? '重试' : '预览应用', () => this.resolveUpdate())
+  }
+  @Builder private events(row: InstallationRecord) {
+    Column() {
+      ForEach(row.events.slice().reverse(), (event: InstallationEvent, index: number) => {
+        if (index) { this.line() }
+        this.info((event.renewal ? '续签  ' : '安装  ') + event.versionName, new Date(event.at).toLocaleString())
+      }, (event: InstallationEvent, index: number) => String(event.at) + ':' + index)
+    }.group()
+  }
+  @Builder private renewal(row: InstallationRecord) {
+    this.section('安装与续签')
+    Column() {
+      this.info('安装时间', new Date(row.installedAt).toLocaleString())
+      this.line()
+      this.info('授权到期', row.expiresAt ? new Date(row.expiresAt * 1000).toLocaleDateString() +
+        ' · ' + HomeModel.remaining(row) : '待核对')
+      this.line()
+      this.info('原始安装包', row.originalPath ? '已保留' : '未保留')
+      if (row.originalPath) {
+        this.line()
+        this.setting('到期前 7 天自动续签', row.autoRenew, (on: boolean) => { this.toggle(row, on); },
+          !!row.pendingJobId || this.scanning)
+        this.line()
+        this.command(row.pendingJobId ? '核对续签结果' : '立即续签', () => { this.renew(row.bundleName); })
+      }
+    }.group()
+    if (row.lastError || row.pendingJobId) { this.note(row.lastError || '等待核对上次续签') }
+  }
+  @Builder private subscription(row: Source) {
+    Column() {
+      this.menu('更新来源', row.repo, () => this.open('添加订阅', row.bundle))
+      this.line()
+      this.menu('更新通道', row.preview ? '包含预发布版' : '仅正式版', () => this.resolveUpdate(row, true))
+      this.line()
+      this.info('最新版本', row.latest || row.tag || '待检查')
+      this.line()
+      this.info('上次检查', row.checked ? new Date(row.checked).toLocaleString() : '尚未检查')
+      this.line()
+      this.info('状态', this.checking === row.bundle ? '正在检查…' : this.resolving === row.bundle ?
+        '正在读取安装包…' : HomeModel.status(row))
+      if (row.queryRetryAt && (row.status || row.paused)) {
+        this.line()
+        this.info('订阅状态', row.status || '已暂停')
+      }
+      if (row.tag) {
+        this.line()
+        this.menu('查看 Release', row.tag, () => {
           this.action(async () => {
-            this.notice = '检查中…';
-            await RenewalService.updates(() => UpdateFlow.scan(this.context(), true));
-            this.notice = '检查完成';
+            await this.context().startAbility({ action: 'ohos.want.action.viewData',
+              uri: 'https://github.com/' + row.repo + '/releases/tag/' + encodeURIComponent(row.tag) });
           });
         })
       }
-    }.width('100%').padding(18).alignItems(HorizontalAlign.Start).borderRadius(22).backgroundColor(this.palette().surface)
-    ForEach(this.sources, (row: Source) => {
-      Column({ space: 10 }) {
-        Row({ space: 12 }) {
-          HistoryIcon({ bundleName: row.bundle })
-          Column({ space: 4 }) {
-            this.heading(row.title)
-            this.note(row.repo + (row.preview ? ' · 包含预发布版' : ' · 仅正式版'))
-          }.layoutWeight(1)
-        }.width('100%')
-        this.note(row.bundle + '\n当前 ' + row.current + '   ·   最新 ' + row.latest)
-        Text((row.paused ? '已暂停  ' : '') + row.status).fontSize(14).fontColor(this.palette().accent)
-        if (row.queryRetryAt) { this.note('暂时无法获取应用信息') }
-        this.note(row.checked ? '上次检查 ' + new Date(row.checked).toLocaleString() : '等待检查')
-        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(8), cross: LengthMetrics.vp(8) } }) {
-          this.command(row.status === '等待权限确认' ? '查看权限' : row.paused ? '重新确认' : '立即更新', () => { this.resolveUpdate(row); })
-          if (!row.paused) {
-            this.command('暂停', () => {
-              row.paused = true; row.status = ''; new Updates(this.context()).save(row);
-            })
-          }
-          this.command(row.preview ? '改为仅正式版' : '包含预发布版', () => { this.resolveUpdate(row, true); })
-          this.command('查看 Release', () => {
-            this.action(async () => {
-              await this.context().startAbility({ action: 'ohos.want.action.viewData',
-                uri: 'https://github.com/' + row.repo + '/releases/tag/' + encodeURIComponent(row.tag) });
-            });
-          })
-          this.command('移除订阅', () => { this.removeSource(row); })
+      if (row.paused || row.status === '有可用更新' || row.status === '等待 Wi-Fi') {
+        this.line()
+        this.command(row.paused ? HomeModel.shortcut(row) : '立即更新', () => this.resolveUpdate(row))
+      }
+      if (!row.paused) {
+        this.line()
+        this.command('检查更新', () => { this.scan(row.bundle); })
+        this.line()
+        this.command('暂停自动更新', () => this.pause(row))
+      }
+    }.group()
+  }
+  @Builder private detail(app: HomeApp) {
+    Column({ space: 8 }) {
+      HistoryIcon({ bundleName: app.bundle, abilityName: app.record?.mainAbility || '' })
+      Text(app.name).fontSize(21).fontWeight(FontWeight.Bold).fontColor(this.palette().text).textAlign(TextAlign.Center)
+      Text(app.version).fontSize(15).fontColor(this.palette().textBody)
+      Text(app.bundle).fontSize(13).fontColor(this.palette().textSecondary).copyOption(CopyOptions.LocalDevice)
+        .wordBreak(WordBreak.BREAK_ALL).textAlign(TextAlign.Center)
+    }.padding(12).width('100%')
+    if (app.record) { this.renewal(app.record) }
+    this.section('自动更新')
+    if (app.bundle === SELF_BUNDLE) {
+      Column() {
+        this.menu('检查更新', '官方正式版', () => { this.action(() => this.checkSelf(true)); })
+      }.group()
+    } else if (app.source) {
+      this.subscription(app.source)
+    } else {
+      this.command('添加订阅', () => this.open('添加订阅', app.bundle))
+    }
+    if (app.record && app.record.events.length) {
+      if (app.record.events.length > 3) {
+        Column() {
+          this.menu('安装与续签历史', String(app.record.events.length) + ' 条', () => this.open('安装与续签历史'))
+        }.group()
+      } else {
+        this.section('安装与续签历史')
+        this.events(app.record)
+      }
+    }
+    this.section('管理')
+    Column() {
+      if (app.source) { this.command('移除订阅', () => { if (app.source) this.removeSource(app.source); }, true) }
+      if (app.record) {
+        if (app.source) { this.line() }
+        if (app.record.originalPath && !app.record.pendingJobId && app.bundle !== SELF_BUNDLE) {
+          this.command('删除原包', () => { if (app.record) this.removeOriginal(app.record); }, true)
+          this.line()
         }
-      }.width('100%').padding(18).alignItems(HorizontalAlign.Start).borderRadius(22).backgroundColor(this.palette().surface)
-    }, (row: Source) => row.revision)
-    Row({ space: 12 }) {
-      Text('允许移动网络自动下载').fontSize(15).fontColor(this.palette().text).layoutWeight(1)
-      Toggle({ type: ToggleType.Switch, isOn: this.mobile }).onChange((on: boolean) => {
-        new Updates(this.context()).set('mobile', on ? 'yes' : ''); this.mobile = on;
-      })
-    }.width('100%').padding(16).borderRadius(18).backgroundColor(this.palette().surface)
-    this.note('每 6 小时申请一次检查，实际时间由系统安排。请保持账号和无线调试可用。')
+        this.command(app.record.originalPath ? '删除记录和安装包' : '删除记录',
+          () => { if (app.record) this.removeRecord(app.record); }, true)
+      }
+    }.group()
+  }
+  @Builder private selectedPanel(history: boolean) {
+    ForEach([this.app()], (app: HomeApp) => {
+      if (history && app.record) { this.events(app.record) }
+      else if (app.record || app.source) { this.detail(app) }
+      else { this.empty('记录已移除', $r('sys.symbol.square_stack_3d')) }
+    }, (app: HomeApp) => app.bundle + ':' + this.loadedRevision + ':' + (app.source?.revision || ''))
+  }
+  @Builder private accountHeader() {
+    Row({ space: 14 }) {
+      if (this.avatar.startsWith('https://')) {
+        Image(this.avatar).alt($r('app.media.app_icon')).width(54).height(54).borderRadius(27)
+      } else {
+        SymbolGlyph($r('sys.symbol.person_fill')).fontSize(28).fontColor([this.palette().accent])
+          .width(54).height(54).backgroundColor(this.palette().accentSoft).borderRadius(27)
+      }
+      Column({ space: 5 }) {
+        Text(this.accountLabel || '登录华为账号').fontSize(20).fontWeight(FontWeight.Bold).fontColor(this.palette().text)
+          .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        Text(this.reauth ? '登录已失效' : '华为开发者账号').fontSize(14)
+          .fontColor(this.reauth ? this.palette().danger : this.palette().textSecondary)
+      }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+      if (this.page() !== '账号') { this.arrow() }
+    }.group().padding(18).onClick(() => { if (this.page() !== '账号') this.open('账号'); })
+  }
+  private connectionLabel(): string {
+    return this.linked ? '已连接' : this.restoring || this.connecting ? '正在连接' : '未连接';
   }
   @Builder private minePanel() {
-    Column({ space: 16 }) {
-      Row({ space: 14 }) {
-        if (this.avatar.startsWith('https://')) {
-          Image(this.avatar).alt($r('app.media.app_icon')).width(52).height(52).borderRadius(26)
-        } else {
-          SymbolGlyph($r('sys.symbol.person_fill')).fontSize(28).fontColor([this.palette().accent])
-            .width(52).height(52).backgroundColor(this.palette().accentSoft).borderRadius(26)
-        }
-        Column({ space: 6 }) {
-          Text(this.accountLabel || '未登录').fontSize(20).fontWeight(FontWeight.Bold).fontColor(this.palette().text)
-            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          this.note(this.reauth ? '授权已过期，请重新登录' : '华为开发者账号')
-        }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-      }.width('100%')
+    this.accountHeader()
+    this.section('设备与签名')
+    Column() {
+      this.menu('无线调试', this.connectionLabel(), () => this.open('无线调试'), $r('sys.symbol.wifi'))
+      this.line()
+      this.menu('签名身份', this.identityStatus.startsWith('证书有效至') ? '已就绪' : this.identityStatus,
+        () => this.open('签名身份'), $r('sys.symbol.lock_fill'))
+      this.line()
+      this.menu('自身续签', this.selfStatus === '自身续签已就绪' ? '已就绪' : this.selfStatus,
+        () => this.open('自身续签'), $r('sys.symbol.arrow_clockwise'))
+    }.group()
+    this.section('安装与更新')
+    Column() {
+      this.setting('默认保存安装包并自动续签', this.retainAndRenew, (on: boolean) => {
+        this.action(async () => {
+          await InstallationHistory.setDefaultRetention(this.context(), on);
+          this.retainAndRenew = on;
+        });
+      }, this.scanning)
+      this.line()
+      this.setting('允许移动网络自动下载', this.mobile, (on: boolean) => {
+        new Updates(this.context()).set('mobile', on ? 'yes' : '');
+        this.mobile = on;
+      })
+    }.group()
+    this.section('通用')
+    Column() {
+      this.menu('外观', ['跟随系统', '浅色', '深色'][this.mode], () => this.open('外观'))
+      this.line()
+      this.menu('高级设置', '', () => this.open('高级设置'))
+      this.line()
+      this.menu('重新体验引导', '', () => {
+        this.action(async () => {
+          await this.getUIContext().getRouter().pushUrl({ url: 'pages/Welcome', params: { replay: true } });
+        });
+      })
+    }.group()
+    this.section('关于')
+    Column() {
+      this.menu('检查更新', LocalBundles.selfVersionName(), () => { this.action(() => this.checkSelf(true)); })
+      this.line()
+      this.menu('开源致谢', '', () => this.open('开源致谢'))
+      this.line()
+      this.menu('项目源码与反馈', 'GitHub', () => this.openProject())
+    }.group()
+  }
+  @Builder private credits() {
+    this.section('HAP调测安装器')
+    this.note('主体采用 AGPL-3.0-only，独立应用调用公开接口享有豁免。SDK 和示例采用 MIT。')
+    this.section('开源项目')
+    Column() {
+      this.info('QSStore', 'tonghongxiang 和 QuietStart contributors · MIT')
+      this.line()
+      this.info('Muka Rust HDC', 'Attect 和 Qingqi contributors · MIT')
+      this.line()
+      this.info('hapsigner-rs', 'richerfu · MIT')
+      this.line()
+      this.info('归档组件', 'libarchive、bzip2、XZ Utils')
+      this.line()
+      this.info('num-bigint-dig', 'MIT / Apache-2.0')
+      this.line()
+      this.menu('完整许可与致谢', 'GitHub', () => {
+        this.action(async () => {
+          await this.context().startAbility({ action: 'ohos.want.action.viewData',
+            uri: 'https://github.com/' + SELF_REPO + '/blob/main/THIRD_PARTY_NOTICES.md' });
+        });
+      })
+    }.group()
+  }
+  @Builder private settingsPanel() {
+    if (this.page() === '账号') {
+      this.accountHeader()
       if (!this.accountLabel || this.reauth) {
-        Button(this.accountLabel ? '重新登录' : '登录开发者账号').width('100%').height(44).fontSize(16)
-          .backgroundColor(this.palette().accent).fontColor(this.palette().onAccent).enabled(!this.busy).onClick(() => this.login())
+        this.primary(this.reauth ? '重新登录' : '登录开发者账号', () => this.login())
       }
-      if (this.accountLabel) {
-        Divider().color(this.palette().border)
-        this.note('签名身份  ·  ' + this.identityStatus)
-        this.note('自身续签  ·  ' + this.selfStatus)
-        Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(10), cross: LengthMetrics.vp(8) } }) {
-          this.command('重新检查', () => { this.action(async () => { InstallerSetup.reset(); await InstallerSetup.resume(this.context()); }); })
-          this.command('退出登录', () => { this.logout(); })
-        }.width('100%')
-      }
-    }.width('100%').padding(18).borderRadius(22).backgroundColor(this.palette().surface)
-    Column({ space: 14 }) {
-      this.heading(this.linked ? '无线调试 · 本机已连接' : '无线调试 · 未连接')
-      this.note('在本机开发者选项中开启无线调试。首次连接请按系统提示授权，之后自动恢复。')
-      Flex({ direction: this.narrow() ? FlexDirection.Column : FlexDirection.Row, space: { main: LengthMetrics.vp(10) } }) {
-        TextInput({ text: this.port, placeholder: '本机端口' }).type(InputType.Number).maxLength(5).height(42)
-          .fontColor(this.palette().text).backgroundColor(this.palette().fill).width(this.narrow() ? '100%' : '52%')
+      if (this.accountLabel) { this.command('退出登录', () => this.logout(), true) }
+    } else if (this.page() === '无线调试') {
+      Column() {
+        this.info('本机', this.connectionLabel())
+        if (!this.manualPort && this.port) { this.line()
+          this.info('已保存端口', this.port) }
+      }.group()
+      this.note('在开发者选项中开启无线调试，首次连接时按系统提示授权。')
+      if (this.manualPort) {
+        TextInput({ text: this.port, placeholder: '无线调试端口' }).type(InputType.Number).maxLength(5).height(48)
+          .fontColor(this.palette().text).backgroundColor(this.palette().surface)
           .onChange((value: string) => { this.port = value; })
           .onFocus(() => { AppStorage.setOrCreate<boolean>('deviceAddressEditing', true); })
           .onBlur(() => { AppStorage.setOrCreate<boolean>('deviceAddressEditing', false); })
-        this.command(this.linked ? '重新连接' : '连接本机', () => { this.connect(); })
-      }.width('100%')
-    }.padding(18).width('100%').borderRadius(22).backgroundColor(this.palette().surface)
-    Row({ space: 10 }) {
-      Text('是否默认保存安装包并自动续签').fontSize(16).fontColor(this.palette().text).layoutWeight(1)
-      Toggle({ type: ToggleType.Switch, isOn: this.retainAndRenew }).selectedColor(this.palette().accent)
-        .enabled(!this.busy).onChange((enabled: boolean) => {
-          this.action(async () => {
-            await InstallationHistory.setDefaultRetention(this.context(), enabled);
-            this.retainAndRenew = enabled;
-          });
-        })
-    }.padding(18).width('100%').borderRadius(22).backgroundColor(this.palette().surface)
-    this.heading('外观')
-    OptionStrip({ labels: ['跟随系统', '浅色', '深色'], active: this.mode, dark: this.dark(),
-      select: (index: number) => this.appearance(index) })
-    Column({ space: 14 }) {
-      Row() {
-        Text('高级设置').fontSize(16).fontColor(this.palette().text).layoutWeight(1)
-        Text(this.advanced ? '收起' : '展开').fontSize(14).fontColor(this.palette().accent)
-      }.width('100%').onClick(() => { this.advanced = !this.advanced; })
-      if (this.advanced) {
-        this.note('用于迁移原有签名身份或补充当前版本的原包。签名不兼容时会保留已安装应用。')
-        this.command('导入原签名私钥', () => { this.importKey(); })
-        this.command('导入安装器原包', () => { this.importSelf(); })
-        this.note('已记录 ' + this.records.length + ' 个应用  ·  保留 ' + this.records.filter((row: InstallationRecord) => !!row.originalPath).length + ' 个原包')
       }
-    }.width('100%').padding(18).alignItems(HorizontalAlign.Start).borderRadius(22).backgroundColor(this.palette().surface)
-    Column({ space: 12 }) {
-      this.heading('HAP调测安装器  ' + LocalBundles.selfVersionName())
-      this.command('检查更新', () => { this.action(() => this.checkSelf(true)); })
-      this.note('主体 AGPL-3.0-only，独立应用调用公开接口享有豁免，SDK 与示例采用 MIT。基于 QSStore（MIT）改造，感谢 tonghongxiang 与上游贡献者。签名由 hapsigner-rs 提供，设备连接基于 Muka Rust HDC，归档使用 libarchive。')
-      Flex({ wrap: FlexWrap.Wrap, space: { main: LengthMetrics.vp(10), cross: LengthMetrics.vp(8) } }) {
-        this.command('重新体验引导', () => {
-          this.action(async () => {
-            await this.getUIContext().getRouter().pushUrl({ url: 'pages/Welcome', params: { replay: true } });
-          });
-        })
-        this.command('项目源码与反馈', () => { this.openProject(); })
-      }.width('100%')
-    }.width('100%').padding(18).alignItems(HorizontalAlign.Start).borderRadius(22).backgroundColor(this.palette().surface)
+      this.primary(this.connecting ? '正在连接…' : this.linked ? '重新连接' : '连接本机', () => this.connect())
+      if (this.manualPort) {
+        this.command('自动查找端口', () => { this.manualPort = false; this.connect(); })
+      }
+    } else if (this.page() === '签名身份' || this.page() === '自身续签') {
+      Column() {
+        this.info('华为账号', this.accountLabel || '未登录')
+        this.line()
+        this.info('状态', this.page() === '签名身份' ? this.identityStatus : this.selfStatus)
+        if (this.page() === '自身续签' && this.records.some((r: InstallationRecord) => r.bundleName === SELF_BUNDLE)) {
+          this.line()
+          this.menu('安装器详情', '', () => this.open('应用详情', SELF_BUNDLE))
+        }
+      }.group()
+      if (!this.accountLabel || this.reauth) {
+        this.primary('登录开发者账号', () => this.login())
+      } else {
+        this.command('重新检查', () => this.retrySetup())
+      }
+    } else if (this.page() === '外观') {
+      OptionStrip({ labels: ['跟随系统', '浅色', '深色'], active: this.mode, dark: this.dark(),
+        select: (index: number) => this.appearance(index) })
+    } else if (this.page() === '高级设置') {
+      this.section('签名与原包')
+      Column() {
+        this.menu('导入原签名私钥', 'PEM', () => { this.importKey(); })
+        this.line()
+        this.menu('导入安装器原包', 'HAP', () => { this.importSelf(); })
+      }.group()
+      this.note('迁移签名身份时，请在生成本机密钥前导入原私钥。')
+      this.section('本机存储')
+      Column() {
+        this.info('安装记录', String(this.records.length))
+        this.line()
+        this.info('已保留原包', String(this.records.filter((r: InstallationRecord) => !!r.originalPath).length))
+      }.group()
+    } else if (this.page() === '开源致谢') { this.credits() }
   }
   private navigationColor(selected: boolean, icon: boolean = false): ResourceColor {
     if (!StoreMaterial.supported()) return this.dark() ? '#FFFFFF' : '#000000';
@@ -696,7 +927,10 @@ struct Index {
   }
   private onTabChanged(index: number): void {
     if (this.tab === index) return;
-    this.notice = ''; this.tab = index; this.expanded = ''; this.reload();
+    this.generation++;
+    this.stack = []; this.selected = '';
+    this.mounted[index] = true;
+    this.tab = index; this.reload();
   }
   @Builder
   private navigationItems() {
@@ -778,33 +1012,82 @@ struct Index {
       .opacity(this.dockEntrance).translate({ y: 64 * (1 - this.dockEntrance) })
       .id('bottom-navigation-root')
   }
+  @Builder private title(index: number) {
+    Row({ space: 8 }) {
+      Text(this.titles[index]).fontSize(30).fontWeight(FontWeight.Bold).fontColor(this.palette().text)
+        .layoutWeight(1).minFontSize(19).maxFontSize(30).maxLines(1)
+      if (index === 2) {
+        if (this.sources.length) {
+          Button(this.scanning ? '检查中…' : '全部检查').height(38).fontSize(14)
+            .padding({ left: 12, right: 12 }).backgroundColor(this.palette().accentSoft).fontColor(this.palette().accent)
+            .enabled(!this.blocked()).onClick(() => { this.scan(); })
+        }
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.plus')).fontColor([this.palette().accent]).fontSize(21)
+        }.width(42).height(42).accessibilityText('添加订阅').backgroundColor(this.palette().surface)
+          .onClick(() => this.open('添加订阅'))
+      } else if (this.busy) { LoadingProgress().width(24).height(24).color(this.palette().accent) }
+    }.opacity(this.entrance).translate({ y: 18 * (1 - this.entrance) })
+      .width('100%').padding({ top: this.top + 16, bottom: 20, left: 6, right: 4 })
+  }
+  private gap(): number { return this.narrow() ? 8 : 16; }
+  private clearance(): number { return StoreLayout.navigationHeight + this.dockBottom() + 24; }
+  private startX(): number { return this.leftInset + Math.max(0, (this.usableWidth() - (this.pane() ? 1190 : 680)) / 2); }
+  @Builder private rootPanel(index: number) {
+    Scroll(this.scrolls[index]) {
+      Column() {
+        this.title(index)
+        Column({ space: 12 }) {
+          if (index === 0) { this.localPanel() }
+          else if (index === 1) { this.managementPanel() }
+          else if (index === 2) { this.updatesPanel() }
+          else { this.minePanel() }
+        }.opacity(this.entrance).translate({ y: 48 * (1 - this.entrance) })
+          .width('100%').padding({ bottom: this.clearance() })
+      }.width('100%').padding({ left: this.gap(), right: this.gap() })
+    }.width(this.listWidth()).height('100%').scrollBar(BarState.Off).align(Alignment.Top)
+      .linearGradientBlur(this.top > 0 ? 34 : 0, InstallerWindow.statusBlur(this.top, this.viewportHeight))
+      .position({ left: this.startX(), top: 0 })
+      .visibility(this.tab === index && (!this.page() || this.pane()) ? Visibility.Visible : Visibility.Hidden)
+  }
+  @Builder private childPanel(detail: boolean) {
+    Column() {
+      Row({ space: 12 }) {
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(20).fontColor([this.palette().text])
+        }.width(42).height(42).backgroundColor(this.palette().surface).accessibilityText('返回')
+          .onClick(() => this.back())
+        Text(detail ? '应用详情' : this.page()).fontSize(22).fontWeight(FontWeight.Bold)
+          .fontColor(this.palette().text).layoutWeight(1).minFontSize(16).maxFontSize(22).maxLines(1)
+        if (this.busy || this.scanning) { LoadingProgress().width(24).height(24).color(this.palette().accent) }
+      }.width('100%').padding({ top: this.top + 10, bottom: 14, left: this.gap(), right: this.gap() })
+      Scroll(detail ? this.detailScroll : this.subScroll) {
+        Column({ space: 12 }) {
+          if (detail) { this.selectedPanel(false) }
+          else if (this.page() === '安装与续签历史') { this.selectedPanel(true) }
+          else if (this.page() === '添加订阅') { this.addPanel() }
+          else { this.settingsPanel() }
+        }.width('100%').padding({ left: this.gap(), right: this.gap(), bottom: this.pane() ? this.clearance() : this.bottom + 24 })
+      }.width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Off)
+    }.width(Math.min(680, this.usableWidth() - (this.pane() ? this.listWidth() : 0))).height('100%')
+      .position({ left: this.startX() + (this.pane() ? this.listWidth() : 0), top: 0 })
+      .visibility((this.page() === '应用详情') === detail ? Visibility.Visible : Visibility.Hidden)
+  }
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
-      Scroll(this.scroller) {
+      this.rootPanel(0)
+      if (this.mounted[1]) { this.rootPanel(1) }
+      if (this.mounted[2]) { this.rootPanel(2) }
+      if (this.mounted[3]) { this.rootPanel(3) }
+      if (this.pane() && !this.page()) {
         Column() {
-          Row() {
-            Text(this.tab === 0 ? '本地' : this.tab === 1 ? '管理' : this.tab === 2 ? '自动更新' : '我的').fontSize(22).fontWeight(FontWeight.Bold)
-              .fontColor(this.palette().text).layoutWeight(1)
-            if (this.busy) { LoadingProgress().width(24).height(24).color(this.palette().accent) }
-          }.opacity(this.entrance).translate({ y: 18 * (1 - this.entrance) })
-            .width('100%').padding({ top: this.top + 10, bottom: 16, left: 8, right: 8 })
-          if (this.notice) {
-            Text(this.notice).fontSize(14).fontColor(this.palette().textBody).width('100%')
-              .padding(12).backgroundColor(this.palette().accentSoft).borderRadius(16).margin({ bottom: 10 })
-              .onClick(() => { this.notice = ''; })
-          }
-          Column({ space: 14 }) {
-            if (this.tab === 0) { this.localPanel() }
-            else if (this.tab === 1) { this.managementPanel() }
-            else if (this.tab === 2) { this.updatesPanel() }
-            else { this.minePanel() }
-          }.opacity(this.entrance).translate({ y: 48 * (1 - this.entrance) })
-            .width('100%').padding({ bottom: StoreLayout.navigationHeight + this.dockBottom() + 16 })
-        }.width('100%').padding({ left: this.narrow() ? 8 : 16, right: this.narrow() ? 8 : 16 })
-      }.width(Math.min(680, this.usableWidth())).height('100%').scrollBar(BarState.Off).align(Alignment.Top)
-        .linearGradientBlur(this.top > 0 ? 34 : 0, InstallerWindow.statusBlur(this.top, this.viewportHeight))
-        .position({ left: this.leftInset + Math.max(0, (this.usableWidth() - 680) / 2), top: 0 })
-      this.navigationTabs()
+          this.empty('选择应用查看详情', $r('sys.symbol.square_stack_3d'))
+        }.width(Math.min(this.usableWidth() - this.listWidth(), 680)).height('100%').justifyContent(FlexAlign.Center)
+          .position({ left: this.startX() + this.listWidth(), top: 0 })
+      }
+      if (this.selected) { this.childPanel(true) }
+      if (this.page() && this.page() !== '应用详情') { this.childPanel(false) }
+      if (!this.page() || this.pane()) { this.navigationTabs() }
     }.width('100%').height('100%').backgroundColor(this.palette().bg)
       .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
       .ignoreLayoutSafeArea([LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM, LayoutSafeAreaEdge.START, LayoutSafeAreaEdge.END])

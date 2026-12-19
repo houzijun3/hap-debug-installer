@@ -283,32 +283,34 @@ test('6.1 bundle dump exposes the installed identity without treating malformed 
   f.detail = '[Fail] connection closed';
   assert.equal(await f.bridge.installedSigningIdentity(bundle), undefined);
 });
-test('detected exact version finishes an old paused task without starting an installation', async () => {
-  const { InstallStage, InstallJob } = load('jobs/InstallJob');
-  const row = new InstallJob(); row.id = 'old'; row.appId = 1;
-  row.bundleName = bundle; row.versionCode = 110003;
+test('recovery only settles the matching version after the recorded install attempt', async () => {
+  const jobs = load('jobs/InstallJob');
+  const { InstallStage, InstallJob } = jobs;
+  const row = new InstallJob();
+  row.id = 'old'; row.bundleName = bundle; row.versionCode = 110003;
   row.stage = InstallStage.RETRYABLE_ERROR; row.lastError = '上次安装中断了';
-  const source = fs.readFileSync(path.join(root, 'pages/Index.ets'), 'utf8');
-  const start = source.indexOf('  private async reconcileDetectedJobs(');
-  const method = source.slice(start, source.indexOf('\n  }', start) + 4);
+  row.stageHistory = [{ stage: InstallStage.INSTALLING, at: 200 }];
+  const state = { versionCode: 110002, updateTime: 210, fingerprint: 'verified' };
+  const { SelfInstallRecovery } = load('jobs/SelfInstallRecovery', {
+    './InstallJob': jobs,
+    './LocalBundles': { LocalBundles: { selfInstalledIdentity: name => name === bundle ? state : undefined } },
+    './JobScheduler': { JobScheduler: { isRunning: () => false } },
+    './InstallReconnect': { InstallReconnect: { clear() {} } },
+    './InstallConfirmation': { InstallConfirmation: { clear() {} } }
+  });
   const saved = [];
-  const sandbox = { InstallStage, getContext: () => ({}), isPending: s => s !== InstallStage.INSTALLED,
-    ReleaseUpdate: require('./release_update_fixture.cjs').releaseUpdate(),
-    InstalledAppRegistry: { versionName: () => '' },
-    JobScheduler: { isRunning: () => false },
-    JobStore: { open: async () => ({ get: async () => row, save: async value => saved.push(value) }) } };
-  vm.runInNewContext(ts.transpileModule(`class Page { ${method} }; globalThis.Page = Page;`, {
-    compilerOptions: { target: ts.ScriptTarget.ES2020 }
-  }).outputText, sandbox);
-  const ui = new sandbox.Page(); ui.installTasks = [{ job: row, running: false }]; ui.installedJobs = [];
-  await ui.reconcileDetectedJobs(new Map([[bundle, 110002]])); assert.equal(saved.length, 0);
-  await ui.reconcileDetectedJobs(new Map([[bundle, 110003]]));
-  assert.equal(saved[0].stage, InstallStage.INSTALLED); assert.equal(saved[0].lastError, '');
-  // 本地导入可能是同版本重装、修复内包，不能被首次扫描直接判为完成。
-  saved.length = 0; row.appId = 0; row.sourceUrl = 'local';
-  row.stage = InstallStage.WAITING_DEVICE;
-  await ui.reconcileDetectedJobs(new Map([[bundle, 110003]]));
-  assert.equal(saved.length, 0); assert.equal(row.stage, InstallStage.WAITING_DEVICE);
+  const store = { listAll: async () => [row], get: async () => row, save: async value => saved.push(value) };
+  assert.equal(await SelfInstallRecovery.reconcile(store), 0);
+  state.versionCode = 110003; state.updateTime = 190;
+  assert.equal(await SelfInstallRecovery.reconcile(store), 0);
+  assert.equal(saved.length, 0);
+  state.updateTime = 210;
+  assert.equal(await SelfInstallRecovery.reconcile(store), 1);
+  assert.equal(saved[0].stage, InstallStage.INSTALLED);
+  assert.equal(saved[0].lastError, '');
+  row.stage = InstallStage.WAITING_DEVICE; row.sourceUrl = 'local'; row.stageHistory = [];
+  assert.equal(await SelfInstallRecovery.reconcile(store), 0);
+  assert.equal(saved.length, 1);
 });
 test('opening an external app uses the live local desktop entry, even after module renames', async () => {
   const f = fixture();
@@ -336,31 +338,33 @@ test('known launch information works without wireless debugging; unknown entry i
   await assert.rejects(f.bridge.openApp(bundle), /启动入口/);
   assert.equal(wants.length, 1);
 });
-test('Discover and Management use the same resolved launch path as Detail for an external install', async () => {
-  const source = fs.readFileSync(path.join(root, 'pages/Index.ets'), 'utf8');
-  const methods = ['openCatalogApp', 'openInstalled'].map(name => {
-    const start = source.search(new RegExp(`^  private (?:async )?${name}\\(`, 'm'));
-    assert.notEqual(start, -1, name);
-    return source.slice(start, source.indexOf('\n  }', start) + 4);
-  });
+test('the installer opens the confirmed app via HDC and allows retry without installing again', async () => {
+  const source = fs.readFileSync(path.join(root, 'pages/Installer.ets'), 'utf8');
+  const start = source.indexOf('  private async finish(');
+  assert.notEqual(start, -1);
+  const method = source.slice(start, source.indexOf('\n  }', start) + 4);
   const calls = [];
-  const sandbox = {
-    getContext: () => ({ startAbility: () => { throw Error('bundle-only launch is invalid'); } }),
-    HdcDeviceBridge: class {
-      async openApp(...args) { calls.push(args); }
-    }, errorText: e => e.message
-  };
-  vm.runInNewContext(ts.transpileModule(`class Page { ${methods.join('\n')} }; globalThis.Page = Page;`, {
+  const sandbox = { HdcDeviceBridge: class {
+    async openApp(...args) {
+      calls.push(args);
+      if (calls.length === 1) throw Error('offline');
+    }
+  } };
+  vm.runInNewContext(ts.transpileModule(`class Page { ${method} }; globalThis.Page = Page;`, {
     compilerOptions: { target: ts.ScriptTarget.ES2020 }
   }).outputText, sandbox);
-  const ui = new sandbox.Page();
-  const row = { bundleName: bundle, moduleName: '', mainAbility: '' };
-  ui.installedJobFor = () => row;
-  ui.openCatalogApp({ id: 1 });
-  await new Promise(resolve => setImmediate(resolve));
-  await ui.openInstalled(row);
-  assert.deepEqual(calls, [[bundle, '', ''], [bundle, '', '']]);
-  assert.equal(ui.jobsError, '');
+  const results = [];
+  const ui = Object.assign(new sandbox.Page(), {
+    request: {}, stage: 'success', context: () => ({}), savedResult: { opened: false },
+    installed: { bundleName: bundle, moduleName: 'entry', mainAbility: 'MainAbility' },
+    returnResult: async value => results.push(value.opened)
+  });
+  await ui.finish(true);
+  assert.equal(ui.closing, false);
+  assert.equal(results.length, 0);
+  await ui.finish(true);
+  assert.deepEqual(calls, [[bundle, 'entry', 'MainAbility'], [bundle, 'entry', 'MainAbility']]);
+  assert.deepEqual(results, [true]);
 });
 
 test('HDC unsigned and unauthorized errors are rejected even inside an Info response', async () => {

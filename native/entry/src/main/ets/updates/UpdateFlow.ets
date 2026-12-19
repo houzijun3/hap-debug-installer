@@ -192,13 +192,16 @@ export class UpdateFlow {
       if (task.stage !== InstallStage.INSTALLED) await JobScheduler.cancel(context, store, task).catch(() => {});
     }
   }
-  static async scan(context: common.UIAbilityContext, manual: boolean = false, restored: boolean = false): Promise<void> {
+  static async scan(context: common.UIAbilityContext, manual: boolean = false, restored: boolean = false,
+    bundle: string = '', progress?: (current: string) => void): Promise<void> {
     const db = new Updates(context);
     const bridge = new HdcDeviceBridge(context);
     for (const row of db.list()) {
+      if (bundle && row.bundle !== bundle) continue;
       if (RenewalService.paused()) break;
       const recovering = !!row.queryRetryAt;
       if (!manual && (recovering ? !restored && row.queryRetryAt > Date.now() : row.retry > Date.now())) continue;
+      progress?.(row.bundle);
       const lastCheck = row.checked;
       let item: Candidate | undefined;
       try {

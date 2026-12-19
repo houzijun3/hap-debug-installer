@@ -228,3 +228,17 @@ test('a changed signing identity pauses before a repository request even within 
   assert.equal(f.headers.length,0);
   assert.equal(f.submits,0);
 });
+
+test('checking a single subscription reports only its own progress and never installs', async () => {
+  const f = fixture();
+  const other = Object.assign(new Source(), { bundle: 'other.app', repo: 'o/other', status: '等待权限确认', paused: true });
+  f.store.save(other);
+  f.ready();
+  const progress = [];
+  await f.UpdateFlow.scan(f.context, true, false, f.row.bundle, bundle => progress.push(bundle));
+  assert.deepEqual(progress, [f.row.bundle]);
+  assert.equal(f.read().status, '有可用更新');
+  assert.equal(f.submits, 0);
+  assert.equal(f.store.find(other.bundle).revision, other.revision);
+  assert.equal(f.store.find(other.bundle).status, '等待权限确认');
+});

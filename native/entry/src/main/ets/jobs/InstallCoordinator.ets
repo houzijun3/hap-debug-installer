@@ -56,7 +56,7 @@ export class InstallCoordinator {
     InstallCoordinator.configure(context);
     const pending = InstallCoordinator.requests.get(id);
     if (pending !== undefined) return phase === 'renew' ? pending : Promise.reject(new Error('当前安装包正在处理'));
-    const task = Promise.resolve().then(async () => {
+    const task = HdcDeviceBridge.withHostWork(async (): Promise<InstallJob> => {
       PrivacyConsent.assertBusinessAllowed();
       const store = await JobStore.open(context);
       const saved = await store.get(id);

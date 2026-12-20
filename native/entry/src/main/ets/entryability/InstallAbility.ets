@@ -80,6 +80,7 @@ export default class InstallAbility extends UIAbility {
     if (InstallerRuntime.visible(this.context)) InstallerRuntime.background(this.context);
   }
   onDestroy(): void {
+    FirstRun.blur(this.context);
     InstallRequests.dispose().forEach((id: number) => RenewalService.release('interactive-' + id));
     if (!FirstRun.complete(this.context)) return;
     InstallerRuntime.dispose(this.context);

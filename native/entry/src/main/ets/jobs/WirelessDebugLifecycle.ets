@@ -19,15 +19,35 @@ export class WirelessDebugLifecycle {
   private static recheck: boolean = false;
   private static releaseTimer:number=-1;
   private static releaseAttempts:number=0;
-  private static releasedEpoch:number=-1;
+  private static filesDir: string = '';
   private static automaticKey:string='';
   private static automaticAttempts:number=0;
   private static networkSubscription:number=-1;
   /** Long-lived foreground workflows (e.g. AppGallery extraction) that must keep HDC alive. */
   private static grabOwners:Set<string>=new Set();
 
+  // The guide can use HDC before full runtime setup. Do not initiate discovery or restore here.
+  private static guideWindows: Set<string> = new Set();
+  static guideFocus(context: common.UIAbilityContext): void {
+    if (WirelessDebugLifecycle.context) return;
+    WirelessDebugLifecycle.guideWindows.add(context.abilityInfo.name);
+    WirelessDebugLifecycle.filesDir = context.filesDir;
+    WirelessDebugLifecycle.foreground = true;
+    WirelessDebugLifecycle.epoch++;
+    if (WirelessDebugLifecycle.releaseTimer !== -1) clearTimeout(WirelessDebugLifecycle.releaseTimer);
+    WirelessDebugLifecycle.releaseTimer = -1;
+    HdcDeviceBridge.setIdleHandler(() => WirelessDebugLifecycle.checkIdle());
+  }
+
+  static guideBlur(context: common.UIAbilityContext): void {
+    if (WirelessDebugLifecycle.guideWindows.delete(context.abilityInfo.name) &&
+      !WirelessDebugLifecycle.guideWindows.size) WirelessDebugLifecycle.onBackground();
+  }
+
   static configure(context: common.UIAbilityContext): void {
+    WirelessDebugLifecycle.guideWindows.clear();
     WirelessDebugLifecycle.context = context;
+    WirelessDebugLifecycle.filesDir = context.filesDir;
     FixedDebugPort.configure(context);
     if(WirelessDebugLifecycle.networkSubscription<0)WirelessDebugLifecycle.networkSubscription=DeviceNetwork.subscribe(()=>{
       if(WirelessDebugLifecycle.foreground)ForegroundIdle.defer('wireless-restore',()=>{if(WirelessDebugLifecycle.foreground)WirelessDebugLifecycle.startRestore();});
@@ -42,7 +62,7 @@ export class WirelessDebugLifecycle {
   }
 
   private static hasWork(): boolean {
-    return WirelessDebugLifecycle.grabOwners.size > 0 ||
+    return HdcDeviceBridge.hasHostWork() || WirelessDebugLifecycle.grabOwners.size > 0 ||
       JobScheduler.runningJobIds().length > 0 || InstallTaskState.snapshot().some(
       (row: InstallTaskSnapshot) => row.running);
   }
@@ -68,6 +88,14 @@ export class WirelessDebugLifecycle {
   }
 
   static onForeground(): void {
+    if (WirelessDebugLifecycle.checking) {
+      WirelessDebugLifecycle.foreground = true;
+      const epoch = ++WirelessDebugLifecycle.epoch;
+      WirelessDebugLifecycle.checking.then(() => {
+        if (WirelessDebugLifecycle.foreground && epoch === WirelessDebugLifecycle.epoch) WirelessDebugLifecycle.onForeground();
+      });
+      return;
+    }
     FixedDebugPort.onForeground();
     if(WirelessDebugLifecycle.releaseTimer!==-1)clearTimeout(WirelessDebugLifecycle.releaseTimer);
     WirelessDebugLifecycle.releaseTimer=-1;
@@ -95,20 +123,29 @@ export class WirelessDebugLifecycle {
   }
 
   private static checkIdle(): void {
-    const context = WirelessDebugLifecycle.context;
-    if (!context || WirelessDebugLifecycle.foreground ||
-      WirelessDebugLifecycle.hasWork() || HdcDeviceBridge.busy() || WirelessDebugLifecycle.releaseTimer!==-1) return;
-    if(WirelessDebugLifecycle.releasedEpoch===WirelessDebugLifecycle.epoch&&!HdcDeviceBridge.hasSessions()&&!HdcDeviceBridge.releasePending)return;
+    const filesDir = WirelessDebugLifecycle.filesDir;
+    if (!filesDir || WirelessDebugLifecycle.foreground || WirelessDebugLifecycle.hasWork() ||
+      HdcDeviceBridge.busy() || WirelessDebugLifecycle.releaseTimer !== -1) return;
     if (WirelessDebugLifecycle.checking) { WirelessDebugLifecycle.recheck = true; return; }
+    if (!HdcDeviceBridge.needsShutdown()) {
+      WirelessDebugLifecycle.finishDisposal();
+      return;
+    }
     const epoch = WirelessDebugLifecycle.epoch;
     WirelessDebugLifecycle.checking = (async (): Promise<void> => {
-      await HdcDeviceBridge.releaseWhenIdle(() => !WirelessDebugLifecycle.foreground &&
-        epoch === WirelessDebugLifecycle.epoch && !WirelessDebugLifecycle.hasWork());
-      if(epoch!==WirelessDebugLifecycle.epoch||WirelessDebugLifecycle.foreground)return;
-      if(!HdcDeviceBridge.releasePending){WirelessDebugLifecycle.releasedEpoch=epoch;WirelessDebugLifecycle.releaseAttempts=0;}
-      else if(WirelessDebugLifecycle.releaseAttempts<5){
-        const delay=Math.min(4000,250*Math.pow(2,WirelessDebugLifecycle.releaseAttempts++));
-        WirelessDebugLifecycle.releaseTimer=setTimeout(()=>{WirelessDebugLifecycle.releaseTimer=-1;WirelessDebugLifecycle.checkIdle();},delay);
+      const allowed = (): boolean => !WirelessDebugLifecycle.foreground &&
+        epoch === WirelessDebugLifecycle.epoch && !WirelessDebugLifecycle.hasWork();
+      const stopped = await HdcDeviceBridge.shutdownHost(filesDir, allowed);
+      if (!allowed() || HdcDeviceBridge.busy()) return;
+      if (stopped) {
+        WirelessDebugLifecycle.releaseAttempts = 0;
+        WirelessDebugLifecycle.finishDisposal();
+      } else if (HdcDeviceBridge.releasePending && WirelessDebugLifecycle.releaseAttempts < 5) {
+        const delay = Math.min(4000, 250 * Math.pow(2, WirelessDebugLifecycle.releaseAttempts++));
+        WirelessDebugLifecycle.releaseTimer = setTimeout(() => {
+          WirelessDebugLifecycle.releaseTimer = -1;
+          WirelessDebugLifecycle.checkIdle();
+        }, delay);
       }
     })().catch(() => {}).finally(() => {
       WirelessDebugLifecycle.checking = undefined;
@@ -144,14 +181,21 @@ export class WirelessDebugLifecycle {
     }
   }
   static dispose(): void {
-    WirelessDebugLifecycle.onBackground(); FixedDebugPort.dispose();
-    if (WirelessDebugLifecycle.releaseTimer !== -1) clearTimeout(WirelessDebugLifecycle.releaseTimer);
-    WirelessDebugLifecycle.releaseTimer = -1;
-    if (WirelessDebugLifecycle.subscription >= 0) InstallTaskState.unsubscribe(WirelessDebugLifecycle.subscription);
+    if (WirelessDebugLifecycle.foreground) WirelessDebugLifecycle.onBackground();
+    FixedDebugPort.dispose();
     if (WirelessDebugLifecycle.networkSubscription >= 0) DeviceNetwork.unsubscribe(WirelessDebugLifecycle.networkSubscription);
-    WirelessDebugLifecycle.subscription = -1; WirelessDebugLifecycle.networkSubscription = -1;
-    WirelessDebugLifecycle.context = undefined; WirelessDebugLifecycle.grabOwners.clear();
-    HdcDeviceBridge.setIdleHandler(undefined);
+    WirelessDebugLifecycle.networkSubscription = -1;
+    WirelessDebugLifecycle.context = undefined;
+    WirelessDebugLifecycle.grabOwners.clear();
+    // Keep only the path and idle observers until the last command or job settles.
+    WirelessDebugLifecycle.checkIdle();
   }
 
+  private static finishDisposal(): void {
+    if (WirelessDebugLifecycle.context || HdcDeviceBridge.needsShutdown()) return;
+    if (WirelessDebugLifecycle.subscription >= 0) InstallTaskState.unsubscribe(WirelessDebugLifecycle.subscription);
+    WirelessDebugLifecycle.subscription = -1;
+    WirelessDebugLifecycle.filesDir = '';
+    HdcDeviceBridge.setIdleHandler(undefined);
+  }
 }

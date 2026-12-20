@@ -13,6 +13,7 @@ import { AccountSession, DeveloperAccount } from '../data/DeveloperAccount';
 import { DevEcoLogin } from '../data/DevEcoLogin';
 import { SigningIdentityRecovery } from '../data/SigningIdentity';
 import { InstallAccountRecovery } from '../jobs/InstallAccountRecovery';
+import { FixedDebugPort } from '../jobs/FixedDebugPort';
 import { HdcDeviceBridge } from '../jobs/HdcDeviceBridge';
 import { JobScheduler } from '../jobs/JobScheduler';
 import { InstallationHistory } from './InstallationHistory';
@@ -25,6 +26,9 @@ export class InstallerSetup {
   private static preparedFor: string = '';
   static async resume(context: common.UIAbilityContext, restored: boolean = false): Promise<void> {
     if (RenewalService.paused()) return;
+    await HdcDeviceBridge.withHostWork(() => InstallerSetup.resumeTasks(context, restored));
+  }
+  private static async resumeTasks(context: common.UIAbilityContext, restored: boolean): Promise<void> {
     await RenewalService.recoverFailures(context).catch(() => {
       AppStorage.setOrCreate<string>('selfStatus', '续签记录待核对');
     });
@@ -96,6 +100,7 @@ export class InstallerSetup {
       throw new Error(bridge.connectionFailureMessage() || '请开启本机无线调试，并确认系统授权');
     }
     await bridge.udid();
+    if (port && (FixedDebugPort.enabled || FixedDebugPort.resetPending)) FixedDebugPort.wake();
   }
   static async waitForPreparation(): Promise<void> { await InstallerSetup.preparing; }
   private static prepare(context: common.UIAbilityContext): Promise<void> {

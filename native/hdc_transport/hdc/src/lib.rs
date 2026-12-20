@@ -25,8 +25,16 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-static START_LOCK: Mutex<()> = Mutex::new(());
-static ACTIVE_PORT: Mutex<Option<u16>> = Mutex::new(None);
+struct Host {
+    port: u16,
+    connections: server::ConnectMap,
+    tcp: server::TcpMap,
+    stop: tokio::sync::oneshot::Sender<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+// Start and stop are serialized. The host thread never takes this lock.
+static HOST: Mutex<Option<Host>> = Mutex::new(None);
 
 // Read-only UI observations never issue another HDC command or wait for the
 // install queue. Bytes count successful host transport writes, not bm work.
@@ -80,115 +88,84 @@ mod progress_tests {
     }
 }
 
-/// The running server's tables, kept so callers can drop device links on purpose.
-///
-/// The device's wireless-debugging daemon effectively serves one host at a time,
-/// so holding a link after we are done locks other tools (DevEco Studio, the hdc
-/// CLI) out of the device. The protocol has no "disconnect" verb, so releasing a
-/// link means dropping its write half here.
-static INSTALL_SERVER: std::sync::OnceLock<(server::ConnectMap, server::TcpMap)> =
-    std::sync::OnceLock::new();
-
-/// Bind a probe listener to `port`, or to an OS-assigned free port when taken.
-///
-/// Returns the chosen port. The probe is dropped immediately; it exists to fail
-/// fast and to hand the caller a port that is actually free. Binding with
-/// SO_REUSEADDR matches what the server itself does, so the probe does not
-/// report a port busy that the server could still have taken.
-fn choose_free_port(port: u16) -> io::Result<u16> {
-    let probe = std::net::TcpListener::bind(("127.0.0.1", port));
-    match probe {
-        Ok(listener) => {
-            if port != 0 {
-                return Ok(port);
-            }
-            let chosen = listener.local_addr()?.port();
-            drop(listener);
-            Ok(chosen)
-        }
-        Err(_) => {
-            // Preferred port is taken by something else. Fall back to whatever
-            // the OS hands out rather than refusing to start.
-            if port == 0 {
-                return Err(Error::new(ErrorKind::AddrInUse, "no free loopback port"));
-            }
-            let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
-            let chosen = listener.local_addr()?.port();
-            drop(listener);
-            Ok(chosen)
-        }
-    }
+fn host() -> io::Result<std::sync::MutexGuard<'static, Option<Host>>> {
+    HOST.lock().map_err(|_| Error::other("HDC host lock poisoned"))
 }
 
-/// Start the loopback server, preferring `port` but settling for a free one.
-///
-/// Returns the port the server actually listens on: the caller must use that
-/// value for every later `command` call, since it may differ from the request.
+/// Keep ownership of the socket from bind to shutdown. Never probe or adopt another listener.
 pub fn start(key_root: &Path, port: u16) -> io::Result<u16> {
-    let _start=START_LOCK.lock().map_err(|_| Error::other("HDC startup lock poisoned"))?;
     if port < 1024 || !key_root.is_absolute() {
         return Err(Error::new(ErrorKind::InvalidInput, "invalid HDC port or key root"));
     }
+    let mut slot = host()?;
     auth::set_key_root(key_root.to_path_buf())?;
-    let address = |candidate: u16| format!("127.0.0.1:{candidate}");
-    {
-        let active = ACTIVE_PORT.lock().map_err(|_| Error::other("HDC lock poisoned"))?;
-        if let Some(current) = *active {
-            if std::net::TcpStream::connect(address(current)).is_ok() {
-                return Ok(current);
-            }
+    if let Some(current) = slot.as_ref() {
+        if !current.thread.is_finished() {
+            return Ok(current.port);
         }
     }
-    // Preferred port first; if something else holds it, take a free one.
-    let chosen = match choose_free_port(port) {
-        Ok(free) if free == port => port,
-        Ok(free) => {
-            tracing::warn!("HDC loopback port {port} is busy, using {free} instead");
-            free
+    if let Some(stale) = slot.take() {
+        let _ = stale.thread.join();
+    }
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port))
+        .or_else(|_| std::net::TcpListener::bind(("127.0.0.1", 0)))?;
+    let actual = listener.local_addr()?.port();
+    listener.set_nonblocking(true)?;
+    let connections = server::ConnectMap::new();
+    let tcp = server::TcpMap::new();
+    let maps = (connections.clone(), tcp.clone());
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (ready, started) = std::sync::mpsc::channel();
+    let thread = std::thread::Builder::new().name("qingqi-hdc-server".into()).spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build() {
+            Ok(runtime) => runtime,
+            Err(error) => { let _ = ready.send(Err(error)); return; }
+        };
+        runtime.block_on(async move {
+            let listener = match tokio::net::TcpListener::from_std(listener) {
+                Ok(listener) => listener,
+                Err(error) => { let _ = ready.send(Err(error)); return; }
+            };
+            if ready.send(Ok(())).is_err() { return; }
+            tokio::select! {
+                biased;
+                _ = stopped => {}
+                result = server::run_embedded_server_mode(listener, maps.0, maps.1) => {
+                    if let Err(error) = result {
+                        tracing::error!("HDC server stopped: {error}");
+                    }
+                }
+            }
+        });
+        // Dropping this dedicated runtime cancels its sockets, session readers and heartbeats.
+    })?;
+    match started.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(())) => {
+            *slot = Some(Host { port: actual, connections, tcp, stop, thread });
+            Ok(actual)
         }
-        Err(_) => port,
-    };
-    match start_on(&address(chosen), chosen) {
-        Ok(()) => Ok(chosen),
-        Err(error) if chosen == port => {
-            // Lost the race for the preferred port; retry on an assigned one.
-            let fallback = choose_free_port(0)?;
-            tracing::warn!("HDC loopback port {port} became busy, using {fallback}");
-            start_on(&address(fallback), fallback)?;
-            Ok(fallback)
+        failure => {
+            let _ = stop.send(());
+            let _ = thread.join();
+            Err(match failure {
+                Ok(Err(error)) => error,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) =>
+                    Error::new(ErrorKind::TimedOut, "HDC host startup timed out"),
+                _ => Error::other("HDC host failed to start"),
+            })
         }
-        Err(error) => Err(error),
     }
 }
 
-fn start_on(address: &str, port: u16) -> io::Result<()> {
-    let mut active = ACTIVE_PORT.lock().map_err(|_| Error::other("HDC lock poisoned"))?;
-    let server_address = address.to_string();
-    let connect_map = server::ConnectMap::new();
-    let tcp_map = server::TcpMap::new();
-    // Keep the tables reachable from outside the server thread so `disconnect`
-    // can drop device links; set once, the first time the server starts.
-    let _ = INSTALL_SERVER.set((connect_map.clone(), tcp_map.clone()));
-    std::thread::Builder::new().name("qingqi-hdc-server".into()).spawn(move || {
-        if let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
-            .enable_all().worker_threads(2).build()
-        {
-            let result = runtime.block_on(server::run_embedded_server_mode(&server_address,
-                connect_map, tcp_map, server::UsbMap::new()));
-            if let Err(error) = result {
-                tracing::error!("Qingqi HDC server stopped: {error}");
-            }
-        }
-    })?;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if std::net::TcpStream::connect(address).is_ok() {
-            *active = Some(port);
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(60));
+/// Called on the native async command queue, never on the UI thread.
+pub fn shutdown() -> io::Result<()> {
+    let mut slot = host()?;
+    if let Some(active) = slot.take() {
+        let _ = active.stop.send(());
+        active.thread.join().map_err(|_| Error::other("HDC host thread panicked"))?;
     }
-    Err(Error::new(ErrorKind::TimedOut, "HDC loopback server did not start"))
+    Ok(())
 }
 
 /// Drop every device link, releasing the device's debug endpoint.
@@ -206,7 +183,8 @@ pub fn disconnect_target(target: &str) -> io::Result<usize> {
 }
 
 fn disconnect_matching(target: Option<&str>) -> io::Result<usize> {
-    let Some((connect_map, tcp_map)) = INSTALL_SERVER.get() else {
+    let slot = host()?;
+    let Some(Host { connections: connect_map, tcp: tcp_map, .. }) = slot.as_ref() else {
         return Ok(0);
     };
     let keys = {
@@ -248,4 +226,46 @@ pub fn command(port: u16, arguments: &[String], timeout: Duration) -> io::Result
             Ok(client.take_output())
         }).await.map_err(|_| Error::new(ErrorKind::TimedOut, "HDC command timed out"))?
     })
+}
+
+#[test]
+fn embedded_host_restarts_without_usb_or_lingering_listeners() -> io::Result<()> {
+    use std::io::Read;
+    use std::net::{TcpListener, TcpStream};
+    let root = std::env::temp_dir();
+    let occupied = TcpListener::bind(("127.0.0.1", 0))?;
+    let requested = occupied.local_addr()?.port();
+    let timeout = Duration::from_secs(3);
+    shutdown()?;
+    let starters: Vec<_> = (0..8).map(|_| {
+        std::thread::spawn(move || start(&std::env::temp_dir(), requested))
+    }).collect();
+    let port = start(&root, requested)?;
+    assert_ne!(port, requested);
+    for starter in starters {
+        assert_eq!(starter.join().unwrap()?, port);
+    }
+    let mut socket = TcpStream::connect(("127.0.0.1", port))?;
+    socket.set_read_timeout(Some(timeout))?;
+    let mut buf = [0; 512];
+    assert!(socket.read(&mut buf)? > 0);
+    shutdown()?;
+    loop {
+        match socket.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(e) if e.kind() == ErrorKind::ConnectionReset => break,
+            Err(e) => return Err(e),
+        }
+    }
+    for _ in 0..100 {
+        let port = start(&root, requested)?;
+        assert_ne!(port, requested);
+        command(port, &["list".into(), "targets".into()], timeout)?;
+        shutdown()?;
+        shutdown()?;
+        let _released = TcpListener::bind(("127.0.0.1", port))?;
+    }
+    assert_eq!(server::USB_MONITORS.load(std::sync::atomic::Ordering::SeqCst), 0);
+    Ok(())
 }

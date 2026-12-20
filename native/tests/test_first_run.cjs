@@ -11,7 +11,9 @@ function fixture() {
     flushSync() { if (this.full) throw Error('disk full'); }
   };
   const platform = { preferences: { getPreferencesSync: () => prefs } };
-  const reload = () => loadEts('installer/FirstRun', { '@kit.ArkData': platform }, globals);
+  const reload = () => loadEts('installer/FirstRun', { '@kit.ArkData': platform,
+    '../jobs/WirelessDebugLifecycle': { WirelessDebugLifecycle: { guideFocus() {}, guideBlur() {} } }
+  }, globals);
   const guide = reload();
   const requests = loadEts('installer/InstallRequests', {}, globals);
   const calls = [];

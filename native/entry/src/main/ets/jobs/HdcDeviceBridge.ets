@@ -25,6 +25,8 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
   private static queue: Promise<void> = Promise.resolve();
   private static peerQueues: Map<string, Promise<void>> = new Map();
   private static commands: number = 0;
+  private static workflows: number = 0;
+  private static hostStarted: boolean = false;
   private static scans: number = 0;
   private static connections: number = 0;
   private static connecting: Promise<void> = Promise.resolve();
@@ -68,6 +70,8 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
       // Do not interrupt a command already committing an installation.
       PrivacyConsent.assertBusinessAllowed();
       onStart?.();
+      // A failed connection may still have started the loopback listener.
+      if (operation !== 18 && operation !== 23) HdcDeviceBridge.hostStarted = true;
       const output = this.target && operation !== 20 ? await hdcCommand(this.context.filesDir, 19, JSON.stringify({
         target: DeviceInstallTarget.endpoint(this.target), udid: this.target.udid, operation: operation, parameter: parameter
       })) : await hdcCommand(this.context.filesDir, operation, parameter);
@@ -151,10 +155,41 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
       HdcDeviceBridge.connections > 0 || HdcDeviceBridge.probe !== undefined;
   }
 
-  static async releaseWhenIdle(allowed: () => boolean): Promise<boolean> {
-    await HdcDeviceBridge.queue;
-    if (HdcDeviceBridge.busy() || !allowed()) return false;
-    return HdcDeviceBridge.releaseDevice();
+  /** Keep a multi-step operation alive across gaps between native commands. */
+  static async withHostWork<T>(work: () => Promise<T>): Promise<T> {
+    HdcDeviceBridge.workflows++;
+    try { return await work(); }
+    finally {
+      HdcDeviceBridge.workflows--;
+      HdcDeviceBridge.idleHandler?.();
+    }
+  }
+
+  static hasHostWork(): boolean { return HdcDeviceBridge.workflows > 0; }
+
+  static needsShutdown(): boolean {
+    return HdcDeviceBridge.hostStarted || HdcDeviceBridge.hasSessions() || HdcDeviceBridge.releasePending;
+  }
+
+  /** Reserve the local queue before yielding so a new connection cannot overtake shutdown. */
+  static async shutdownHost(filesDir: string, allowed: () => boolean): Promise<boolean> {
+    const previous = HdcDeviceBridge.queue;
+    let release: () => void = () => {};
+    HdcDeviceBridge.queue = new Promise<void>((resolve: () => void) => { release = resolve; });
+    try {
+      await previous;
+      if (HdcDeviceBridge.busy() || HdcDeviceBridge.hasHostWork() || !allowed()) return false;
+      await hdcCommand(filesDir, 29, '');
+      HdcDeviceBridge.linked = false;
+      HdcDeviceBridge.activePort = 0;
+      HdcDeviceBridge.sessions.clear();
+      HdcDeviceBridge.hostStarted = false;
+      HdcDeviceBridge.releasePending = false;
+      return true;
+    } catch (_) {
+      HdcDeviceBridge.releasePending = true;
+      return false;
+    } finally { release(); }
   }
 
   async restoreSavedLink(allowed: () => boolean): Promise<boolean> {

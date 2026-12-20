@@ -54,48 +54,24 @@ function fixture(enabled = true) {
   f.retry = async () => { const callbacks = [...f.timers.values()]; f.timers.clear(); callbacks.forEach(fn => fn()); await f.run(); };
   return f;
 }
-function reconnectUI(f, file, succeeds) {
-  const prompt = file === 'components/InstallPrompts';
-  const name = prompt ? 'connect' : 'reconnect';
-  const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets',
-    (file.includes('/') ? file : 'pages/' + file) + '.ets'), 'utf8');
-  const start = source.search(new RegExp(`^  private\\s+async\\s+${name}\\(`, 'm'));
-  assert.notEqual(start, -1, file + ' connection method');
-  const parsed = ts.createSourceFile('method.ts', `class Page {\n${source.slice(start)}`, ts.ScriptTarget.ES2020, true);
-  const method = parsed.statements[0].members[0];
-  assert.ok(ts.isMethodDeclaration(method));
-  const calls = [];
-  const box = {
-    getContext: () => ({}), errorText: error => String(error),
-    HdcDeviceBridge: class {
-      async connect(port) {
-        calls.push(['connect', port]);
-        if (succeeds) { f.linked = true; f.active = port; }
-        return succeeds;
-      }
-      connectionFailureMessage() { return 'closed'; }
-    },
-    FixedDebugPort: { wake: () => { calls.push(['wake']); f.controller.wake(); } },
-    InstallReconnect: { clear: id => calls.push(['clear', id]) },
-    InstallStage: { WAITING_DEVICE: 'waiting_device', INSTALLED: 'installed' },
-    InstallCoordinator: { conditionReady: async () => calls.push(['resume']) },
-    JobStore: { open: async () => ({ get: async () => undefined }) },
-    promptAction: { showToast() {} }
-  };
-  vm.runInNewContext(ts.transpileModule(`class Page { ${method.getText(parsed)} }; globalThis.Page = Page;`, {
-    compilerOptions: { target: ts.ScriptTarget.ES2020 }
-  }).outputText, box);
-  const ui = new box.Page();
-  Object.assign(ui, {
-    reconnectPort: '54321', reconnectBusy: false, reconnectMessage: '', showReconnect: true,
-    resumeJobId: '', reconnectJobId: 'job-1', activeInstallId: '', deviceCheckGeneration: 0,
-    port: '54321', connecting: false, showing: true, jobId: 'job-1', message: '',
-    animateOverlay: change => change(),
-    completeRefreshConnection: () => calls.push(['refresh']),
-    refreshCatalogInstallState: async () => calls.push(['catalog']),
-    resumeInstall: async () => calls.push(['resumeInstall'])
+// All three current screens share InstallerSetup.connect. Exercise the real
+// port validation, live identity check and the fixed-port controller together.
+function manualConnection(f, failure) {
+  const { loadEts } = require('./load_ets.cjs');
+  class Bridge {
+    async connect(port) {
+      if (failure === 'offline') return false;
+      f.linked = true; f.active = port;
+      return true;
+    }
+    connectionFailureMessage() { return 'closed'; }
+    async udid() { if (failure === 'identity') throw Error('identity'); }
+  }
+  const { InstallerSetup } = loadEts('installer/InstallerSetup', {
+    '../jobs/HdcDeviceBridge': { HdcDeviceBridge: Bridge },
+    '../jobs/FixedDebugPort': { FixedDebugPort: f.controller }
   });
-  return { ui, calls, run: () => ui[name]() };
+  return InstallerSetup.connect({}, failure === 'port' ? '65536' : '54321');
 }
 test('random ports reject overflow without bias and accept both valid endpoints', () => {
   const f = fixture();
@@ -141,35 +117,25 @@ test('manual reconnect after exhausted retries restores the desired port without
   assert.equal(f.controller.phase, 'ready');
   assert.deepEqual(f.resume, ['waiting_device']);
 });
-for (const file of ['Index', 'Detail', 'components/InstallPrompts']) {
-  test(file + ' successful manual connection restarts exhausted fixed port recovery', async () => {
+for (const failure of ['', 'offline', 'identity', 'port']) {
+  test('shared manual connection after exhausted recovery: ' + (failure || 'verified'), async () => {
     const f = fixture(); f.linked = false; f.controller.configure({}); await tick(); await f.run();
     await f.retry(); await f.retry();
     assert.equal(f.probes, 3); assert.equal(f.controller.phase, 'waiting');
-    const connection = reconnectUI(f, file, true);
-    await connection.run();
-    const operations = connection.calls.map(row => row[0]);
-    assert.deepEqual(connection.calls[0], ['connect', 54321]);
-    assert.equal(operations.filter(operation => operation === 'wake').length, 1);
-    assert.ok(operations.indexOf('wake') > operations.indexOf('connect'));
-    assert.ok(operations.indexOf('wake') < operations.findIndex(operation =>
-      ['refresh', 'catalog', 'resume', 'resumeInstall'].includes(operation)));
-    assert.equal(connection.ui.showReconnect && connection.ui.showing, false);
-    await f.run();
-    assert.deepEqual(f.applied, [45678]);
-    assert.equal(f.controller.phase, 'ready');
-    assert.deepEqual(f.resume, ['waiting_device']);
-  });
-  test(file + ' failed manual connection leaves exhausted recovery waiting', async () => {
-    const f = fixture(); f.linked = false; f.controller.configure({}); await tick(); await f.run();
-    await f.retry(); await f.retry();
-    const connection = reconnectUI(f, file, false);
-    await connection.run(); await f.run();
-    assert.deepEqual(connection.calls, [['connect', 54321]]);
-    assert.equal(f.probes, 3); assert.equal(f.applied.length, 0);
-    assert.equal(f.controller.phase, 'waiting');
-    assert.equal(connection.ui.showReconnect && connection.ui.showing, true);
-    assert.equal(file === 'components/InstallPrompts' ? connection.ui.message : connection.ui.reconnectMessage, 'closed');
+    if (failure) {
+      await assert.rejects(manualConnection(f, failure),
+        failure === 'port' ? /1024/ : failure === 'offline' ? /closed/ : /identity/);
+      await f.run();
+      assert.equal(f.probes, 3); assert.equal(f.applied.length, 0);
+      assert.equal(f.controller.phase, 'waiting');
+    } else {
+      await manualConnection(f, failure);
+      assert.equal(f.active, 54321);
+      await f.run();
+      assert.deepEqual(f.applied, [45678]);
+      assert.equal(f.controller.phase, 'ready');
+      assert.deepEqual(f.resume, ['waiting_device']);
+    }
   });
 }
 test('a transient setting failure retries without requiring another user click', async () => {

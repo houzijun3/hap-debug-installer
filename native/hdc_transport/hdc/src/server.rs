@@ -466,28 +466,6 @@ pub async fn run_server_mode(
     tcp_map: TcpMap,
     usb_map: UsbMap,
 ) -> io::Result<()> {
-    run_server(addr_str, connect_map, tcp_map, usb_map, true).await
-}
-
-/// The app owns both ends of the loopback connection and uses standard HDC.
-/// Waiting for a possible IDE header deadlocks with that client's server-first
-/// handshake until the 800ms sniff timeout expires, once for EVERY command.
-pub async fn run_embedded_server_mode(
-    addr_str: &str,
-    connect_map: ConnectMap,
-    tcp_map: TcpMap,
-    usb_map: UsbMap,
-) -> io::Result<()> {
-    run_server(addr_str, connect_map, tcp_map, usb_map, false).await
-}
-
-async fn run_server(
-    addr_str: &str,
-    connect_map: ConnectMap,
-    tcp_map: TcpMap,
-    usb_map: UsbMap,
-    detect_ide_clients: bool,
-) -> io::Result<()> {
     // Normalize IPv4-mapped/unbracketed IPv6 forms (e.g. "::ffff:127.0.0.1:8710"
     // as shown by netstat), then create the socket in the address's own family.
     let addr: std::net::SocketAddr = crate::parser::normalize_listen_addr(addr_str)
@@ -506,13 +484,28 @@ async fn run_server(
 
     let forward_map: ForwardMap = Arc::new(Mutex::new(HashMap::new()));
 
-    // Start USB device monitor
-    let cm = connect_map.clone();
-    let tm = tcp_map.clone();
-    let um = usb_map.clone();
-    let fm = forward_map.clone();
-    tokio::spawn(usb_device_monitor(cm, tm, um, fm));
+    // Only the standalone host supports USB. The embedded installer is loopback TCP only.
+    tokio::spawn(usb_device_monitor(connect_map.clone(), tcp_map.clone(), usb_map.clone(), forward_map.clone()));
+    serve(listener, connect_map, tcp_map, usb_map, forward_map, true).await
+}
 
+pub async fn run_embedded_server_mode(
+    listener: TcpListener,
+    connect_map: ConnectMap,
+    tcp_map: TcpMap,
+) -> io::Result<()> {
+    // Skip IDE sniffing: our client expects a server-first handshake.
+    serve(listener, connect_map, tcp_map, UsbMap::new(), Arc::new(Mutex::new(HashMap::new())), false).await
+}
+
+async fn serve(
+    listener: TcpListener,
+    connect_map: ConnectMap,
+    tcp_map: TcpMap,
+    usb_map: UsbMap,
+    forward_map: ForwardMap,
+    detect_ide_clients: bool,
+) -> io::Result<()> {
     loop {
         let (stream, addr) = listener.accept().await?;
         info!("accepted client {addr}");
@@ -4432,7 +4425,12 @@ async fn process_usb_device_changes(
     }
 }
 
+#[cfg(test)]
+pub(super) static USB_MONITORS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 async fn usb_device_monitor(connect_map: ConnectMap, tcp_map: TcpMap, usb_map: UsbMap, forward_map: ForwardMap) {
+    #[cfg(test)]
+    USB_MONITORS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let known_devices = Arc::new(tokio::sync::Mutex::new(HashSet::new()));
 
     // Attempt to use libusb hotplug events; fall back to polling if unavailable.

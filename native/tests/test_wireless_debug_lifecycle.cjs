@@ -9,8 +9,8 @@ const tick = () => new Promise(resolve => setImmediate(resolve));
 function deferred() {
   let resolve; const promise = new Promise(yes => { resolve = yes; }); return { promise, resolve };
 }
-function fixture() {
-  const f = { jobs: [], rows: [], running: [], linked: true, busy: false, releases: 0,
+function fixture(configure = true) {
+  const f = { jobs: [], rows: [], running: [], linked: true, busy: false, releases: 0, stops: 0, host: true,
     remote:false,nativeBusy:false,timers:new Map(), restores: [], resumed: [], storage: new Map(), reads: () => Promise.resolve(f.jobs) };
   const Bridge = class {
     static busy() { return f.busy; }
@@ -19,9 +19,19 @@ function fixture() {
     static hasSessions(){return f.linked||f.remote;}
     static releasePending=false;
     static setIdleHandler(callback) { f.idle = callback; }
-    static async releaseWhenIdle(allowed) {
-      if(f.nativeBusy){Bridge.releasePending=true;return false;}
-      if(!f.busy&&allowed()){Bridge.releasePending=false;if(f.linked||f.remote)f.releases++;f.linked=false;f.remote=false;return true;}return false;
+    static hasHostWork() { return !!f.work; }
+    static needsShutdown() { return f.host || f.linked || f.remote || Bridge.releasePending; }
+    static async shutdownHost(path, allowed) {
+      await Promise.resolve();
+      if (f.busy || !allowed()) return false;
+      assert.equal(path, '/files');
+      if (f.stopGate) await f.stopGate.promise;
+      if (f.nativeBusy) { Bridge.releasePending = true; return false; }
+      Bridge.releasePending = false;
+      if (f.linked || f.remote) f.releases++;
+      f.host = f.linked = f.remote = false;
+      f.stops++;
+      return true;
     }
     async savedPort(){return 54321;}
     restoreSavedLink(allowed) {
@@ -36,20 +46,20 @@ function fixture() {
   }).outputText, { exports, setTimeout:fn=>{const id=f.timers.size+1;f.timers.set(id,fn);return id;},clearTimeout:id=>f.timers.delete(id),AppStorage: {
     get: key => f.storage.get(key), setOrCreate: (key, value) => f.storage.set(key, value) },
     require: name => ({
-      './DeviceNetwork':{DeviceNetwork:{signature:'wifi-1',subscribe:()=>1}},
-      './FixedDebugPort': { FixedDebugPort: { configure() {}, idle() {}, onForeground() {}, onBackground() {} } },
+      './DeviceNetwork':{DeviceNetwork:{signature:'wifi-1',subscribe:()=>1,unsubscribe(){}}},
+      './FixedDebugPort': { FixedDebugPort: { configure() {}, dispose() {}, idle() {}, onForeground() {}, onBackground() {} } },
       './ForegroundIdle': { ForegroundIdle: { defer: (_key, fn) => fn(), cancel() {} } },
       './HdcDeviceBridge': { HdcDeviceBridge: Bridge },
       './JobStore': { JobStore: { open: async () => ({ listAll: () => f.reads() }) } },
       './JobScheduler': { JobScheduler: { runningJobIds: () => f.running } },
       './InstallTaskState': { InstallTaskState: {
-        snapshot: () => f.rows, subscribe: callback => { f.changed = callback; return 1; } } },
+        snapshot: () => f.rows, unsubscribe: () => { f.changed = undefined; }, subscribe: callback => { f.changed = callback; return 1; } } },
       './InstallJob': { InstallStage: { WAITING_DEVICE: 'waiting_device' } },
       './RecoveryPlanner': { isPending: stage => stage !== 'installed' && stage !== 'terminal_error' },
       './InstallCoordinator': { InstallCoordinator: {
         conditionReady: async (_, stage) => { f.resumed.push(stage); } } }
     })[name] || {} });
-  f.lifecycle = exports.WirelessDebugLifecycle; f.lifecycle.configure({}); return f;
+  f.lifecycle = exports.WirelessDebugLifecycle; if (configure) f.lifecycle.configure({filesDir:'/files'}); return f;
 }
 test('background with no tasks releases the idle device link', async () => {
   const f = fixture(); f.lifecycle.onBackground(); await tick();
@@ -114,4 +124,112 @@ test('failed saved-port restoration has one physical-network budget across repea
  for(let i=0;i<10;i++){f.lifecycle.onForeground();await tick();}
  assert.equal(f.restores.length,3);
  f.linked=true;f.lifecycle.onForeground();await tick();assert.equal(f.restores.length,4);f.restores[3].resolve(true);await tick();
+});
+
+test('background releases a host even after failed connections in the same background period', async () => {
+  const f = fixture();
+  f.linked = false;
+  f.lifecycle.onBackground(); await tick();
+  assert.equal(f.stops, 1);
+  f.idle(); await tick();
+  assert.equal(f.stops, 1);
+  f.host = true; f.idle(); await tick();
+  assert.equal(f.stops, 2);
+});
+
+test('last window disposal waits for background work and releases its observers', async () => {
+  const f = fixture();
+  f.work = true; f.lifecycle.onBackground(); f.lifecycle.dispose(); await tick();
+  assert.equal(f.stops, 0);
+  f.work = false; f.busy = true; f.idle(); await tick();
+  assert.equal(f.stops, 0);
+  f.busy = false; f.idle(); await tick();
+  assert.equal(f.stops, 1);
+  assert.equal(f.idle, undefined);
+  assert.equal(f.changed, undefined);
+});
+
+test('a new foreground owner waits for in-flight shutdown before restoring its link', async () => {
+  const f = fixture(); f.stopGate = deferred();
+  f.lifecycle.onBackground(); await tick(); f.lifecycle.dispose();
+  f.lifecycle.configure({filesDir:'/files'}); f.lifecycle.onForeground(); await tick();
+  assert.equal(f.restores.length, 0);
+  f.stopGate.resolve(); await tick();
+  assert.equal(f.stops, 1);
+  assert.equal(f.restores.length, 1);
+  f.restores[0].resolve(true); await tick();
+  assert.equal(f.linked, true);
+  assert.equal(typeof f.idle, 'function');
+});
+
+test('return before native shutdown cancels the stale request', async () => {
+  const f = fixture(); f.lifecycle.onBackground(); f.lifecycle.onForeground(); await tick();
+  assert.equal(f.stops, 0);
+  assert.equal(f.restores.length, 1);
+  f.restores[0].resolve(true); await tick();
+  assert.equal(f.linked, true);
+});
+
+test('setup does not start a restore and only the last guide window releases HDC', async () => {
+  const f = fixture(false);
+  const main = { filesDir: '/files', abilityInfo: { name: 'EntryAbility' } };
+  const file = { filesDir: '/files', abilityInfo: { name: 'InstallAbility' } };
+  f.lifecycle.guideFocus(main); f.lifecycle.guideFocus(file);
+  f.lifecycle.guideBlur(main); f.lifecycle.guideBlur(main); await tick();
+  assert.equal(f.stops, 0);
+  f.lifecycle.guideBlur(file); await tick();
+  assert.equal(f.stops, 1);
+  assert.equal(f.restores.length, 0);
+  assert.equal(f.idle, undefined);
+});
+
+test('main and installation windows share one host, including a background update after shutdown', async () => {
+  const { loadEts } = require('./load_ets.cjs');
+  const ops = [];
+  const ack = deferred();
+  const { HdcDeviceBridge: Bridge } = loadEts('jobs/HdcDeviceBridge', {
+    'libhap_core.so': { hdcCommand: async (_, op) => {
+      ops.push(op);
+      if (op === 4) await ack.promise;
+      return '';
+    } }
+  });
+  const idle = { onForeground() {}, onBackground() {}, defer() {}, cancel() {} };
+  const module = loadEts('jobs/WirelessDebugLifecycle', {
+    './HdcDeviceBridge': { HdcDeviceBridge: Bridge },
+    './ForegroundIdle': { ForegroundIdle: idle },
+    './InstallTaskState': { InstallTaskState: { subscribe: () => 1, unsubscribe() {}, snapshot: () => [] } },
+    './FixedDebugPort': { FixedDebugPort: { configure() {}, onForeground() {}, onBackground() {}, idle() {}, dispose() {} } },
+    './JobScheduler': { JobScheduler: { runningJobIds: () => [] } }
+  });
+  const service = { configure() {}, dispose() {}, onForeground() {} };
+  const { InstallerRuntime: runtime } = loadEts('installer/InstallerRuntime', {
+    '@kit.BasicServicesKit': { deviceInfo: { productModel: 'test', marketName: 'test' } },
+    '../jobs/DeviceInstallTarget': { DeviceInstallTarget: { displayFact: value => value } },
+    '../jobs/WirelessDebugLifecycle': module,
+    '../jobs/DeviceNetwork': { DeviceNetwork: { start: async () => {}, dispose() {} } },
+    '../jobs/ForegroundIdle': { ForegroundIdle: idle },
+    '../jobs/InstallCoordinator': { InstallCoordinator: service },
+    '../jobs/BackgroundInstallTask': { BackgroundInstallTask: service },
+    '../data/AccountService': { AccountService: service }
+  });
+  const main = { filesDir: '/files', abilityInfo: { name: 'EntryAbility' } };
+  const file = { filesDir: '/files', abilityInfo: { name: 'InstallAbility' } };
+  runtime.foreground(main); runtime.foreground(file);
+  const bridge = new Bridge(main);
+  await bridge.command(2);
+  runtime.dispose(file); await tick();
+  assert.deepEqual(ops, [2]);
+  runtime.background(main); await tick();
+  assert.deepEqual(ops, [2, 25, 29]);
+  const job = Bridge.withHostWork(async () => {
+    await bridge.command(2); await tick();
+    await bridge.command(4);
+  });
+  await tick(); await tick();
+  runtime.dispose(main); await tick();
+  assert.deepEqual(ops, [2, 25, 29, 2, 4]);
+  ack.resolve(); await job; await tick();
+  assert.deepEqual(ops, [2, 25, 29, 2, 4, 29]);
+  assert.equal(Bridge.needsShutdown(), false);
 });

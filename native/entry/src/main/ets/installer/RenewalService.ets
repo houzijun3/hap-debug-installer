@@ -27,7 +27,7 @@ export class RenewalService {
   static async updates(work: () => Promise<void>): Promise<void> {
     await RenewalService.waitForCurrent();
     if (RenewalService.paused() || RenewalService.pending) throw new Error('请先完成当前安装');
-    RenewalService.pending = work().finally(() => { RenewalService.pending = undefined; });
+    RenewalService.pending = HdcDeviceBridge.withHostWork(work).finally(() => { RenewalService.pending = undefined; });
     await RenewalService.pending;
   }
   static async checkResult(context: common.UIAbilityContext, bundle: string): Promise<void> {
@@ -116,7 +116,7 @@ export class RenewalService {
 
   static run(context: common.UIAbilityContext): Promise<void> {
     if (RenewalService.pending) return RenewalService.pending;
-    RenewalService.pending = RenewalService.runLocked(context)
+    RenewalService.pending = HdcDeviceBridge.withHostWork(() => RenewalService.runLocked(context))
       .finally(() => { RenewalService.pending = undefined; });
     return RenewalService.pending;
   }

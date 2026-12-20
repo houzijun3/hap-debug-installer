@@ -32,6 +32,7 @@ export default class EntryAbility extends UIAbility {
     if (InstallerRuntime.visible(this.context)) InstallerRuntime.background(this.context);
   }
   onDestroy(): void {
+    FirstRun.blur(this.context);
     InstallRequests.update = undefined;
     const unused = InstallRequests.takeLocal();
     InstallRequests.takeLocalFailure();

@@ -101,7 +101,7 @@ function renewalFixture() {
  const f={account:{userId:'u',teamId:'t'},rows:[],calls:[],pending:new Map(),interactive:false};
  const account=JSON.stringify(['u','t']);const self='io.github.houzijun3.hapdebuginstaller';
  f.make=(bundle)=>({bundleName:bundle,account,autoRenew:true,sha256:'a'.repeat(64),originalPath:'/sandbox/'+bundle+'.hap',versionCode:7,installedAt:100,fingerprint:'A'.repeat(64),expiresAt:Date.now()/1000+86400,retryAfter:0,pendingJobId:''});
- class Bridge{static deviceLinked(){return !f.offline;}async connected(){return !f.offline;}
+ class Bridge{static async withHostWork(work){return work();} static deviceLinked(){return !f.offline;}async connected(){return !f.offline;}
   async installedState(){if (!f.state) throw Error('incomplete list');return f.state;}
   async installedSigningIdentity(b){if(f.missing)return undefined;if(f.preflight)await f.preflight();return f.actual||{versionCode:7,updateTime:100,fingerprint:'A'.repeat(64)};}}
  const store={get:async id=>f.pending.get(id),save:async job=>{f.pending.set(job.id,job);},forget:async id=>f.pending.delete(id),listAll:async()=>[...f.pending.values()]};

@@ -1174,6 +1174,12 @@ pub extern "C" fn qingqi_hdc_command(
         }
         if matches!(operation, 19..=22 | 24) { return Err("Only this device is supported".into()); }
         let _lock = hdc_target::COMMAND_LOCK.lock().map_err(|_| "HDC command lock poisoned")?;
+        // Internal stop runs off the UI thread, behind any committing command.
+        // It must not fall through to start(), even when no device ever connected.
+        if operation == 29 {
+            qingqi_hdc_transport::shutdown().map_err(|e| format!("HDC shutdown: {e}"))?;
+            return Ok(String::new());
+        }
         let argument = raw;
         if operation == 23 {
             let dropped=match hdc_target::local() {

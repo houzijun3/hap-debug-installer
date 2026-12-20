@@ -1,4 +1,5 @@
 import { common } from '@kit.AbilityKit';
+import { WirelessDebugLifecycle } from '../jobs/WirelessDebugLifecycle';
 import { preferences } from '@kit.ArkData';
 
 export enum GuideStep {
@@ -13,9 +14,11 @@ export class FirstRun {
     catch (_) { throw new Error('无法读取首次设置'); }
   }
   static focus(context: common.UIAbilityContext): void {
+    if (!FirstRun.complete(context)) WirelessDebugLifecycle.guideFocus(context);
     AppStorage.setOrCreate<string>('guideOwner', context.abilityInfo.name);
   }
   static blur(context: common.UIAbilityContext): void {
+    WirelessDebugLifecycle.guideBlur(context);
     if (AppStorage.get<string>('guideOwner') === context.abilityInfo.name) AppStorage.setOrCreate<string>('guideOwner', '');
   }
   static read(context: common.UIAbilityContext): GuideStep {

@@ -70,6 +70,7 @@ function setupFixture() {
   const holds = new Set();
   const f = { state, account: { userId: 'user', teamId: 'team' }, rows: [], own: 0, checks: 0, logins: 0 };
   class Bridge {
+    static async withHostWork(work) { return work(); }
     async connected() { return !f.offline; }
     async udid() { return 'test'; }
     connectionFailureMessage() { return '离线'; }

@@ -44,6 +44,18 @@ function fixture(responses, savedPort = 0, fixed = undefined) {
     Bridge: exports.HdcDeviceBridge,native,calls, get savedPort() { return savedPort; }, get fixed() { return JSON.parse(fixedText); } };
 }
 
+test('shutdown host is a separate lifecycle operation and clears local state', async () => {
+  const f = fixture(['[Info] stopped']);
+  f.Bridge.linked = true;
+  f.Bridge.activePort = 38710;
+  f.Bridge.sessions.add('local');
+  assert.equal(await f.Bridge.shutdownHost('/data/app/files', () => true), true);
+  assert.deepEqual(f.calls, [[29, '']]);
+  assert.equal(f.Bridge.deviceLinked(), false);
+  assert.equal(f.Bridge.connectedPort(), 0);
+  assert.equal(f.Bridge.hasSessions(), false);
+});
+
 test('fixed settings persist separately from the last successfully connected port', async () => {
   const f = fixture([], 5555);
   await f.bridge.saveFixedPortSettings({ enabled: true, port: 45678 });
@@ -250,4 +262,35 @@ test('revoked consent blocks discovery starts but still allows native cancellati
  await assert.rejects(B.discoveryCommand({filesDir:'/data'},21,'start:privacy-id'),/consent/);
  await B.discoveryCommand({filesDir:'/data'},21,'stop:privacy-id');await B.discoveryCommand({filesDir:'/data'},25,'peers');
  assert.deepEqual(calls,[[21,'stop:privacy-id'],[25,'peers']]);assert.equal(B.busy(),false);
+});
+
+test('new commands wait for shutdown and mark the next host even on connection failure', async () => {
+  let finish;
+  const f = fixture([new Promise(resolve => { finish = resolve; }), new Error('offline')], 54321);
+  const stop = f.Bridge.shutdownHost('/data/app/files', () => true);
+  await new Promise(resolve => setImmediate(resolve));
+  const next = f.bridge.command(1, '54321');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.calls, [[29, '']]);
+  finish('');
+  assert.equal(await stop, true);
+  await assert.rejects(next, /offline/);
+  assert.equal(f.Bridge.needsShutdown(), true);
+  assert.equal(f.savedPort, 54321);
+  assert.deepEqual(f.calls, [[29, ''], [1, '54321']]);
+});
+
+test('nested host workflows prevent an idle shutdown and notify on exception', async () => {
+  const f = fixture(['']);
+  const idle = [];
+  f.Bridge.setIdleHandler(() => idle.push(f.Bridge.hasHostWork()));
+  await assert.rejects(f.Bridge.withHostWork(async () => {
+    await f.Bridge.withHostWork(async () => {});
+    assert.equal(await f.Bridge.shutdownHost('/files', () => true), false);
+    throw Error('cancelled');
+  }), /cancelled/);
+  assert.deepEqual(idle, [true, false]);
+  assert.equal(f.calls.length, 0);
+  assert.equal(await f.Bridge.shutdownHost('/files', () => true), true);
+  assert.equal(f.Bridge.needsShutdown(), false);
 });

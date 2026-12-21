@@ -1,6 +1,6 @@
 import { curves } from '@kit.ArkUI';
 
-// Only the home window and guide opt into these effects. No global animation clock.
+// Shared timing for the home window, guide and package details. No global animation clock.
 export class Motion {
   static readonly color: number = 160;
   static readonly content: number = 220;

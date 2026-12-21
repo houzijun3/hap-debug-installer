@@ -94,3 +94,82 @@ test('the welcome ripple expands from the tap to the far corner and resets after
   assert.equal(lights.canvas.arcs.length, 0);
   lights.stop();
 });
+
+const { DetailsTransition } = loadEts('installer/DetailsTransition', { '../theme/Motion': { Motion } });
+
+function detailsFixture() {
+  const panel = new DetailsTransition();
+  const animations = [];
+  const ui = { animateTo(options, change) {
+    assert.ok(panel.mounted && panel.moving, 'review must be locked before either animation');
+    animations.push(options);
+    change();
+  }};
+  return { panel, animations, ui };
+}
+
+test('package details keep review locked until the return finishes and ignore repeated taps', () => {
+  const { panel, animations, ui } = detailsFixture();
+  for (let i = 0; i < 3; ++i) {
+    panel.move(ui, true, false);
+    panel.move(ui, true, false);
+    assert.equal(animations.length, 1);
+    const enter = animations.shift();
+    assert.equal(enter.duration, 320);
+    assert.equal(panel.progress, 1);
+    enter.onFinish();
+    assert.ok(panel.mounted && !panel.moving);
+    panel.move(ui, false, false);
+    panel.move(ui, false, false);
+    panel.move(ui, true, false);
+    assert.equal(animations.length, 1);
+    const leave = animations.shift();
+    assert.equal(leave.duration, 280);
+    assert.ok(panel.mounted && panel.moving);
+    leave.onFinish();
+    assert.ok(!panel.mounted && !panel.moving);
+    assert.equal(panel.progress, 0);
+  }
+});
+
+test('back during entry reverses the animation and stale callbacks cannot reopen a dismissed package', () => {
+  const { panel, animations, ui } = detailsFixture();
+  panel.move(ui, true, false);
+  panel.move(ui, false, false);
+  animations[0].onFinish();
+  assert.ok(panel.moving && panel.mounted);
+  assert.equal(panel.progress, 0);
+  animations[1].onFinish();
+  assert.equal(panel.mounted, false);
+  panel.move(ui, true, false);
+  panel.settle(false);
+  animations[2].onFinish();
+  assert.equal(panel.mounted, false);
+  assert.equal(panel.progress, 0);
+});
+
+test('a previous package returning late cannot unlock a new package review', () => {
+  const { panel, animations, ui } = detailsFixture();
+  panel.move(ui, true, true);
+  panel.move(ui, false, false);
+  panel.settle(false);
+  panel.move(ui, true, false);
+  animations[0].onFinish();
+  assert.ok(panel.moving && panel.mounted);
+  animations[1].onFinish();
+  assert.ok(!panel.moving && panel.mounted);
+});
+
+test('reduced motion, instant completion and animation failure always leave a usable page', () => {
+  const { panel, animations, ui } = detailsFixture();
+  for (const open of [true, false]) {
+    panel.move(ui, open, true);
+    assert.equal(panel.mounted, open);
+    assert.equal(panel.moving, false);
+  }
+  assert.equal(animations.length, 0);
+  panel.move({ animateTo(options, change) { change(); options.onFinish(); } }, true, false);
+  assert.ok(panel.mounted && !panel.moving);
+  panel.move({ animateTo() { throw Error('no animation'); } }, false, false);
+  assert.ok(!panel.mounted && !panel.moving);
+});

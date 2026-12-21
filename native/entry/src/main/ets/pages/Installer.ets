@@ -1,3 +1,5 @@
+import accessibility from '@ohos.accessibility';
+import { DetailsTransition } from '../installer/DetailsTransition';
 import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { KeyCode } from '@kit.InputKit';
 import { PackageDetails } from '../installer/PackageDetails';
@@ -55,7 +57,13 @@ struct Installer {
   @State private updating: boolean = false;
   @State private report: PermissionReport = new PermissionReport();
   private packageDetails: PackageDetails = new PackageDetails();
-  @State private showingDetails: boolean = false;
+  @State private details: DetailsTransition = new DetailsTransition();
+  private reducedMotion: boolean = false;
+  private watchingMotion: boolean = false;
+  private motionChanged = (reduced: boolean): void => {
+    this.reducedMotion = reduced;
+    if (reduced && this.details.moving) this.details.settle(this.details.progress === 1);
+  };
   private candidate?: Candidate;
   @State private releaseText: string = '';
   @State private versionText: string = '';
@@ -138,14 +146,29 @@ struct Installer {
     this.readRequest();
   }
   onPageShow(): void {
+    if (!this.watchingMotion) {
+      try {
+        this.motionChanged(accessibility.isAnimationReduceEnabledSync());
+        accessibility.onAnimationReduceStateChange(this.motionChanged);
+        this.watchingMotion = true;
+      } catch (_) {}
+    }
     this.paint();
     this.geometry(this.viewportWidth, this.viewportHeight);
     this.frame.watch(this.getUIContext(), () => this.geometry(this.viewportWidth, this.viewportHeight));
     if (!this.request && !this.closing) this.readRequest();
   }
-  onPageHide(): void { this.frame.stop(); }
-  aboutToDisappear(): void {
+  onPageHide(): void {
     this.frame.stop();
+    if (this.watchingMotion) {
+      try { accessibility.offAnimationReduceStateChange(this.motionChanged); } catch (_) {}
+      this.watchingMotion = false;
+    }
+    if (this.details.moving) this.details.settle(this.details.progress === 1);
+  }
+  aboutToDisappear(): void {
+    this.onPageHide();
+    this.details.settle(false);
     this.disposed = true; this.generation++;
     this.approval?.cancel(); this.approval = undefined;
     if (this.request && this.installed && this.stage !== 'installing' && this.stage !== 'success') {
@@ -171,7 +194,7 @@ struct Installer {
     if (request && this.local) request.id = -1;
     if (!request || this.request || (this.local && !InstallRequests.localPending())) return;
     this.submitting = false; this.approval = undefined; this.updating = false; this.savedResult = undefined;
-    this.showingDetails = false;
+    this.details.settle(false);
     this.packageDetails = new PackageDetails();
     this.report = new PermissionReport();
     this.sizes.permission = 0; this.sizes.notes = 0; this.notesHeight = 0;
@@ -335,7 +358,7 @@ struct Installer {
   private async execute(confirm: boolean): Promise<void> {
     if (this.submitting || this.closing || this.disposed || !this.request) return;
     const approval = this.approval;
-    if (confirm && (this.showingDetails || this.stage !== 'ready' || !approval || !this.installed)) return;
+    if (confirm && (this.details.mounted || this.stage !== 'ready' || !approval || !this.installed)) return;
     if (confirm && (!approval?.current() || !HdcDeviceBridge.deviceLinked())) {
       this.approval = undefined;
       await this.checkSetup(this.generation);
@@ -459,7 +482,7 @@ struct Installer {
   }
   private async cancel(): Promise<void> {
     if (this.closing || !this.request || !this.canCancel) return;
-    this.showingDetails = false;
+    this.details.settle(false);
     this.closing = true; this.generation++;
     this.approval?.cancel(); this.approval = undefined;
     try {
@@ -499,8 +522,12 @@ struct Installer {
     this.closing = false;
     if (!this.disposed) this.readRequest();
   }
+  private changeDetails(open: boolean): void {
+    if (this.disposed || this.closing || this.submitting || !PackageDetails.visible(this.stage, this.report.summary)) return;
+    this.details.move(this.getUIContext(), open, this.reducedMotion);
+  }
   onBackPress(): boolean {
-    if (this.showingDetails) { this.showingDetails = false; return true; }
+    if (this.details.mounted) { this.changeDetails(false); return true; }
     if (this.stage === 'success') this.finish(false); else this.cancel();
     return true;
   }
@@ -591,28 +618,37 @@ struct Installer {
           } else { this.action('取消', () => { this.cancel(); }) }
         }.width(this.layout.width).margin({ bottom: this.layout.bottom })
     }.padding({ left: this.layout.left, right: this.layout.right }).width('100%').height('100%')
-      .visibility(this.showingDetails && PackageDetails.visible(this.stage, this.report.summary) ? Visibility.Hidden : Visibility.Visible)
   }
 
   build() {
-    Stack({ alignContent: Alignment.TopEnd }) {
-      this.review()
-      if (PackageDetails.visible(this.stage, this.report.summary)) {
-        if (this.showingDetails) {
-          PackageDetailsPage({
-            details: this.packageDetails, title: this.title, pixels: this.pixels, dark: this.dark(),
-            layout: this.layout, back: () => { this.showingDetails = false; }
-          })
-        } else {
+    Stack() {
+      Stack({ alignContent: Alignment.TopEnd }) {
+        this.review()
+        if (PackageDetails.visible(this.stage, this.report.summary)) {
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph($r('sys.symbol.info_circle')).fontSize(22).fontColor([this.dark() ? '#EBEBEB' : '#191919'])
           }.width(44).height(44).backgroundColor(this.dark() ? '#191919' : '#FFFFFF')
             .margin({ top: this.layout.topInset + 8, right: this.layout.right + 16 })
             .accessibilityText('安装包详情')
-            .onClick(() => {
-              if (this.stage === 'ready' && !this.closing && !this.submitting) this.showingDetails = true;
-            })
+            .onClick(() => { this.changeDetails(true); })
         }
+      }.width('100%').height('100%')
+        .opacity(1 - this.details.progress)
+        .translate({ x: -12 * this.details.progress })
+        .scale({ x: 1 - 0.016 * this.details.progress, y: 1 - 0.016 * this.details.progress })
+        .hitTestBehavior(this.details.mounted ? HitTestMode.Block : HitTestMode.Default)
+        .accessibilityLevel(this.details.mounted ? 'no-hide-descendants' : 'auto')
+        .enabled(!this.details.mounted)
+      if (this.details.mounted && PackageDetails.visible(this.stage, this.report.summary)) {
+        Stack() {
+          PackageDetailsPage({
+            details: this.packageDetails, title: this.title, pixels: this.pixels, dark: this.dark(),
+            layout: this.layout, back: () => { this.changeDetails(false); }
+          })
+        }.width('100%').height('100%')
+          .translate({ x: 36 * (1 - this.details.progress) })
+          .opacity(this.details.progress)
+          .hitTestBehavior(this.details.moving ? HitTestMode.Block : HitTestMode.Default)
       }
     }.width('100%').height('100%').backgroundColor(InstallerWindow.background(this.dark()))
       .expandSafeArea(DeviceEnvironment.desktop() ? [] : [SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])

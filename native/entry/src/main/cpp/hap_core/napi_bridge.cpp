@@ -57,7 +57,7 @@ extern "C" int qingqi_hdc_command(const char* key_root, uint16_t port,
 
 namespace {
 
-napi_value ReadManifest(napi_env env, napi_callback_info info, bool pack_info) {
+napi_value ReadMetadata(napi_env env, napi_callback_info info, std::string (*read)(const std::string&)) {
   size_t argc = 1;
   napi_value arg = nullptr;
   if (napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr) != napi_ok || argc != 1) {
@@ -76,9 +76,7 @@ napi_value ReadManifest(napi_env env, napi_callback_info info, bool pack_info) {
     return nullptr;
   }
   try {
-    const auto manifest = pack_info ?
-      qingqi::hap::ReadPackInfo(std::string(path_bytes.data(), length)) :
-      qingqi::hap::ReadModuleJson(std::string(path_bytes.data(), length));
+    const auto manifest = read(std::string(path_bytes.data(), length));
     napi_value result = nullptr;
     if (napi_create_string_utf8(env, manifest.c_str(), manifest.size(), &result) != napi_ok) {
       napi_throw_error(env, nullptr, "Cannot return HAP manifest");
@@ -92,11 +90,15 @@ napi_value ReadManifest(napi_env env, napi_callback_info info, bool pack_info) {
 }
 
 napi_value ReadModule(napi_env env, napi_callback_info info) {
-  return ReadManifest(env, info, false);
+  return ReadMetadata(env, info, qingqi::hap::ReadModuleJson);
 }
 
 napi_value ReadPack(napi_env env, napi_callback_info info) {
-  return ReadManifest(env, info, true);
+  return ReadMetadata(env, info, qingqi::hap::ReadPackInfo);
+}
+
+napi_value NativeAbis(napi_env env, napi_callback_info info) {
+  return ReadMetadata(env, info, qingqi::hap::ReadNativeAbis);
 }
 
 // Only reports whether a structurally valid HAP signing block exists. It does
@@ -1059,6 +1061,7 @@ napi_value Init(napi_env env, napi_value exports) {
     {"rewriteArchive", nullptr, Rewrite, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"extractPackageEntry", nullptr, ExtractPackage, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"extractInstallArchive", nullptr, ImportArchive, nullptr, nullptr, nullptr, napi_default, nullptr},
+    {"readNativeAbis", nullptr, NativeAbis, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"readModuleJson", nullptr, ReadModule, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"readInstallPermissions", nullptr, ReadInstallPermissions, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"readPackInfo", nullptr, ReadPack, nullptr, nullptr, nullptr, napi_default, nullptr},

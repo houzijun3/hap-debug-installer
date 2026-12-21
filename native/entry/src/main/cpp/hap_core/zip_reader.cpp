@@ -9,6 +9,7 @@
 #include <fstream>
 #include <limits>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -239,6 +240,30 @@ bool PackageName(const std::string& name, bool include_shared) {
                                lower.compare(lower.size() - 4, 4, ".app") == 0 ||
                                (include_shared && lower.compare(lower.size() - 4, 4, ".hsp") == 0));
 }
+}
+
+std::string ReadNativeAbis(const std::string& hap_path) {
+  uint64_t size = 0, central = 0;
+  auto in = OpenHap(hap_path, size);
+  std::set<std::string> abis;
+  for (const auto& entry : ReadCentralDirectory(in, size, central)) {
+    const auto& name = entry.name;
+    if (name.compare(0, 5, "libs/") != 0 || name.size() < 11 ||
+        name.compare(name.size() - 3, 3, ".so") != 0) continue;
+    const auto slash = name.find('/', 5);
+    if (slash <= 5 || slash > 37 || slash + 4 >= name.size() ||
+        name.find_first_of("/\\", slash + 1) != std::string::npos) continue;
+    const auto abi = name.substr(5, slash - 5);
+    if (abi.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+        == std::string::npos) abis.insert(abi);
+    if (abis.size() > 32) throw std::runtime_error("Too many library architectures");
+  }
+  std::string result;
+  for (const auto& abi : abis) {
+    if (!result.empty()) result += ',';
+    result += abi;
+  }
+  return result;
 }
 
 std::vector<ArchiveEntry> ListPackageEntries(const std::string& archive_path, bool include_shared) {

@@ -6,9 +6,17 @@
 #include <iostream>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 int main(int argc, char** argv) {
   if (argc < 2) return 2;
+#ifdef _WIN32
+  // Preserve binary icon and archive bytes on Windows.
+  _setmode(_fileno(stdout), _O_BINARY);
+#endif
   try {
     if (argc >= 8 && std::string(argv[2]) == "rename" && argc % 2 == 0) {
       std::vector<std::pair<std::string, std::string>> replacements;
@@ -31,6 +39,8 @@ int main(int argc, char** argv) {
       const std::vector<uint8_t> icon = qingqi::hap::ReadHapIcon(argv[1], argv[3]);
       std::cout.write(reinterpret_cast<const char*>(icon.data()),
                       static_cast<std::streamsize>(icon.size()));
+    } else if (argc == 3 && std::string(argv[2]) == "abis") {
+      std::cout << qingqi::hap::ReadNativeAbis(argv[1]);
     } else if (argc == 3 && std::string(argv[2]) == "block") {
       const auto block = qingqi::hap::InspectSigningBlock(argv[1]);
       std::cout << block.version << ',' << block.block_count << ',' <<

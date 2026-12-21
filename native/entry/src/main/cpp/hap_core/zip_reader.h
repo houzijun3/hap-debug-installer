@@ -18,6 +18,9 @@ void RewriteArchive(const std::string& input, const std::string& output,
                     const std::vector<std::pair<std::string, std::string>>& replacements,
                     const std::string& previous_bundle = "", const std::string& next_bundle = "");
 
+// Comma-separated ABI directories, without reading library contents.
+std::string ReadNativeAbis(const std::string& hap_path);
+
 // Reads only the manifest entry. It never extracts arbitrary ZIP paths and
 // caps both compressed and expanded metadata before allocation.
 std::string ReadModuleJson(const std::string& hap_path);

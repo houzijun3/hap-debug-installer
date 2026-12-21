@@ -65,6 +65,15 @@ class HapReaderTest(unittest.TestCase):
         path.write_bytes(raw[:central] + block + raw[central:eocd] + footer)
         return path
 
+    def test_native_abis_only_from_library_paths(self):
+        path = self.create_hap("native.hap", "{}")
+        with zipfile.ZipFile(path, "a") as archive:
+            for name in ["libs/arm64-v8a/a.so", "libs/arm64-v8a/b.so", "libs/x86_64/a.so",
+                         "assets/libs/fake/a.so", "libs/../a.so", "libs/abc/a.so.bak", "libs/nested/a/b.so"]:
+                archive.writestr(name, b"payload")
+        result = subprocess.run([str(self.cli), str(path), "abis"], capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout, "arm64-v8a,x86_64")
+
     def test_stored_and_deflated_manifest(self):
         content = json.dumps({"app": {"bundleName": "com.example.test"}},
                              ensure_ascii=False)

@@ -9,11 +9,13 @@ export class InstallerLayout {
   button: number;
   gap: number;
   topInset: number;
+  bottomInset: number;
   left: number;
   right: number;
   contentWidth: number;
   constructor(w: number, h: number, top: number = 0, bottom: number = 0, left: number = 0, right: number = 0) {
     this.topInset = top;
+    this.bottomInset = bottom;
     this.left = left;
     this.right = right;
     w = Math.max(1, w - left - right);

@@ -1,3 +1,4 @@
+import { UpdateProgress } from './UpdateProgress';
 import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
@@ -58,6 +59,7 @@ export class Updates {
       else rows[index] = row;
     }
     this.set('sources', JSON.stringify(rows));
+    if (remove) UpdateProgress.clear(row.bundle);
     AppStorage.setOrCreate<number>('updateRevision', (AppStorage.get<number>('updateRevision') ?? 0) + 1);
   }
   async network(): Promise<boolean> {
@@ -152,12 +154,16 @@ export class Updates {
       return Policy.manifest(String(response.result), item.name);
     } finally { client.destroy(); }
   }
-  async download(url: string, digest: string, size: number = 0): Promise<string> {
+  async download(url: string, digest: string, size: number = 0, progress?: UpdateProgress): Promise<string> {
     Policy.https(url);
     if (size > 2147483648) throw new Error('文件超出安装上限');
     const key = Policy.sha(digest) || Date.now() + '-' + Math.random();
     const path = this.context.cacheDir + '/release-' + key + '.hap';
-    if (digest && fileIo.accessSync(path) && (await hash.hash(path, 'sha256')).toLowerCase() === digest) return path;
+    if (digest && fileIo.accessSync(path)) {
+      progress?.stage('正在校验');
+      if ((await hash.hash(path, 'sha256')).toLowerCase() === digest) return path;
+    }
+    progress?.downloaded(0, size);
     const part = path + '.' + Math.random() + '.tmp';
     const client = http.createHttp();
     try {
@@ -172,11 +178,13 @@ export class Updates {
             if (length > (size || 536870912) || fileIo.writeSync(file.fd, data) !== data.byteLength) failed = true;
           } catch (_) { failed = true; }
           if (failed) client.destroy();
+          else progress?.downloaded(length, size);
         });
         const code = await client.requestInStream(url, { usingCache: false, readTimeout: 120000,
           connectTimeout: 15000, maxRedirects: url.startsWith('https://github.com/') ? 4 : 0 });
         if (failed || code !== 200 || !length || (size && length !== size)) throw new Error('下载未完成，请检查网络或可用空间');
       } finally { fileIo.closeSync(file); }
+      progress?.stage('正在校验');
       if (digest && (await hash.hash(part, 'sha256')).toLowerCase() !== digest) throw new Error('SHA-256 不匹配，已拒绝安装');
       fileIo.renameSync(part, path);
       return path;

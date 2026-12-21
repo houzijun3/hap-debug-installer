@@ -8,6 +8,8 @@ import { localDate } from '../data/LocalDate';
 import { RenewalPolicy } from '../installer/RenewalPolicy';
 import { debugCertificates, DebugCertificate } from '../data/DebugCertificates';
 import { cleanFailure, isCertificateLimit } from '../data/CertificateQuota';
+import { UpdateFrame, UpdateProgress } from '../updates/UpdateProgress';
+import { UpdateMeter } from '../components/UpdateMeter';
 import { Candidate, UpdateFlow } from '../updates/UpdateFlow';
 import { Updates } from '../updates/Updates';
 import { Policy, Source, SELF_REPO, SELF_BUNDLE, PERIOD } from '../updates/Policy';
@@ -17,8 +19,9 @@ import { picker, fileIo } from '@kit.CoreFileKit';
 import { InstallationHistory, InstallationRecord, InstallationEvent } from '../installer/InstallationHistory';
 import { RenewalService } from '../installer/RenewalService';
 import { SelfRenewal } from '../installer/SelfRenewal';
-import { HdcDeviceBridge } from '../jobs/HdcDeviceBridge';
+import { AppQueryError, HdcDeviceBridge } from '../jobs/HdcDeviceBridge';
 import { LocalImport } from '../jobs/LocalImport';
+import type { InstallJob } from '../jobs/InstallJob';
 import { JobScheduler } from '../jobs/JobScheduler';
 import { InstallRequests } from '../installer/InstallRequests';
 import { AccountService } from '../data/AccountService';
@@ -126,7 +129,24 @@ struct Index {
   @State private accountLoaded: boolean = false;
   @State private manualPort: boolean = false;
   @State private scanning: boolean = false;
-  @State private checking: string = '';
+  @State private frames: UpdateFrame[] = [];
+  private progressChanged = (frames: UpdateFrame[]): void => {
+    if (this.visible) this.frames = frames;
+  };
+  private watchingProgress: boolean = false;
+  private syncProgress(): void {
+    const watch = this.visible && (this.page() === '应用详情' || (this.tab === 2 && (!this.page() || this.pane())));
+    if (watch === this.watchingProgress) return;
+    this.watchingProgress = watch;
+    if (watch) UpdateProgress.watch(this.progressChanged);
+    else {
+      UpdateProgress.unwatch(this.progressChanged);
+      this.frames = [];
+    }
+  }
+  private progressFor(bundle: string): UpdateFrame | undefined {
+    return this.frames.find((frame: UpdateFrame) => frame.bundle === bundle);
+  }
   @State private resolving: string = '';
   @State private addTarget: string = '';
   @State private loadedRevision: number = 0;
@@ -180,6 +200,7 @@ struct Index {
     }
     if (page === '无线调试') this.manualPort = false;
     this.stack = this.stack.concat([page]);
+    this.syncProgress();
     this.updateCover();
     if (previous && previous !== '应用详情' && page !== '应用详情') this.replaceContent(false);
     if (page === '调试证书') this.readCertificates(true);
@@ -194,6 +215,7 @@ struct Index {
     }
     if (this.page() === '应用详情') this.selected = '';
     this.stack = this.stack.slice(0, -1);
+    this.syncProgress();
     this.updateCover();
     if (this.page()) this.replaceContent(true);
   }
@@ -279,6 +301,7 @@ struct Index {
     }
     const cover = this.page() && !this.pane() ? 1 : 0;
     if (this.cover !== cover) this.cover = cover;
+    this.syncProgress();
   }
   private appearance(value?: number): void {
     const store = preferences.getPreferencesSync(this.context(), { name: 'installer-display' });
@@ -308,6 +331,7 @@ struct Index {
       this.getUIContext().animateTo(Motion.spring(false, 100), () => { this.dockEntrance = 1; });
     }
     this.opened = true;
+    this.syncProgress();
     if (this.page() === '调试证书') this.readCertificates();
     this.foregroundCheck();
     this.frame.watch(this.getUIContext(), () => this.bars());
@@ -317,6 +341,7 @@ struct Index {
   onPageHide(): void {
     if (!this.visible) return;
     this.frame.stop(); this.visible = false; this.quiet = true;
+    this.syncProgress();
     try { accessibility.offAnimationReduceStateChange(this.motionChanged); } catch (_) {}
     this.settle();
     AppStorage.setOrCreate<boolean>('deviceAddressEditing', false);
@@ -602,13 +627,12 @@ struct Index {
     if (this.blocked()) return;
     this.scanning = true;
     try {
-      await RenewalService.updates(() => UpdateFlow.scan(this.context(), true, false, bundle,
-        (current: string) => { this.checking = current; }));
+      await RenewalService.updates(() => UpdateFlow.scan(this.context(), true, false, bundle));
       this.toast('检查完成');
     } catch (error) {
       this.toast(String(error).replace(/^Error: /, ''));
     } finally {
-      this.checking = ''; this.scanning = false; this.reload();
+      this.scanning = false; this.reload();
     }
   }
   private shortcut(row: Source): void {
@@ -698,7 +722,9 @@ struct Index {
     if (this.blocked()) return;
     const generation = this.generation;
     const expected = row?.bundle || this.addTarget;
-    const active = (): boolean => this.visible && generation === this.generation;
+    if (expected && this.progressFor(expected)) { this.toast('正在处理此应用'); return; }
+    const active = (): boolean => this.visible && (generation === this.generation ||
+      (!!row && !changeChannel && this.page() === '应用详情' && this.selected === row.bundle));
     this.resolving = expected || 'new';
     this.addError = '';
     this.action(async () => {
@@ -707,9 +733,28 @@ struct Index {
       const repo = row?.repo || Policy.repo(this.repo);
       const preview = row ? (changeChannel ? !row.preview : row.preview) : this.channel === 1;
       const ui = this.getUIContext();
-      const item = await UpdateFlow.github(db, repo, preview, row?.pattern || '', ui);
-      if (!active()) return;
-      const job = await UpdateFlow.inspect(context, item, expected);
+      const progress = expected ? new UpdateProgress(expected) : undefined;
+      let item: Candidate;
+      let job: InstallJob;
+      try {
+        item = await UpdateFlow.github(db, repo, preview, row?.pattern || '', ui);
+        if (!active()) return;
+        job = await UpdateFlow.inspect(context, item, expected, progress);
+      } catch (error) {
+        if (row && !changeChannel && active()) {
+          const message = cleanFailure(String(error));
+          const current = db.find(row.bundle);
+          if (current && current.revision === row.revision && message !== '已取消选择') {
+            if (error instanceof AppQueryError) current.queryRetryAt = Date.now() + 60000;
+            else if (!current.paused) {
+              current.status = message.slice(0, 240);
+              current.retry = Date.now() + 60000;
+            }
+            if (error instanceof AppQueryError || !current.paused) db.save(current);
+          }
+        }
+        throw error as Error;
+      } finally { progress?.end(); }
       let staged = false;
       try {
         if (!active()) return;
@@ -717,25 +762,22 @@ struct Index {
         if (source.bundle === SELF_BUNDLE) throw new Error('请在「我的」中检查安装器更新');
         const previous = db.find(source.bundle);
         if (row && row.revision !== previous?.revision) throw new Error('订阅已变化，请重试');
-        if (previous?.queryRetryAt) {
-          previous.queryRetryAt = 0;
-          db.save(previous);
-        }
         source.revision = previous?.revision || '';
-        if (previous && item.baseline !== undefined) previous.permissions = item.baseline.slice();
-        const reason = previous ? Policy.changes(previous, source) : '';
-        item.warning = [reason, item.warning].filter((s: string) => !!s).join('\n');
-        if (!row || row.paused || changeChannel || reason || row.pattern !== source.pattern) {
-          if (!await UpdateFlow.trust(ui, item) || !active()) return;
-          item.subscribe = true;
-        }
-        if (!item.digest && item.version && job.versionCode > item.version && item.subscribe) source.paused = true;
-        if (item.version && (!row || changeChannel || job.versionCode <= item.version)) {
-          if (item.subscribe) UpdateFlow.bind(db, item);
-          if (!row && this.page() === '添加订阅') this.back();
-          this.toast(source.paused ? (source.status || '订阅已暂停，请手动确认无摘要版本') : item.subscribe ? '已启用自动更新' : '未发现更高的内部版本');
+        if (!row && previous && Policy.sameSettings(previous, source)) {
+          if (this.page() === '添加订阅') this.back();
+          this.toast('已订阅该来源');
           return;
         }
+        if (!await UpdateFlow.trust(ui, item, previous) || !active()) return;
+        if ((db.find(source.bundle)?.revision || '') !== source.revision) throw new Error('订阅已变化，请重试');
+        if (item.version && (!row || changeChannel || job.versionCode <= item.version)) {
+          UpdateFlow.bind(db, item, undefined, !!previous?.paused && !previous.status && (!row || changeChannel));
+          if (!row && this.page() === '添加订阅') this.back();
+          this.toast(source.paused ? source.status || '已保存，自动更新已暂停' : changeChannel ? '已切换更新通道' :
+            !row || row.paused ? '已启用自动更新' : '未发现更高的内部版本');
+          return;
+        }
+        item.subscribe = true;
         if (!row && this.page() === '添加订阅') this.back();
         staged = true;
         await this.showUpdate(item);
@@ -907,7 +949,7 @@ struct Index {
   @Builder private updatesPanel() {
     if (this.sources.length) {
       SubscriptionList({ claimEntrance: () => this.claimList(2), desktop: this.desktop, records: this.records, rows: this.sources, selected: this.selected, dark: this.dark(), blocked: this.blocked(),
-        showing: this.tab === 2 && (!this.page() || this.pane()), checking: this.checking || this.resolving, show: (bundle: string) => this.open('应用详情', bundle),
+        showing: this.tab === 2 && (!this.page() || this.pane()), frames: this.frames, show: (bundle: string) => this.open('应用详情', bundle),
         run: (row: Source) => this.shortcut(row) })
     } else {
       this.empty('点右上角的 ＋ 添加订阅', $r('sys.symbol.arrow_clockwise'))
@@ -922,7 +964,7 @@ struct Index {
     this.section('更新通道')
     OptionStrip({ labels: ['仅正式版', '包含预发布版'], active: this.channel, dark: this.dark(),
       select: (index: number) => { if (!this.resolving) this.channel = index; } })
-    this.note('自动更新风险较高，请仅添加你信任的仓库。')
+    if (!this.addTarget || !this.app().source) { this.note('自动更新风险较高，请仅添加你信任的仓库。') }
     if (this.addError) {
       Text(this.addError).fontSize(14).fontColor(this.palette().danger).width('100%').padding(12)
     }
@@ -990,9 +1032,12 @@ struct Index {
       this.line()
       this.info('上次检查', row.checked ? localDate(row.checked, true) : '尚未检查')
       this.line()
-      this.info('状态', this.checking === row.bundle ? '正在检查…' : this.resolving === row.bundle ?
-        '正在读取安装包…' : HomeModel.status(row))
-      if (row.queryRetryAt && (row.status || row.paused)) {
+      if (this.progressFor(row.bundle)) {
+        UpdateMeter({ frame: this.progressFor(row.bundle), dark: this.dark(), showing: this.page() === '应用详情' })
+      } else {
+        this.info('状态', HomeModel.status(row))
+      }
+      if (!this.progressFor(row.bundle) && row.queryRetryAt && (row.status || row.paused)) {
         this.line()
         this.info('订阅状态', row.status || '已暂停')
       }
@@ -1005,11 +1050,11 @@ struct Index {
           });
         })
       }
-      if (row.paused || row.status === '有可用更新' || row.status.startsWith('等待 Wi-Fi')) {
+      if (!this.progressFor(row.bundle) && (row.paused || row.status === '有可用更新' || row.status.startsWith('等待 Wi-Fi'))) {
         this.line()
         this.command(row.paused ? HomeModel.shortcut(row) : '立即更新', () => this.resolveUpdate(row))
       }
-      if (!row.paused) {
+      if (!row.paused && !this.progressFor(row.bundle)) {
         this.line()
         this.command('检查更新', () => { this.scan(row.bundle); })
         this.line()
@@ -1345,6 +1390,7 @@ struct Index {
     this.mounted[index] = true;
     const direction = index > this.tab ? 1 : -1;
     this.tab = index; this.cover = 0;
+    this.syncProgress();
     if (!this.quiet) {
       this.tabShift = direction;
       this.tabBounce++;

@@ -4,7 +4,7 @@ import { PermissionCard } from '../components/PermissionCard';
 import { PermissionReport } from '../installer/PermissionReport';
 import { Candidate, UpdateFlow } from '../updates/UpdateFlow';
 import { Updates } from '../updates/Updates';
-import { SELF_BUNDLE } from '../updates/Policy';
+import { Policy, SELF_BUNDLE } from '../updates/Policy';
 import { InstallerWindow } from '../theme/InstallerWindow';
 import { window } from '@kit.ArkUI';
 import { InstallerFit, InstallerLayout, InstallerMeasurements } from '../installer/InstallerLayout';
@@ -71,8 +71,10 @@ struct Installer {
     if (db.get(key)) throw new Error('该请求已处理，请使用新的请求标识或查询结果');
     const ui = this.getUIContext();
     this.message = '正在获取更新';
+    const current = request.operation === 'subscribe' ? db.find(request.caller) : undefined;
+    const pattern = current && current.repo.toLowerCase() === Policy.repo(request.link).toLowerCase() ? current.pattern : '';
     const item = request.operation === 'subscribe' ?
-      await UpdateFlow.github(db, request.link, request.preview, '', ui) :
+      await UpdateFlow.github(db, request.link, request.preview, pattern, ui) :
       await UpdateFlow.link(db, ui, request.link, request.notes, request.digest);
     if (this.generation !== token || this.disposed) return undefined;
     const job = await UpdateFlow.inspect(this.context(), item, request.caller);
@@ -82,12 +84,14 @@ struct Installer {
     }
     if (request.operation === 'update') return item;
     try {
-      item.source.revision = db.find(request.caller)?.revision || '';
-      const accepted = await UpdateFlow.trust(ui, item);
+      if (db.find(request.caller)?.revision !== current?.revision) throw new Error('订阅已变化，请重试');
+      item.source.revision = current?.revision || '';
+      const unchanged = current && Policy.sameSettings(current, item.source);
+      const accepted = unchanged || await UpdateFlow.trust(ui, item, current, true);
       if (this.generation !== token || this.disposed) return undefined;
       const response = new InstallResponse();
       if (accepted) {
-        UpdateFlow.bind(db, item);
+        if (!unchanged) UpdateFlow.bind(db, item, undefined, !!current?.paused && !current.status);
         response.status = 'installed';
       }
       response.version = item.source.current;

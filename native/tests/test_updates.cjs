@@ -45,6 +45,12 @@ test('ignore only affects requested release and manual checks override it',()=>{
 });
 function fixture(){
   const memory=new Map();
+  const clock={now:1000};
+  const timers=new Map();
+  let id=0;
+  const progress=loadEts('updates/UpdateProgress',{},{
+    Date:{now:()=>clock.now}, setTimeout:fn=>{timers.set(++id,fn);return id}, clearTimeout:key=>timers.delete(key)
+  });
   const db={getSync:(k,v)=>memory.get(k)??v,putSync:(k,v)=>memory.set(k,v),flushSync(){}};
   const state={requested:['net'],versionCode:1,versionName:'1',fingerprint:'signer'};
   const f={state,submits:0,history:0,wifi:true,api:[],headers:[],disk:new Map(),permissions:['net']};
@@ -56,16 +62,19 @@ function fixture(){
       f.headers.push(opt.header);
       if(!f.api.length)throw Error('interrupted');
       return f.api.shift();
-    },on(k,cb){this.cb=cb},async requestInStream(){this.cb(new ArrayBuffer(12));return 200}})}};
+    },on(k,cb){this.cb=cb},async requestInStream(){
+      for (const bytes of f.chunks || [12]) { clock.now+=60; this.cb(new ArrayBuffer(bytes)); }
+      return 200;
+    }})}};
   const core={fileIo:fs,hash:{hash:async()=>f.actual||'a'.repeat(64)},fileUri:{getUriFromPath:s=>s}};
-  const storage=loadEts('updates/Updates',{'./Policy':policy,'@kit.ArkData':{preferences:{getPreferencesSync:()=>db}},
+  const storage=loadEts('updates/Updates',{'./UpdateProgress':progress,'./Policy':policy,'@kit.ArkData':{preferences:{getPreferencesSync:()=>db}},
     '@kit.NetworkKit':net,'@kit.CoreFileKit':core},{AppStorage:app});
   const bridge=class {async installedState(){if(f.offline)throw new AppQueryError();return state}};
   const task={id:'job',bundleName:'me.demo',expectedSha256:'a'.repeat(64),versionCode:2,versionName:'2',cachePath:'p'};
   const coordinator={prepare:async()=>{f.prepare?.();return {...task,stage:1}},
     confirm:async(c,a)=>{assert.ok(a.valid());f.submits++;if(f.failed) throw Error('failed');
       return {...task,stage:2,installedFingerprint:'signer'}}};
-  const {UpdateFlow,Candidate}=loadEts('updates/UpdateFlow',{'./Policy':policy,'./Updates':storage,
+  const {UpdateFlow,Candidate}=loadEts('updates/UpdateFlow',{'./UpdateProgress':progress,'./Policy':policy,'./Updates':storage,
     '@kit.CoreFileKit':core,'../jobs/HdcDeviceBridge':{HdcDeviceBridge:bridge,AppQueryError},
     '../installer/RenewalService':{RenewalService:{paused:()=>false}},
     '../jobs/InstallJob':{InstallStage:{SIGNATURE_VERIFIED:1,INSTALLED:2}},
@@ -84,7 +93,7 @@ function fixture(){
   store.save(row);
   f.respond=(x)=>f.api.push({header:{etag:'"stable"'},responseCode:200,result:JSON.stringify(x)});
   f.ready=()=>{f.respond({id:2,owner:{id:1},full_name:'owner/repo'});f.respond([release(2)])};
-  return Object.assign(f,{store,row,task,UpdateFlow,Candidate,context,scan:(manual=false)=>UpdateFlow.scan(context,manual),
+  return Object.assign(f,{store,row,task,UpdateFlow,Candidate,context,Progress:progress.UpdateProgress,timers,clock,scan:(manual=false)=>UpdateFlow.scan(context,manual),
     read:()=>store.find(row.bundle)});
 }
 test('ETag reuse, 429 backoff persists, connection error retains source',async()=>{
@@ -235,10 +244,140 @@ test('checking a single subscription reports only its own progress and never ins
   f.store.save(other);
   f.ready();
   const progress = [];
-  await f.UpdateFlow.scan(f.context, true, false, f.row.bundle, bundle => progress.push(bundle));
-  assert.deepEqual(progress, [f.row.bundle]);
+  f.Progress.watch(rows=>progress.push(...rows.map(frame=>frame.bundle)));
+  await f.UpdateFlow.scan(f.context, true, false, f.row.bundle);
+  assert.deepEqual([...new Set(progress)], [f.row.bundle]);
   assert.equal(f.read().status, '有可用更新');
   assert.equal(f.submits, 0);
   assert.equal(f.store.find(other.bundle).revision, other.revision);
   assert.equal(f.store.find(other.bundle).status, '等待权限确认');
+});
+
+test('scan reports actual writes at most every 100 ms, then verifies, signs and completes',async()=>{
+  const f=fixture(), events=[];
+  f.chunks=[3,3,3,3];
+  f.Progress.watch(rows=>events.push(rows[0]));
+  f.ready();await f.scan();
+  assert.deepEqual(events.filter(Boolean).map(x=>x.step),
+    ['正在检查','正在下载','正在下载','正在下载','正在校验','正在签名','正在安装','更新完成']);
+  assert.deepEqual(events.filter(x=>x?.step==='正在下载').map(x=>[x.bytes,x.total]),[[0,12],[3,12],[9,12]]);
+  assert.equal(f.timers.size,1);
+  for (const fn of f.timers.values()) fn();
+  assert.equal(events.at(-1),undefined);
+});
+
+test('cached updates bypass download and verification failures never show success',async()=>{
+  const f=fixture(),events=[];
+  f.Progress.watch(rows=>events.push(rows[0]?.step));
+  f.ready();await f.scan(true);events.length=0;
+  f.ready();await f.scan(true);
+  assert.deepEqual(events,['正在检查','正在校验',undefined]);
+  f.actual='d'.repeat(64);
+  f.ready();await f.scan(true);
+  assert.equal(events.at(-1),undefined);
+  assert.ok(!events.includes('更新完成'));
+  assert.equal(f.timers.size,0);
+  assert.match(f.read().status,/SHA-256/);
+});
+
+test('old callbacks cannot clear a retry, other bundles are isolated, hidden pages resume from a snapshot',()=>{
+  const f=fixture();let last;
+  const watch=rows=>{last=rows};
+  f.Progress.watch(watch);
+  const old=new f.Progress(f.row.bundle),other=new f.Progress('other.app');
+  old.end(true);
+  const delayed=[...f.timers.values()][0];
+  const retry=new f.Progress(f.row.bundle);
+  delayed();old.stage('正在安装');old.end();
+  assert.equal(last.length,2);
+  assert.equal(last[0].step,'正在检查');
+  f.Progress.unwatch(watch);
+  retry.downloaded(0,0);retry.downloaded(121,0);
+  assert.equal(last[0].step,'正在检查');
+  f.Progress.watch(watch);
+  assert.equal(last[0].bytes,121);assert.equal(last[0].total,0);
+  f.store.save(f.row,true);retry.stage('正在签名');
+  assert.equal(last.length,1);assert.equal(last[0].bundle,'other.app');
+  other.end(true);f.Progress.unwatch(watch);
+  assert.equal(f.timers.size,0);
+  f.Progress.watch(watch);assert.equal(last.length,0);
+});
+
+test('full warning only for a new source; signing or channel changes use a short prompt',async()=>{
+  const f=fixture(), prompts=[];
+  f.ready();
+  const item=await f.UpdateFlow.github(f.store,'owner/repo',false);
+  await f.UpdateFlow.inspect(f.context,item,'me.demo');
+  const ui={getPromptAction:()=>({showDialog:async options=>{prompts.push(options);return {index:0}}})};
+  const original={...f.row,pattern:item.source.pattern};
+  for (const previous of [undefined,{...original,identity:'3/2'},{...original,identity:'1/3'}]) {
+    assert.equal(await f.UpdateFlow.trust(ui,item,previous),false);
+    assert.match(prompts.pop().title,/较高风险/);
+  }
+  for(const prior of [original,{...original,paused:true},{...original,status:'等待权限确认',paused:true},
+    {...original,repo:'OWNER/REPO'}]) {
+    assert.equal(await f.UpdateFlow.trust(ui,item,prior),true);
+    assert.equal(prompts.length,0);
+  }
+  for (const override of [{preview:true},{fingerprint:'new'},{account:'other'},{pattern:'other'}]) {
+    assert.equal(await f.UpdateFlow.trust(ui,item,{...original,...override},true),false);
+    assert.equal(prompts.pop().title,'确认订阅变更');
+  }
+  assert.ok(Policy.sameSettings({...original,paused:true},item.source));
+  assert.ok(!Policy.sameSettings({...original,preview:true},item.source));
+  assert.ok(!Policy.sameSettings({...original,bundle:'other.app'},item.source));
+  assert.equal(f.read().revision,f.row.revision);
+});
+
+test('manual update replaces a pending review with the new installed baseline only on success',async()=>{
+  const f=fixture();f.permissions.push('camera');f.ready();
+  await f.scan();assert.equal(f.read().status,'等待权限确认');
+  f.ready();
+  const item=await f.UpdateFlow.github(f.store,'owner/repo',false);
+  await f.UpdateFlow.inspect(f.context,item,'me.demo');
+  item.source.revision=f.read().revision;
+  assert.throws(()=>f.UpdateFlow.bind(f.store,item,{...f.task,stage:1}));
+  assert.equal(f.read().status,'等待权限确认');
+  f.UpdateFlow.bind(f.store,item,{...f.task,stage:2,installedFingerprint:'newKey'});
+  const next=f.read();
+  assert.equal(next.paused,false);assert.equal(next.status,'已是最新版本');
+  assert.equal(next.fingerprint,'newKey');assert.equal(next.installedCode,2);
+  assert.deepEqual([...next.permissions],['net','camera']);
+  assert.equal(next.seen,f.task.expectedSha256);
+});
+
+test('missing digest on an upgrade stays manual without showing the full risk dialog',async()=>{
+  const f=fixture();f.ready();
+  const item=await f.UpdateFlow.github(f.store,'owner/repo',false);
+  item.digest='';
+  await f.UpdateFlow.inspect(f.context,item,'me.demo');
+  item.source.revision=f.row.revision;
+  assert.ok(await f.UpdateFlow.trust({},item,f.row));
+  f.UpdateFlow.bind(f.store,item);
+  assert.equal(f.read().paused,true);assert.match(f.read().status,/无可信摘要/);
+  assert.equal(f.submits,0);
+});
+
+test('an approved channel change preserves user pause and a late installation never restores a removed source',async()=>{
+  const f=fixture();f.ready();
+  const item=await f.UpdateFlow.github(f.store,'owner/repo',true);
+  await f.UpdateFlow.inspect(f.context,item,'me.demo');
+  item.source.revision=f.row.revision;
+  f.UpdateFlow.bind(f.store,item,undefined,true);
+  assert.equal(f.read().preview,true);
+  assert.equal(f.read().paused,true);
+  assert.equal(f.read().status,'');
+  f.store.save(f.read(),true);
+  f.UpdateFlow.bind(f.store,item,{...f.task,stage:2,installedFingerprint:'signer'});
+  assert.equal(f.read(),undefined);
+});
+
+test('an interrupted download removes progress and temp file before a successful retry',async()=>{
+  const f=fixture();let snapshot=[];
+  f.Progress.watch(rows=>{snapshot=rows});
+  f.ready();f.chunks=[4];await f.scan();
+  assert.match(f.read().status,/下载未完成/);
+  assert.equal(snapshot.length,0);assert.equal(f.disk.size,0);assert.equal(f.history,0);
+  f.ready();f.chunks=[4,8];await f.scan(true);
+  assert.equal(f.read().status,'有可用更新');assert.equal(snapshot.length,0);
 });

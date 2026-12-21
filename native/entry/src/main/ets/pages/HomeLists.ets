@@ -1,3 +1,5 @@
+import { UpdateFrame } from '../updates/UpdateProgress';
+import { UpdateMeter } from '../components/UpdateMeter';
 import { Motion } from '../theme/Motion';
 import { common } from '@kit.AbilityKit';
 import { image } from '@kit.ImageKit';
@@ -145,7 +147,10 @@ export struct SubscriptionList {
   @Prop dark: boolean = false;
   @Prop selected: string = '';
   @Prop showing: boolean = true;
-  @Prop checking: string = '';
+  @Prop frames: UpdateFrame[] = [];
+  private progressFor(bundle: string): UpdateFrame | undefined {
+    return this.frames.find((frame: UpdateFrame) => frame.bundle === bundle);
+  }
   @Prop blocked: boolean = false;
   show: (bundle: string) => void = () => {};
   run: (row: Source) => void = () => {};
@@ -174,7 +179,7 @@ export struct SubscriptionList {
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
           Text(cell.item.current + (cell.item.latest && cell.item.latest !== cell.item.current ? ' → ' + cell.item.latest : ''))
             .fontSize(13).fontColor(this.colors().textSecondary).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-          if (HomeModel.group(cell.item) === '需要处理') {
+          if (!this.progressFor(cell.item.bundle) && HomeModel.group(cell.item) === '需要处理') {
             Text(HomeModel.status(cell.item)).fontSize(13).fontColor(this.colors().star)
               .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
           } else {
@@ -184,13 +189,7 @@ export struct SubscriptionList {
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       }.layoutWeight(1).padding({ top: this.desktop ? 9 : 14, bottom: this.desktop ? 9 : 14 })
         .accessibilitySelected(this.selected === cell.item.bundle).clickEffect(Motion.press(this.quiet)).focusable(true).hoverEffect(HoverEffect.Highlight).onClick(() => this.show(cell.item.bundle))
-      if (this.checking === cell.item.bundle) {
-        if (this.showing && !this.quiet) {
-          LoadingProgress().width(26).height(26).color(this.colors().accent)
-        } else {
-          SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize(20).fontColor([this.colors().accent])
-        }
-      } else if (HomeModel.shortcut(cell.item)) {
+      if (!this.progressFor(cell.item.bundle) && HomeModel.shortcut(cell.item)) {
         Button(HomeModel.shortcut(cell.item)).labelStyle({ maxLines: 1, minFontSize: 11, maxFontSize: 14 })
           .padding({ left: 12, right: 12 }).height(36).constraintSize({ maxWidth: '36%' })
           .backgroundColor(this.colors().accentSoft).fontColor(this.colors().accent)
@@ -215,6 +214,9 @@ export struct SubscriptionList {
                 Column() {
                   if (cell.index) { Divider().color(this.colors().border).padding({ left: 74, right: 16 }) }
                   this.entry(cell)
+                  if (this.progressFor(cell.item.bundle)) {
+                    UpdateMeter({ frame: this.progressFor(cell.item.bundle), dark: this.dark, showing: this.showing })
+                  }
                 }.width('100%').transition(Motion.row(this.order(label, cell.index), this.first, this.quiet))
               }).key((row: Source) => row.bundle)
             }.width('100%').backgroundColor(this.colors().surface).borderRadius(this.desktop ? 18 : 22).clip(true)

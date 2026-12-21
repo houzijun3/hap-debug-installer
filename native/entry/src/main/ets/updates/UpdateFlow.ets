@@ -14,6 +14,7 @@ import { JobScheduler } from '../jobs/JobScheduler';
 import { InstallationHistory } from '../installer/InstallationHistory';
 import { RenewalService } from '../installer/RenewalService';
 import { Asset, Policy, Source, PERIOD, SELF_BUNDLE, SELF_REPO } from './Policy';
+import { UpdateProgress } from './UpdateProgress';
 import { Updates } from './Updates';
 
 export class Candidate {
@@ -84,8 +85,9 @@ export class UpdateFlow {
     item.digest = item.digest || Policy.sha(digest);
     return item;
   }
-  static async inspect(context: common.UIAbilityContext, item: Candidate, expected: string = ''): Promise<InstallJob> {
-    const path = await new Updates(context).download(item.url, item.digest, item.size);
+  static async inspect(context: common.UIAbilityContext, item: Candidate, expected: string = '',
+    progress?: UpdateProgress): Promise<InstallJob> {
+    const path = await new Updates(context).download(item.url, item.digest, item.size, progress);
     const rows = await LocalImport.previewsFromUri(context, fileUri.getUriFromPath(path))
       .finally(() => { if (!item.digest && fileIo.accessSync(path)) fileIo.unlinkSync(path); });
     try {
@@ -121,10 +123,25 @@ export class UpdateFlow {
       throw error as Error;
     }
   }
-  static async trust(ui: UIContext, item: Candidate): Promise<boolean> {
-    const result = await ui.getPromptAction().showDialog({ title: '⚠️ 自动更新具有较高风险',
-      message: (item.warning ? item.warning + '\n\n' : '') + Policy.warning(item.source),
-      buttons: [{ text: '取消', color: '#85888D' }, { text: '信任并启用', color: '#D94842' }] }).catch(() => undefined);
+  static async trust(ui: UIContext, item: Candidate, previous?: Source, external: boolean = false): Promise<boolean> {
+    const source = item.source;
+    if (!previous || !Policy.trusted(previous, source)) {
+      const result = await ui.getPromptAction().showDialog({ title: '⚠️ 自动更新具有较高风险',
+        message: (item.warning ? item.warning + '\n\n' : '') + Policy.warning(source),
+        buttons: [{ text: '取消', color: '#85888D' }, { text: '信任并启用', color: '#D94842' }] }).catch(() => undefined);
+      return result?.index === 1;
+    }
+    const changes = Policy.signingChanges(previous, source);
+    if (previous.preview !== source.preview) {
+      changes.push('更新通道：' + (source.preview ? '包含预发布版' : '仅正式版'));
+    }
+    if (previous.pattern !== source.pattern && (external || !!previous.pattern)) {
+      changes.push('安装包：' + item.asset);
+    }
+    if (!changes.length) return true;
+    const result = await ui.getPromptAction().showDialog({ title: '确认订阅变更',
+      message: source.title + ' · ' + source.repo + '\n' + changes.join('\n'),
+      buttons: [{ text: '取消', color: '#85888D' }, { text: '确认', color: '#397DEB' }] }).catch(() => undefined);
     return result?.index === 1;
   }
   static reviewPermissions(item: Candidate): boolean {
@@ -132,21 +149,30 @@ export class UpdateFlow {
     const old = item.baseline;
     return old === undefined || item.source.permissions.some((key: string) => !old.includes(key));
   }
-  static bind(db: Updates, item: Candidate, installed?: InstallJob): void {
+  static bind(db: Updates, item: Candidate, installed?: InstallJob, keepPaused: boolean = false): void {
     const row = item.source;
     if (!row.bundle || row.bundle === SELF_BUNDLE) throw new Error('安装器仅支持官方渠道');
     if (installed) {
       if (installed.bundleName !== row.bundle || installed.stage !== InstallStage.INSTALLED) throw new Error('安装结果不匹配');
+      // Removal or a newer choice in another window takes precedence over this result.
+      if ((db.find(row.bundle)?.revision || '') !== row.revision) return;
       row.installedCode = installed.versionCode;
       row.current = installed.versionName;
       row.fingerprint = installed.installedFingerprint;
     }
     const needsReview = !installed && UpdateFlow.reviewPermissions(item);
     if (!installed) row.permissions = item.baseline?.slice() ?? [];
-    if (needsReview) {
+    if (keepPaused && !installed) {
+      row.paused = true;
+      row.status = '';
+    } else if (needsReview) {
       row.paused = true;
       row.status = '等待权限确认';
+    } else if (!installed && !item.digest && item.job && item.job.versionCode > item.version) {
+      row.paused = true;
+      row.status = '无可信摘要，请手动确认';
     } else if (installed || item.version >= (item.job?.versionCode || 0)) {
+      row.paused = false;
       row.seen = item.digest;
       row.status = '已是最新版本';
     } else {
@@ -155,7 +181,8 @@ export class UpdateFlow {
     }
     db.save(row);
   }
-  static async automatic(context: common.UIAbilityContext, row: Source, item: Candidate): Promise<void> {
+  static async automatic(context: common.UIAbilityContext, row: Source, item: Candidate,
+    progress?: UpdateProgress): Promise<void> {
     const db = new Updates(context);
     const job = item.job;
     if (!job || !item.digest || item.digest !== job.expectedSha256 || item.version <= 0 ||
@@ -177,12 +204,14 @@ export class UpdateFlow {
         row.paused = true;
         throw new Error('等待权限确认');
       }
+      progress?.stage('正在签名');
       task = await InstallCoordinator.prepare(context, task.id);
       if (task.stage !== InstallStage.SIGNATURE_VERIFIED) throw new Error(task.lastError || '等待恢复安装条件');
       const current = await new HdcDeviceBridge(context, undefined, false).installedState(row.bundle);
       if (!valid() || task.bundleName !== row.bundle || task.expectedSha256 !== item.digest ||
         current.fingerprint !== row.fingerprint || current.versionCode !== item.version || task.versionCode !== job.versionCode ||
         task.allowDataLoss || task.installTarget) throw new Error('安装环境已变化');
+      progress?.stage('正在安装');
       task = await InstallCoordinator.confirm(context, new InstallApproval(task, revision, valid));
       if (task.stage !== InstallStage.INSTALLED) throw new Error(task.lastError || '未确认安装成功');
       task.assetName = item.source.title;
@@ -196,7 +225,7 @@ export class UpdateFlow {
     }
   }
   static async scan(context: common.UIAbilityContext, manual: boolean = false, restored: boolean = false,
-    bundle: string = '', progress?: (current: string) => void): Promise<void> {
+    bundle: string = ''): Promise<void> {
     const db = new Updates(context);
     const bridge = new HdcDeviceBridge(context);
     for (const row of db.list()) {
@@ -204,7 +233,8 @@ export class UpdateFlow {
       if (RenewalService.paused()) break;
       const recovering = !!row.queryRetryAt;
       if (!manual && (recovering ? !restored && row.queryRetryAt > Date.now() : row.retry > Date.now())) continue;
-      progress?.(row.bundle);
+      let progress: UpdateProgress | undefined = manual && !row.paused ? new UpdateProgress(row.bundle) : undefined;
+      let installed = false;
       const lastCheck = row.checked;
       let item: Candidate | undefined;
       try {
@@ -226,6 +256,7 @@ export class UpdateFlow {
           if (changed || recovering) db.save(row);
           continue;
         }
+        if (!progress) progress = new UpdateProgress(row.bundle);
         row.retry = 0;
         row.checked = Date.now();
         item = await UpdateFlow.github(db, row.repo, row.preview, row.pattern);
@@ -242,7 +273,7 @@ export class UpdateFlow {
           row.status = '已是最新版本';
         } else {
           if (!await db.network()) throw new Error(DeviceEnvironment.waitNetwork());
-          await UpdateFlow.inspect(context, item, row.bundle);
+          await UpdateFlow.inspect(context, item, row.bundle, progress);
           row.latest = item.source.latest;
           if (item.baseline !== undefined) row.permissions = item.baseline.slice();
           const reason = Policy.changes(row, item.source);
@@ -257,7 +288,8 @@ export class UpdateFlow {
               row.status = '有可用更新';
               row.retry = Date.now() + 60000;
             } else {
-              await UpdateFlow.automatic(context, row, item);
+              await UpdateFlow.automatic(context, row, item, progress);
+              installed = true;
               row.status = '更新成功';
               row.seen = item.digest;
             }
@@ -276,6 +308,7 @@ export class UpdateFlow {
           row.retry = Date.now() + 60000;
         }
       } finally {
+        progress?.end(installed);
         if (item?.job) LocalImport.discardPreview(context, item.job);
       }
       if (db.find(row.bundle)?.revision === row.revision) db.save(row);

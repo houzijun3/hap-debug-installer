@@ -87,13 +87,23 @@ export class Policy {
     }
     return match[1].toLowerCase();
   }
+  static trusted(old: Source | undefined, next: Source): boolean {
+    return !!old && !!next.identity && old.bundle === next.bundle && old.identity === next.identity;
+  }
+  static sameSettings(old: Source, next: Source): boolean {
+    return Policy.trusted(old, next) && old.preview === next.preview && old.pattern === next.pattern;
+  }
+  static signingChanges(old: Source, next: Source): string[] {
+    const reasons: string[] = [];
+    if (!next.fingerprint || old.fingerprint !== next.fingerprint) reasons.push('应用签名身份已变化');
+    if (!next.account || old.account !== next.account) reasons.push('签名账号已变化');
+    return reasons;
+  }
   static changes(old: Source, next: Source): string {
     if (old.bundle !== next.bundle || next.bundle === SELF_BUNDLE) throw new Error('安装包与目标应用不一致');
     const added = next.permissions.filter((name: string) => !old.permissions.includes(name));
-    const reasons: string[] = [];
-    if (!next.identity || old.identity !== next.identity) reasons.push('仓库身份已变化');
-    if (!next.fingerprint || old.fingerprint !== next.fingerprint) reasons.push('应用签名身份已变化');
-    if (!next.account || old.account !== next.account) reasons.push('签名账号已变化');
+    const reasons = Policy.signingChanges(old, next);
+    if (!Policy.trusted(old, next)) reasons.unshift('仓库身份已变化');
     if (added.length) reasons.push('新增权限：' + added.join('、'));
     return reasons.join('\n');
   }

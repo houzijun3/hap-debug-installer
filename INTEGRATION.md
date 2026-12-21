@@ -6,7 +6,7 @@
 
 使用显式 Want 指定安装器包名 `io.github.houzijun3.hapdebuginstaller` 和 `InstallAbility`，action 为 `ohos.want.action.viewData`。仅可为本应用请求，调用者由系统提供，包名参数无效。请在用户操作后发起请求。requestId 为 1 至 64 位字母、数字、下划线、点或短横线，每次生成唯一值，并在调用前保存到本机。
 
-- `hapdebuginstaller://subscribe` 使用 repository（仓库网址或 owner/repo）和 preview（布尔值，默认 false）。用户必须先信任来源。拒绝不会修改现有订阅。
+- `hapdebuginstaller://subscribe` 使用 repository（仓库网址或 owner/repo）和 preview（布尔值，默认 false）。首次添加或更换来源时需要用户确认信任。重复请求相同订阅会返回已有订阅状态，保留暂停设置。更改通道或附件规则需用户确认。拒绝不会修改现有订阅。
 - `hapdebuginstaller://update` 使用 url（GitHub Release 标签页、Release HAP 附件或公开 HTTPS 直链）。可选 version、notes 和 sha256（64 位十六进制）。直链需直接返回文件。用户点更新才安装，单次更新不添加订阅。发布包的真实内部版本号必须更高。
 - 原 URI、原 requestId 加 query=true 可在调用方升级退出并重启后查询回执。没有结果时不要假定成功。请保留请求标识以便稍后重查。
 

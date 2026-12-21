@@ -3,7 +3,8 @@ import { KeyCode } from '@kit.InputKit';
 import { localDate } from '../data/LocalDate';
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { common } from '@kit.AbilityKit';
-import { window, curves } from '@kit.ArkUI';
+import { Motion } from '../theme/Motion';
+import { window } from '@kit.ArkUI';
 import accessibility from '@ohos.accessibility';
 import { AccountService } from '../data/AccountService';
 import { DeveloperAccount } from '../data/DeveloperAccount';
@@ -36,11 +37,12 @@ struct PreparationRow {
   @Prop value: string = '';
   @Prop done: boolean = false;
   @Prop pending: boolean = false;
+  @Prop reduced: boolean = false;
   @Prop dark: boolean = false;
   build() {
     Row({ space: 14 }) {
       Stack() {
-        if (this.done) { Image($r('app.media.install_ok')).width(26).height(26) }
+        if (this.done) { Image($r('app.media.install_ok')).width(26).height(26).transition(Motion.appear(this.reduced, 0, 0.76)) }
         else if (this.pending) { LoadingProgress().width(26).height(26).color(Palette.forMode(this.dark).accent) }
         else { Row().width(23).height(23).borderRadius(12).border({ width: 1, color: Palette.forMode(this.dark).textTertiary }) }
       }.width(26).height(26)
@@ -73,6 +75,11 @@ struct Welcome {
   @State private port: string = '';
   @State private demoStep: number = 0;
   @State private reveal: number = 1;
+  @State private badge: number = 1;
+  @State private card: number = 1;
+  @State private stepShift: number = 0;
+  @State private demoReveal: number = 1;
+  private introduced: boolean = false;
   @State private leaving: boolean = false;
   @State private retain: boolean = false;
   @State private reduced: boolean = false;
@@ -109,7 +116,11 @@ struct Welcome {
   }
   private motion = (reduce: boolean): void => {
     this.reduced = reduce; this.lights.reduced = reduce;
-    if (this.shown && this.active && this.owner === this.own) { this.lights.start(); this.tutorial(); }
+    if (reduce) {
+      this.resetMotion();
+      if (this.leaving && this.shown && this.active && this.owner === this.own) { this.enter(); return; }
+    }
+    if (this.shown && !this.routing && this.active && this.owner === this.own) { this.lights.start(); this.tutorial(); }
   };
   aboutToAppear(): void {
     this.own = this.ctx().abilityInfo.name;
@@ -149,33 +160,58 @@ struct Welcome {
       return;
     }
     if (this.step !== checkpoint) this.show(checkpoint);
-    else this.tutorial();
+    else {
+      if (!this.introduced) this.introduce(0);
+      this.tutorial();
+    }
     if (checkpoint >= GuideStep.Login && !this.account) this.restore(checkpoint);
   }
   private stop(): void {
     this.lights.stop(); clearInterval(this.demoTimer); this.demoTimer = -1;
+    clearTimeout(this.exitTimer); this.exitTimer = -1;
+    if (!this.leaving) this.resetMotion();
   }
   onPageHide(): void { this.shown = false; this.frame.stop(); this.stop(); }
   aboutToDisappear(): void {
-    this.generation++; this.onPageHide(); clearTimeout(this.exitTimer);
+    this.generation++; this.onPageHide();
     try { accessibility.offAnimationReduceStateChange(this.motion); } catch (_) {}
+  }
+  private resetMotion(): void {
+    this.badge = 1; this.reveal = 1; this.card = 1; this.stepShift = 0; this.demoReveal = 1;
+  }
+  private introduce(direction: number): void {
+    this.introduced = true;
+    if (this.reduced || !this.shown || !this.active || this.owner !== this.own) {
+      this.resetMotion(); return;
+    }
+    this.reveal = 0; this.badge = 0; this.card = 0; this.stepShift = direction;
+    const ui = this.getUIContext();
+    ui.animateTo(Motion.spring(false), () => { this.badge = 1; });
+    ui.animateTo(Motion.ease(direction < 0 ? Motion.pop : Motion.push, false, 24),
+      () => { this.reveal = 1; this.stepShift = 0; });
+    ui.animateTo(Motion.ease(290, false, 76), () => { this.card = 1; });
+  }
+  private selectDemo(index: number): void {
+    if (this.demoStep === index) return;
+    this.demoStep = index;
+    if (this.reduced) return;
+    this.demoReveal = 0;
+    this.getUIContext().animateTo(Motion.spring(false), () => { this.demoReveal = 1; });
   }
   private tutorial(): void {
     clearInterval(this.demoTimer); this.demoTimer = -1;
-    if (this.step !== GuideStep.Tutorial || this.reduced || !this.shown || this.owner !== this.own) return;
+    if (this.step !== GuideStep.Tutorial || this.reduced || !this.shown || !this.active || this.owner !== this.own) return;
     this.demoTimer = setInterval(() => {
-      this.getUIContext().animateTo({ duration: 240 }, () => { this.demoStep = (this.demoStep + 1) % demo.length; });
+      this.selectDemo((this.demoStep + 1) % demo.length);
     }, 1750);
   }
   private show(step: GuideStep): void {
+    const direction = step === this.step ? 0 : step > this.step ? 1 : -1;
     this.message = ''; this.step = step; this.readyAt = Date.now(); this.lights.hero = this.hero(); this.lights.draw();
     this.demoStep = 0; this.tutorial();
     if (step === GuideStep.Retain) this.retain = InstallationHistory.defaultRetention(this.ctx());
     if (this.shown) this.scroll.scrollEdge(Edge.Top);
-    if (!this.reduced && this.shown) {
-      this.reveal = 0;
-      this.getUIContext().animateTo({ duration: 370, curve: curves.springMotion(0.4, 0.87) }, () => { this.reveal = 1; });
-    }
+    if (direction || !this.introduced) this.introduce(direction);
   }
   private go(next: GuideStep): void {
     if (!this.active || this.leaving) return;
@@ -264,7 +300,7 @@ struct Welcome {
   private enter(): void {
     if (!this.shown || this.routing || this.owner !== this.own) return;
     this.routing = true;
-    clearTimeout(this.exitTimer);
+    this.stop();
     const context = this.ctx();
     const external = this.own === 'InstallAbility';
     if (!InstallerRuntime.visible(context)) InstallerRuntime.foreground(context);
@@ -272,7 +308,7 @@ struct Welcome {
     if (this.replay) { this.getUIContext().getRouter().back(); return; }
     this.getUIContext().getRouter().replaceUrl({ url: external ? 'pages/Installer' : 'pages/Index' })
       .then(() => { if (!external && InstallerRuntime.visible(context)) InstallerSetup.resume(context); })
-      .catch(() => { this.routing = false; this.leaving = false; this.step = GuideStep.Ready; this.reveal = 1; this.message = '页面未能打开，请轻触重试。'; });
+      .catch(() => { this.routing = false; this.leaving = false; this.step = GuideStep.Ready; this.lights.resetBurst(); this.resetMotion(); if (this.shown && this.owner === this.own) this.lights.start(); this.message = '页面未能打开，请轻触重试。'; });
   }
   private finish(x: number, y: number): void {
     if (this.step !== GuideStep.Ready || Date.now() - this.readyAt < 240 || this.work || this.leaving || !this.active) return;
@@ -284,7 +320,9 @@ struct Welcome {
     if (this.reduced) { this.enter(); return; }
     this.lights.reveal(x, y);
     this.getUIContext().animateTo({ duration: 590, curve: Curve.EaseInOut }, () => { this.reveal = 0; });
-    this.exitTimer = setTimeout(() => this.enter(), 695);
+    this.exitTimer = setTimeout(() => {
+      if (this.shown && this.active && this.owner === this.own) this.enter();
+    }, Motion.burst);
   }
   onBackPress(): boolean {
     if (this.leaving) return true;
@@ -318,7 +356,7 @@ struct Welcome {
     Stack() {
       this.surface()
       Button(label).width('100%').height(52).borderRadius(26).fontSize(17).fontWeight(FontWeight.Medium)
-        .fontColor('#FFFFFF').backgroundColor('#ED195FEE').onClick(click)
+        .fontColor('#FFFFFF').backgroundColor('#ED195FEE').clickEffect(Motion.press(this.reduced)).onClick(click)
     }.width('100%').height(52).borderRadius(26)
   }
   @Builder private secondary(label: string, click: () => void) {
@@ -387,8 +425,8 @@ struct Welcome {
           if (this.avatar) { Image(this.avatar).width(48).height(48).borderRadius(24) }
           else { SymbolGlyph($r('sys.symbol.person_fill')).fontSize(34).fontColor([this.colors().accent]) }
           Column() { this.item(this.name, '已登录') }.layoutWeight(1)
-          Image($r('app.media.install_ok')).width(24).height(24)
-        }.width('100%')
+          Image($r('app.media.install_ok')).width(24).height(24).transition(Motion.appear(this.reduced, 50, 0.8))
+        }.width('100%').transition(Motion.appear(this.reduced))
       } else {
         this.item('使用自己的华为账号', '我们将打开华为授权页。完成登录后，请返回这里继续。')
       }
@@ -397,10 +435,10 @@ struct Welcome {
       this.item('仍可继续使用', '你可以暂时跳过认证。具体有效期以实际签发的证书和调试授权为准。')
     } else if (this.step === GuideStep.Prepare) {
       PreparationRow({ title: '调试证书', value: this.certificate || '优先复用已有签名，必要时申请新证书',
-        done: !!this.certificate, pending: !!this.work && !this.certificate, dark: this.dark() })
+        done: !!this.certificate, pending: !!this.work && !this.certificate, reduced: this.reduced, dark: this.dark() })
       Divider().color(this.colors().borderStrong).opacity(0.45)
       PreparationRow({ title: '本机设备', value: this.linked ? '本机已连接' : DeviceEnvironment.desktop() ? '本机调试' : '通过无线调试连接这台设备',
-        done: this.linked, pending: !!this.work && !!this.certificate, dark: this.dark() })
+        done: this.linked, pending: !!this.work && !!this.certificate, reduced: this.reduced, dark: this.dark() })
       if (this.certificate && !this.linked && !this.work) {
         this.item('连接本机', DeviceEnvironment.desktop() ? '在开发者选项中开启本机调试，按系统提示授权。可填写本机显示的端口后重新连接。' : '在「设置 → 系统和更新 → 开发者选项」中开启无线调试，按提示确认授权。自动连接失败时，可填写设备显示的端口。')
         TextInput({ placeholder: '本机端口（可选）', text: this.port }).type(InputType.Number).maxLength(5)
@@ -417,8 +455,11 @@ struct Welcome {
           Text((index + 1).toString()).fontSize(13).fontWeight(FontWeight.Bold).fontColor(this.demoStep === index ? '#FFFFFF' : this.colors().accent)
             .width(28).height(28).borderRadius(14).textAlign(TextAlign.Center)
             .backgroundColor(this.demoStep === index ? '#2463E9' : this.colors().accentSoft)
+            .scale({ x: this.demoStep === index && !this.reduced ? 1.08 : 1, y: this.demoStep === index && !this.reduced ? 1.08 : 1 })
+            .animation(Motion.ease(Motion.content, this.reduced))
           Text(label).fontSize(15).layoutWeight(1).fontColor(this.demoStep === index ? this.colors().accent : this.colors().textBody)
-        }.width('100%').onClick(() => { this.demoStep = index; })
+            .animation(Motion.ease(Motion.color, this.reduced))
+        }.width('100%').onClick(() => this.selectDemo(index))
       }, (s: string) => s)
     }
   }
@@ -448,25 +489,29 @@ struct Welcome {
       Column({ space: 10 }) {
         Image($r('app.media.app_icon')).width(this.compact() ? 76 : 104).aspectRatio(1).borderRadius(this.compact() ? 21 : 28)
           .shadow({ radius: 36, color: '#48365CFF', offsetY: 12 })
-          .scale({ x: this.reveal, y: this.reveal })
+          .scale({ x: 0.82 + this.badge * 0.18, y: 0.82 + this.badge * 0.18 })
           .onAreaChange((_old: Area, area: Area) => {
             this.lights.center = Number(area.globalPosition.y) + Number(area.height) / 2; this.lights.draw();
           })
         Text(titles.get(this.step) || '').fontSize(this.compact() ? 29 : 36).fontWeight(FontWeight.Bold).fontColor(this.colors().text)
           .margin({ top: DeviceEnvironment.desktop() ? (this.compact() ? 20 : 42) : this.compact() ? 46 : 86 }).textAlign(TextAlign.Center)
         Text('HAP调测安装器').fontSize(21).fontWeight(FontWeight.Medium).fontColor(this.colors().text)
+          .opacity(this.card).translate({ y: (1 - this.card) * 8 })
         this.textLine(this.step === GuideStep.Ready ? (DeviceEnvironment.desktop() ? '点击窗口，开始体验' : '轻触屏幕，开始体验') : '安装、管理和续期，都在这台设备上完成。')
       }.width('100%').padding({ top: DeviceEnvironment.desktop() ? Math.max(12, (this.viewHeight - 456) / 2) : Math.max(56, this.viewHeight * 0.23), bottom: 24 })
     } else {
       Stack() { this.surface(); this.illustration() }.width(56).height(56).margin({ top: 6 })
+        .scale({ x: 0.74 + this.badge * 0.16 + this.demoReveal * 0.1, y: 0.74 + this.badge * 0.16 + this.demoReveal * 0.1 })
       Text(titles.get(this.step) || '').fontSize(26).fontWeight(FontWeight.Bold).fontColor(this.colors().text).textAlign(TextAlign.Center)
       if (this.step === GuideStep.Tutorial) { this.textLine('在文件管理中打开 HAP，按系统提示选择默认打开方式。') }
       if (this.step === GuideStep.Prepare) { this.textLine('准备好签名和本机连接，就可以安装应用了。') }
       if (deviceInfo.sdkApiVersion >= 26 && this.supported) {
         Column() { this.detailPanel() }.width('100%').borderRadius(26)
+          .opacity(this.card).translate({ y: (1 - this.card) * 12 })
           .backgroundColor(this.dark() ? '#50233048' : '#70FFFFFF').systemMaterial(StoreMaterial.dock('adaptive', this.dark()))
       } else {
-        Column() { this.detailPanel() }.width('100%').borderRadius(26).backgroundBlurStyle(BlurStyle.Thin)
+        Column() { this.detailPanel() }.width('100%').borderRadius(26)
+          .opacity(this.card).translate({ y: (1 - this.card) * 12 }).backgroundBlurStyle(BlurStyle.Thin)
           .backgroundColor(this.dark() ? '#99233048' : '#AAFFFFFF')
       }
     }
@@ -474,7 +519,7 @@ struct Welcome {
   build() {
     Stack() {
       Canvas(this.lights.canvas).width('100%').height('100%').hitTestBehavior(HitTestMode.None)
-        .onReady(() => { this.lights.ready = true; if (this.shown && this.active && this.owner === this.own) this.lights.start(); })
+        .onReady(() => { this.lights.ready = true; if (this.shown && !this.routing && this.active && this.owner === this.own) this.lights.start(); })
 
       if (this.active) {
         Column() {
@@ -482,7 +527,7 @@ struct Welcome {
             Column({ space: 12 }) {
               this.content()
               if (this.message) { Text(this.message).fontSize(14).fontColor(this.colors().danger).textAlign(TextAlign.Center) }
-            }.width('100%').opacity(this.reveal).translate({ y: (1 - this.reveal) * 18 })
+            }.width('100%').opacity(this.reveal).translate({ x: this.stepShift * 24, y: (1 - this.reveal) * 10 })
           }.layoutWeight(1).width('100%').scrollBar(BarState.Auto).align(Alignment.Top)
           if (!this.hero()) {
             Row({ space: 6 }) {
@@ -491,6 +536,7 @@ struct Welcome {
                   Row().width(this.step === id ? 18 : 6).height(6).borderRadius(3)
                     .backgroundColor(this.step === id ? this.colors().accent : this.colors().textTertiary)
                     .opacity(this.step === id ? 1 : 0.38)
+                    .animation(Motion.ease(Motion.content, this.reduced))
                 }
               })
             }.margin({ top: 10, bottom: DeviceEnvironment.desktop() && this.compact() ? 8 : 20 })

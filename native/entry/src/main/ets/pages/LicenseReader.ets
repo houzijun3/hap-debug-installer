@@ -1,3 +1,4 @@
+import { Motion } from '../theme/Motion';
 import { util } from '@kit.ArkTS';
 import { Palette } from '../theme/Palette';
 
@@ -15,6 +16,7 @@ interface LicenseCatalog {
 
 @Component
 export struct LicenseReader {
+  @Consume('quietMotion') quiet: boolean;
   @Link title: string;
   @Prop dark: boolean = false;
   @Prop bottom: number = 0;
@@ -83,7 +85,7 @@ export struct LicenseReader {
                 Text(entry.license).fontSize(13).fontColor(this.colors().textSecondary)
               }.layoutWeight(1).alignItems(HorizontalAlign.Start)
               SymbolGlyph($r('sys.symbol.chevron_right')).fontSize(14).fontColor([this.colors().textTertiary])
-            }.width('100%').padding(16).focusable(true).hoverEffect(HoverEffect.Highlight).onClick(() => {
+            }.width('100%').padding(16).clickEffect(Motion.press(this.quiet)).focusable(true).hoverEffect(HoverEffect.Highlight).onClick(() => {
               this.documents = entry.documents.map((id: number) => this.texts[id]);
               this.title = this.name(entry);
             })
@@ -109,6 +111,7 @@ export struct LicenseReader {
             }, (_text: string, index: number) => String(index))
           }.width('100%').padding({ bottom: this.bottom + 24 })
         }.width('100%').height('100%').align(Alignment.Top)
+          .backgroundColor(this.colors().bg).transition(Motion.slide(false, this.quiet))
       }
     }.width('100%').height('100%')
   }

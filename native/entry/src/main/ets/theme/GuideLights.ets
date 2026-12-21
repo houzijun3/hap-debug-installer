@@ -1,3 +1,5 @@
+import { Motion } from './Motion';
+
 // A single canvas keeps drifting light and the particle field continuous between steps.
 export class GuideLights {
   readonly canvas: CanvasRenderingContext2D = new CanvasRenderingContext2D(new RenderingContextSettings(true));
@@ -23,6 +25,7 @@ export class GuideLights {
     if (this.timer >= 0) clearInterval(this.timer);
     this.timer = -1;
   }
+  resetBurst(): void { this.burst = 0; }
   reveal(x: number, y: number): void {
     this.touchX = x; this.touchY = y; this.burst = Date.now();
   }
@@ -39,14 +42,14 @@ export class GuideLights {
     if (size < 1) return;
     const now = Date.now();
     const t = this.reduced ? 3 : (now - this.born) / 1000;
-    const p = this.burst ? Math.min(1, (now - this.burst) / 740) : 0;
+    const p = !this.reduced && this.burst ? Math.min(1, (now - this.burst) / Motion.burst) : 0;
     const x = w / 2, y = this.center || h * 0.34;
     c.clearRect(0, 0, w, h);
     const strength = this.hero ? 0.46 : 0.27;
     this.glow(w * (0.22 + 0.12 * Math.sin(t * 0.51)), h * 0.17, size * 0.86, '#6EDCFF', strength);
     this.glow(w * 0.89, h * (0.28 + 0.11 * Math.cos(t * 0.47)), size * 0.84, '#9370FF', strength);
     this.glow(w * (0.35 + 0.24 * Math.sin(t * 0.35)), h * 1.05, size * 0.81, '#518EFF', 0.26);
-    if (this.hero) {
+    if (this.hero && !this.reduced) {
       const radius = Math.min(126, size * 0.32);
       this.glow(x, y, radius * 1.55, this.dark ? '#2067FE' : '#FFFFFF', 0.62);
       const amount = this.lite ? 48 : 112;
@@ -63,8 +66,9 @@ export class GuideLights {
     }
     if (p > 0) {
       c.strokeStyle = '#FFFFFF'; c.globalAlpha = 1 - p; c.lineWidth = 2;
-      c.beginPath(); c.arc(this.touchX, this.touchY, p * Math.max(w, h), 0, 2 * Math.PI); c.stroke();
-      this.glow(x, y, size * (0.2 + p * 2), this.dark ? '#5F70EF' : '#FFFFFF', p);
+      c.beginPath(); c.arc(this.touchX, this.touchY, Math.sqrt(p) * Math.hypot(Math.max(this.touchX, w - this.touchX), Math.max(this.touchY, h - this.touchY)), 0, 2 * Math.PI); c.stroke();
+      this.glow(this.touchX, this.touchY, size * (0.12 + p), this.dark ? '#649AFF' : '#FFFFFF', 0.7 * (1 - p));
+      this.glow(x, y, size * (0.2 + p * 2), this.dark ? '#253560' : '#FFFFFF', p);
     }
     c.globalAlpha = 1;
   }

@@ -1,3 +1,4 @@
+import { Motion } from '../theme/Motion';
 import { common } from '@kit.AbilityKit';
 import { image } from '@kit.ImageKit';
 import { RenewalPolicy } from '../installer/RenewalPolicy';
@@ -10,6 +11,7 @@ import { HomeModel } from './HomeModel';
 
 @Component
 export struct HistoryIcon {
+  @Consume('quietMotion') quiet: boolean;
   @Prop @Watch('refresh') bundleName: string = '';
   @Prop @Watch('refresh') version: number = 0;
   @Prop abilityName: string = '';
@@ -34,37 +36,58 @@ export struct HistoryIcon {
   }
   aboutToDisappear(): void { this.generation++; this.pixels?.release(); this.pixels = undefined; }
   build() {
-    if (this.pixels || this.bundleName === SelfRenewal.BUNDLE) {
-      Image(this.pixels ?? $r('app.media.app_icon')).width(this.iconSize).height(this.iconSize).borderRadius(this.iconSize * 12 / 46)
-    } else {
-      SymbolGlyph($r('sys.symbol.square_stack_3d_fill')).fontSize(this.iconSize * 28 / 46).fontColor(['#6788C6'])
-        .width(this.iconSize).height(this.iconSize)
-    }
+    Stack() {
+      if (!this.pixels && this.bundleName !== SelfRenewal.BUNDLE) {
+        SymbolGlyph($r('sys.symbol.square_stack_3d_fill')).fontSize(this.iconSize * 28 / 46).fontColor(['#6788C6'])
+      } else {
+        Image(this.pixels ?? $r('app.media.app_icon')).width(this.iconSize).height(this.iconSize).borderRadius(this.iconSize * 12 / 46)
+          .transition(this.quiet ? TransitionEffect.IDENTITY : TransitionEffect.opacity(0).animation(Motion.ease(Motion.color, false)))
+      }
+    }.width(this.iconSize).height(this.iconSize)
   }
 }
 
 @Component
 export struct OptionStrip {
+  @Consume('quietMotion') quiet: boolean;
+  @State private span: number = 0;
+  private segmentWidth(): number { return Motion.indicatorWidth(this.span, this.labels.length); }
   labels: string[] = [];
-  @Prop active: number = 0;
+  @Prop @Watch('move') active: number = 0;
+  @State private positionIndex: number = 0;
+  aboutToAppear(): void { this.positionIndex = this.active; }
+  private move(): void {
+    this.getUIContext().animateTo(Motion.spring(this.quiet), () => { this.positionIndex = this.active; });
+  }
   @Prop dark: boolean = false;
   select: (index: number) => void = () => {};
   build() {
-    Row({ space: 4 }) {
-      ForEach(this.labels, (label: string, index: number) => {
-        Button(label).labelStyle({ minFontSize: 10, maxFontSize: 14, maxLines: 1 })
-          .layoutWeight(1).height(36).padding(0).fontSize(14)
-          .backgroundColor(this.active === index ? Palette.forMode(this.dark).accentSoft : Color.Transparent)
-          .fontColor(this.active === index ? Palette.forMode(this.dark).accent : Palette.forMode(this.dark).textSecondary)
-          .animation({ duration: 150, curve: Curve.EaseOut })
-          .accessibilitySelected(this.active === index).onClick(() => this.select(index))
-      }, (label: string) => label)
-    }.width('100%').padding(4).backgroundColor(Palette.forMode(this.dark).surface).borderRadius(22)
+    Stack({ alignContent: Alignment.Start }) {
+      Row().width(this.segmentWidth()).height(36).borderRadius(18)
+        .backgroundColor(Palette.forMode(this.dark).accentSoft)
+        .translate({ x: this.positionIndex * (this.segmentWidth() + 4) })
+        .hitTestBehavior(HitTestMode.None)
+      Row({ space: 4 }) {
+        ForEach(this.labels, (label: string, index: number) => {
+          Button(label).labelStyle({ minFontSize: 10, maxFontSize: 14, maxLines: 1 })
+            .layoutWeight(1).height(36).padding(0).fontSize(14)
+            .backgroundColor(Color.Transparent)
+            .fontColor(this.active === index ? Palette.forMode(this.dark).accent : Palette.forMode(this.dark).textSecondary)
+            .animation(Motion.ease(Motion.color, this.quiet))
+            .accessibilitySelected(this.active === index).onClick(() => this.select(index))
+        }, (label: string) => label)
+      }.width('100%').onAreaChange((_old: Area, area: Area) => { this.span = Number(area.width); })
+    }.width('100%').padding(4).backgroundColor(Palette.forMode(this.dark).surface).borderRadius(22).clip(true)
   }
 }
 
 @Component
 export struct RecordList {
+  @Consume('quietMotion') quiet: boolean;
+  claimEntrance: () => boolean = () => false;
+  private first: boolean = false;
+  aboutToAppear(): void { this.first = this.claimEntrance(); }
+  onDidBuild(): void { this.first = false; }
   @Prop desktop: boolean = false;
   @Prop leadDays: number = 7;
   @Prop rows: InstallationRecord[] = [];
@@ -74,38 +97,45 @@ export struct RecordList {
   show: (bundle: string) => void = () => {};
   private colors(): Palette { return Palette.forMode(this.dark); }
 
-  @Builder private expiry(row: InstallationRecord) {
-    Text(HomeModel.remaining(row)).fontSize(13).fontColor(!row.expiresAt ? this.colors().textSecondary :
-      HomeModel.days(row) <= 0 ? this.colors().danger : RenewalPolicy.dueSoon(row.expiresAt, row.installedAt, this.leadDays) ? this.colors().star : this.colors().textSecondary)
+  @Builder private expiry(cell: RepeatItem<InstallationRecord>) {
+    Text(HomeModel.remaining(cell.item)).fontSize(13).fontColor(!cell.item.expiresAt ? this.colors().textSecondary :
+      HomeModel.days(cell.item) <= 0 ? this.colors().danger : RenewalPolicy.dueSoon(cell.item.expiresAt, cell.item.installedAt, this.leadDays) ? this.colors().star : this.colors().textSecondary)
   }
 
   build() {
     Column() {
-      ForEach(this.rows, (row: InstallationRecord, index: number) => {
-        if (index) { Divider().color(this.colors().border).padding({ left: 74, right: 16 }) }
-        Row({ space: 12 }) {
-          HistoryIcon({ bundleName: row.bundleName, version: row.versionCode, abilityName: row.mainAbility })
-          Column({ space: 5 }) {
-            Text(row.name || row.bundleName).fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.colors().text)
-              .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text((row.versionName || String(row.versionCode)) + '  ·  ' + HomeModel.retention(row))
-              .fontSize(13).fontColor(HomeModel.problem(row) ? this.colors().danger : this.colors().textSecondary)
-            if (this.compact) { this.expiry(row) }
-          }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-          if (!this.compact) { this.expiry(row) }
-          SymbolGlyph($r('sys.symbol.chevron_right')).fontColor([this.colors().textTertiary]).fontSize(14)
-        }.width('100%').padding(this.desktop ? { top: 12, bottom: 12, left: 14, right: 14 } : 16)
-          .accessibilitySelected(this.selected === row.bundleName)
-          .backgroundColor(this.selected === row.bundleName ? this.colors().accentSoft : Color.Transparent)
-          .focusable(true).hoverEffect(HoverEffect.Highlight).onClick(() => this.show(row.bundleName))
-      }, (row: InstallationRecord, i: number) => [row.bundleName, row.name, row.versionName, row.mainAbility,
-        HomeModel.retention(row), HomeModel.remaining(row), String(row.installedAt), String(i)].join(':'))
+      Repeat<InstallationRecord>(this.rows).each((cell: RepeatItem<InstallationRecord>) => {
+        Column() {
+          if (cell.index) { Divider().color(this.colors().border).padding({ left: 74, right: 16 }) }
+          Row({ space: 12 }) {
+            HistoryIcon({ bundleName: cell.item.bundleName, version: cell.item.versionCode, abilityName: cell.item.mainAbility })
+            Column({ space: 5 }) {
+              Text(cell.item.name || cell.item.bundleName).fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.colors().text)
+                .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+              Text((cell.item.versionName || String(cell.item.versionCode)) + '  ·  ' + HomeModel.retention(cell.item))
+                .fontSize(13).fontColor(HomeModel.problem(cell.item) ? this.colors().danger : this.colors().textSecondary)
+              if (this.compact) { this.expiry(cell) }
+            }.layoutWeight(1).alignItems(HorizontalAlign.Start)
+            if (!this.compact) { this.expiry(cell) }
+            SymbolGlyph($r('sys.symbol.chevron_right')).fontColor([this.colors().textTertiary]).fontSize(14)
+          }.width('100%').padding(this.desktop ? { top: 12, bottom: 12, left: 14, right: 14 } : 16)
+            .accessibilitySelected(this.selected === cell.item.bundleName)
+            .backgroundColor(this.selected === cell.item.bundleName ? this.colors().accentSoft : Color.Transparent)
+            .animation(Motion.ease(Motion.color, this.quiet))
+            .clickEffect(Motion.press(this.quiet)).focusable(true).hoverEffect(HoverEffect.Highlight).onClick(() => this.show(cell.item.bundleName))
+        }.width('100%').transition(Motion.row(cell.index, this.first, this.quiet))
+      }).key((row: InstallationRecord) => row.bundleName)
     }.width('100%').backgroundColor(this.colors().surface).borderRadius(this.desktop ? 18 : 22).clip(true)
   }
 }
 
 @Component
 export struct SubscriptionList {
+  @Consume('quietMotion') quiet: boolean;
+  claimEntrance: () => boolean = () => false;
+  private first: boolean = false;
+  aboutToAppear(): void { this.first = this.claimEntrance(); }
+  onDidBuild(): void { this.first = false; }
   @Prop desktop: boolean = false;
   @Prop records: InstallationRecord[] = [];
   private record(bundle: string): InstallationRecord | undefined {
@@ -114,6 +144,7 @@ export struct SubscriptionList {
   @Prop rows: Source[] = [];
   @Prop dark: boolean = false;
   @Prop selected: string = '';
+  @Prop showing: boolean = true;
   @Prop checking: string = '';
   @Prop blocked: boolean = false;
   show: (bundle: string) => void = () => {};
@@ -124,39 +155,53 @@ export struct SubscriptionList {
     return this.rows.filter((s: Source) => HomeModel.group(s) === label);
   }
 
-  @Builder private entry(row: Source) {
+  private order(label: string, index: number): number {
+    if (!this.first || index >= 6) return index;
+    for (const group of this.groups) {
+      if (group === label || index >= 6) break;
+      index += this.members(group).length;
+    }
+    return index;
+  }
+
+  @Builder private entry(cell: RepeatItem<Source>) {
     Row({ space: 8 }) {
       Row({ space: 12 }) {
-        HistoryIcon({ bundleName: row.bundle, version: this.record(row.bundle)?.versionCode ?? 0,
-          abilityName: this.record(row.bundle)?.mainAbility || '' })
+        HistoryIcon({ bundleName: cell.item.bundle, version: this.record(cell.item.bundle)?.versionCode ?? 0,
+          abilityName: this.record(cell.item.bundle)?.mainAbility || '' })
         Column({ space: 4 }) {
-          Text(row.title || row.bundle).fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.colors().text)
+          Text(cell.item.title || cell.item.bundle).fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.colors().text)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(row.current + (row.latest && row.latest !== row.current ? ' → ' + row.latest : ''))
+          Text(cell.item.current + (cell.item.latest && cell.item.latest !== cell.item.current ? ' → ' + cell.item.latest : ''))
             .fontSize(13).fontColor(this.colors().textSecondary).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
-          if (HomeModel.group(row) === '需要处理') {
-            Text(HomeModel.status(row)).fontSize(13).fontColor(this.colors().star)
+          if (HomeModel.group(cell.item) === '需要处理') {
+            Text(HomeModel.status(cell.item)).fontSize(13).fontColor(this.colors().star)
               .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
           } else {
-            Text(row.repo).fontSize(13).fontColor(this.colors().textSecondary).maxLines(1)
+            Text(cell.item.repo).fontSize(13).fontColor(this.colors().textSecondary).maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
           }
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       }.layoutWeight(1).padding({ top: this.desktop ? 9 : 14, bottom: this.desktop ? 9 : 14 })
-        .accessibilitySelected(this.selected === row.bundle).focusable(true).hoverEffect(HoverEffect.Highlight).onClick(() => this.show(row.bundle))
-      if (this.checking === row.bundle) {
-        LoadingProgress().width(26).height(26).color(this.colors().accent)
-      } else if (HomeModel.shortcut(row)) {
-        Button(HomeModel.shortcut(row)).labelStyle({ maxLines: 1, minFontSize: 11, maxFontSize: 14 })
+        .accessibilitySelected(this.selected === cell.item.bundle).clickEffect(Motion.press(this.quiet)).focusable(true).hoverEffect(HoverEffect.Highlight).onClick(() => this.show(cell.item.bundle))
+      if (this.checking === cell.item.bundle) {
+        if (this.showing && !this.quiet) {
+          LoadingProgress().width(26).height(26).color(this.colors().accent)
+        } else {
+          SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize(20).fontColor([this.colors().accent])
+        }
+      } else if (HomeModel.shortcut(cell.item)) {
+        Button(HomeModel.shortcut(cell.item)).labelStyle({ maxLines: 1, minFontSize: 11, maxFontSize: 14 })
           .padding({ left: 12, right: 12 }).height(36).constraintSize({ maxWidth: '36%' })
           .backgroundColor(this.colors().accentSoft).fontColor(this.colors().accent)
-          .enabled(!this.blocked).onClick(() => this.run(row))
+          .enabled(!this.blocked).onClick(() => this.run(cell.item))
       } else {
         SymbolGlyph($r('sys.symbol.chevron_right')).fontColor([this.colors().textTertiary]).fontSize(14)
-          .onClick(() => this.show(row.bundle))
+          .onClick(() => this.show(cell.item.bundle))
       }
     }.width('100%').padding({ left: 16, right: 16 })
-      .backgroundColor(this.selected === row.bundle ? this.colors().accentSoft : Color.Transparent)
+      .backgroundColor(this.selected === cell.item.bundle ? this.colors().accentSoft : Color.Transparent)
+      .animation(Motion.ease(Motion.color, this.quiet))
   }
 
   build() {
@@ -166,10 +211,12 @@ export struct SubscriptionList {
           Column({ space: 8 }) {
             Text(label).fontSize(14).fontColor(this.colors().textSecondary).width('100%').padding({ left: 12 })
             Column() {
-              ForEach(this.members(label), (row: Source, index: number) => {
-                if (index) { Divider().color(this.colors().border).padding({ left: 74, right: 16 }) }
-                this.entry(row)
-              }, (row: Source, i: number) => row.bundle + ':' + row.revision + ':' + i)
+              Repeat<Source>(this.members(label)).each((cell: RepeatItem<Source>) => {
+                Column() {
+                  if (cell.index) { Divider().color(this.colors().border).padding({ left: 74, right: 16 }) }
+                  this.entry(cell)
+                }.width('100%').transition(Motion.row(this.order(label, cell.index), this.first, this.quiet))
+              }).key((row: Source) => row.bundle)
             }.width('100%').backgroundColor(this.colors().surface).borderRadius(this.desktop ? 18 : 22).clip(true)
           }.width('100%')
         }

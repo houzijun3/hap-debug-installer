@@ -1,6 +1,7 @@
 import accessibility from '@ohos.accessibility';
 import { Motion } from '../theme/Motion';
 import { AdaptiveLayout } from '../theme/AdaptiveLayout';
+import type { LinkPhase } from '../jobs/LinkFeedback';
 import { PackageDrop } from '../jobs/PackageDrop';
 import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { KeyCode } from '@kit.InputKit';
@@ -151,7 +152,7 @@ struct Index {
   @State private addTarget: string = '';
   @State private loadedRevision: number = 0;
   @State private addError: string = '';
-  @StorageProp('wirelessDebugRestoring') private restoring: boolean = false;
+  @StorageProp('wirelessDebugPhase') private linkPhase: LinkPhase = 'idle';
   private scrolls: Scroller[] = [new Scroller(), new Scroller(), new Scroller(), new Scroller()];
   private detailScroll: Scroller = new Scroller();
   private subScroll: Scroller = new Scroller();
@@ -231,13 +232,15 @@ struct Index {
   }
   private issue(): string {
     if (!this.accountLoaded) return '';
-    return HomeModel.issue(!!this.accountLabel, this.reauth, this.identityStatus, this.linked,
-      this.restoring || this.connecting, this.selfStatus, this.records);
+    return HomeModel.issue(!!this.accountLabel, this.reauth, this.identityStatus,
+      this.displayedPhase(), this.selfStatus, this.records);
   }
   private issueText(): string {
     switch (this.issue()) {
       case '账号': return this.reauth ? '请重新登录华为账号' : '登录华为账号以准备签名';
-      case '无线调试': return this.desktop ? '连接本机调试' : '连接本机无线调试';
+      case '无线调试':
+        if (this.linkPhase === 'authorization') return '请授权本机调试';
+        return this.desktop ? '连接本机调试' : '连接本机无线调试';
       case '签名身份': return '签名身份需要处理';
       case '自身续签': return '安装器续签需要处理';
       default: return (this.records.find((r: InstallationRecord) => HomeModel.problem(r))?.name || '应用') + ' · 续签待处理';
@@ -1152,8 +1155,18 @@ struct Index {
     }.group().padding(18).backgroundColor(this.activeSetting('账号') ? this.palette().accentSoft : this.palette().surface)
       .clickEffect(Motion.press(this.quiet)).focusable(this.page() !== '账号').hoverEffect(HoverEffect.Highlight).onClick(() => { if (this.page() !== '账号') this.open('账号'); })
   }
+  private displayedPhase(): LinkPhase {
+    if (this.connecting) return 'restoring';
+    const phase = this.linkPhase;
+    // The revision watcher owns task resumption; display changes never consume that event.
+    if ((this.linked || phase === 'connected') && HdcDeviceBridge.deviceLinked()) return 'connected';
+    return phase === 'connected' ? 'idle' : phase;
+  }
   private connectionLabel(): string {
-    return this.linked ? '已连接' : this.restoring || this.connecting ? '正在连接本机' : '未连接';
+    const phase = this.displayedPhase();
+    if (phase === 'connected') return '已连接';
+    if (phase === 'authorization') return '等待系统授权';
+    return phase === 'waiting' || phase === 'restoring' ? '正在连接本机' : '未连接';
   }
   @Builder private minePanel() {
     this.accountHeader()
@@ -1281,7 +1294,7 @@ struct Index {
           .onFocus(() => { AppStorage.setOrCreate<boolean>('deviceAddressEditing', true); })
           .onBlur(() => { AppStorage.setOrCreate<boolean>('deviceAddressEditing', false); })
       }
-      this.primary(this.connecting ? '正在连接本机' : this.linked || this.manualPort ? '重新连接' : '连接本机', () => this.connect())
+      this.primary(this.connecting ? '正在连接本机' : this.displayedPhase() === 'connected' || this.manualPort ? '重新连接' : '连接本机', () => this.connect())
       if (this.manualPort) {
         this.command('自动查找端口', () => { this.manualPort = false; this.connect(); })
       }
@@ -1514,11 +1527,16 @@ struct Index {
   private gap(): number { return this.desktop ? this.layout.inset : this.narrow() ? 8 : 16; }
   private clearance(): number { return this.rail() ? 24 : StoreLayout.navigationHeight + this.dockBottom() + 24; }
   private startX(): number { return this.desktop ? this.leftInset + this.layout.listX : this.leftInset + Math.max(0, (this.usableWidth() - (this.pane() ? 1190 : 680)) / 2); }
+  private connectionColor(): string {
+    const phase = this.displayedPhase();
+    if (phase === 'connected') return this.palette().success;
+    return phase === 'failed' || phase === 'authorization' ? this.palette().star : this.palette().textTertiary;
+  }
   @Builder private connectionDot() {
     Stack() {
-      Row().width(9).height(9).borderRadius(5).backgroundColor(this.linked ? this.palette().success : this.palette().star)
+      Row().width(9).height(9).borderRadius(5).backgroundColor(this.connectionColor())
         .scale({ x: 1 + this.pulse * 1.25, y: 1 + this.pulse * 1.25 }).opacity(0.45 * (1 - this.pulse))
-      Row().width(9).height(9).borderRadius(5).backgroundColor(this.linked ? this.palette().success : this.palette().star)
+      Row().width(9).height(9).borderRadius(5).backgroundColor(this.connectionColor())
         .animation(Motion.ease(Motion.color, this.quiet))
     }.width(9).height(9)
   }

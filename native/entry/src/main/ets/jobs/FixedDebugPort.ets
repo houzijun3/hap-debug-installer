@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { DeviceNetwork } from './DeviceNetwork';
 import { HdcDeviceBridge } from './HdcDeviceBridge';
+import { LinkFeedback, LinkPhase } from './LinkFeedback';
 import { ForegroundIdle } from './ForegroundIdle';
 import { JobScheduler } from './JobScheduler';
 import { InstallCoordinator } from './InstallCoordinator';
@@ -19,6 +20,7 @@ export class FixedDebugPort {
   private static flight: Promise<void> | undefined;
   private static timer: number = -1;
   private static attempts: number = 0;
+  private static lastFailure: LinkPhase = 'idle';
   private static budgetUntil:number=0;
   private static needsCheck: boolean = true;
   private static networkSubscription:number=-1;
@@ -94,6 +96,7 @@ export class FixedDebugPort {
     FixedDebugPort.needsCheck = true;
     if(resetBudget){
       FixedDebugPort.attempts=0;FixedDebugPort.budgetUntil=0;
+      FixedDebugPort.lastFailure = 'idle';
       if(FixedDebugPort.timer!==-1)clearTimeout(FixedDebugPort.timer);
       FixedDebugPort.timer=-1;
     }
@@ -129,12 +132,24 @@ export class FixedDebugPort {
     FixedDebugPort.wake();
   }
 
+  static linkPhase(): LinkPhase {
+    if (HdcDeviceBridge.deviceLinked()) return 'connected';
+    if (FixedDebugPort.attempts >= 3 || (FixedDebugPort.budgetUntil > 0 && Date.now() >= FixedDebugPort.budgetUntil)) {
+      return FixedDebugPort.lastFailure;
+    }
+    return FixedDebugPort.timer !== -1 || FixedDebugPort.flight ? 'restoring' : 'idle';
+  }
+
   private static schedule(): void {
     if (!FixedDebugPort.initialized || (!FixedDebugPort.enabled && !FixedDebugPort.resetPending) || !FixedDebugPort.foreground ||
       FixedDebugPort.flight || FixedDebugPort.timer !== -1 || FixedDebugPort.attempts >= 3) return;
     if (!FixedDebugPort.needsCheck && FixedDebugPort.phase === 'ready' &&
       HdcDeviceBridge.connectedPort() === FixedDebugPort.port) return;
-    if(FixedDebugPort.budgetUntil>0&&Date.now()>=FixedDebugPort.budgetUntil){FixedDebugPort.publish(HdcDeviceBridge.deviceLinked()?'failed':'waiting');return;}
+    if (FixedDebugPort.budgetUntil > 0 && Date.now() >= FixedDebugPort.budgetUntil) {
+      FixedDebugPort.publish(HdcDeviceBridge.deviceLinked() ? 'failed' : 'waiting');
+      LinkFeedback.current?.restore(FixedDebugPort.linkPhase());
+      return;
+    }
     if (JobScheduler.runningJobIds().length > 0) { FixedDebugPort.publish('busy'); return; }
     if (HdcDeviceBridge.busy()) return;
     // Neither setting the port nor checking it belongs in the opening animation.
@@ -154,8 +169,11 @@ export class FixedDebugPort {
     if(FixedDebugPort.budgetUntil>0&&Date.now()>=FixedDebugPort.budgetUntil)return Promise.resolve();
     if(FixedDebugPort.budgetUntil===0)FixedDebugPort.budgetUntil=Date.now()+15000;
     ForegroundIdle.cancel('fixed-debug-port');
+    const feedback = LinkFeedback.current;
+    feedback?.restore('restoring');
     const flight=FixedDebugPort.reconcile().finally(()=>{
       if(FixedDebugPort.flight===flight)FixedDebugPort.flight=undefined;
+      if (FixedDebugPort.foreground) feedback?.restore(FixedDebugPort.linkPhase());
       FixedDebugPort.schedule();
     });FixedDebugPort.flight=flight;return flight;
   }
@@ -166,6 +184,8 @@ export class FixedDebugPort {
     const bridge = new HdcDeviceBridge(context);
     try {
       if (!await bridge.connected(()=>FixedDebugPort.foreground&&Date.now()<FixedDebugPort.budgetUntil)) {
+        if (!FixedDebugPort.foreground) return;
+        FixedDebugPort.lastFailure = bridge.failurePhase();
         FixedDebugPort.publish('waiting', I18n.t('请先连接一次无线调试'));
         FixedDebugPort.retry();
         return;
@@ -194,8 +214,10 @@ export class FixedDebugPort {
       }
       FixedDebugPort.publish('ready');
       FixedDebugPort.needsCheck = false;
+      FixedDebugPort.lastFailure = 'idle';
       FixedDebugPort.attempts = 0;FixedDebugPort.budgetUntil=0;
     } catch (error) {
+      FixedDebugPort.lastFailure = bridge.failurePhase();
       FixedDebugPort.publish('recovering', String(error));
       FixedDebugPort.retry();
     }

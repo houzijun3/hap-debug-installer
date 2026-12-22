@@ -50,14 +50,19 @@ test('temporary failure leaves permission review and voluntary pause intact', ()
   assert.equal(home.group(row), '已是最新');
 });
 
-test('home hides transient connection and startup states, surfaces actionable failures', () => {
-  const check = (linked, restoring, self, rows = []) =>
-    home.issue(true, false, '证书有效至 2030', linked, restoring, self, rows);
-  assert.equal(check(false, true, '正在恢复本机连接'), '');
-  assert.equal(check(false, false, '连接失败'), '无线调试');
-  assert.equal(check(true, false, '自动续签已关闭'), '');
-  assert.equal(check(true, false, '已移除，可在高级设置导入原包恢复'), '');
-  assert.equal(check(true, false, '自身续签已就绪', [record('A', 1, { pendingJobId: 'p' })]), '应用详情');
-  assert.equal(home.issue(true, true, '正在核对签名身份', false, true, '', []), '账号');
-  assert.equal(home.issue(true, false, '证书已过期', false, false, '', []), '签名身份');
+test('home only asks for the device after a confirmed failure or an authorization request', () => {
+  const check = (phase, self = '自身续签已就绪', rows = []) =>
+    home.issue(true, false, '证书有效至 2030', phase, self, rows);
+  for (const phase of ['idle', 'waiting', 'restoring', 'connected']) {
+    assert.equal(check(phase), '');
+    assert.equal(check(phase, '正在恢复本机连接'), '');
+    assert.equal(check(phase, '自动续签已关闭'), '');
+    assert.equal(check(phase, '已移除，可在高级设置导入原包恢复'), '');
+    assert.equal(check(phase, '续签失败'), '自身续签');
+    assert.equal(check(phase, '等待本机连接', [record('A', 1, { pendingJobId: 'p' })]), '应用详情');
+  }
+  assert.equal(check('failed'), '无线调试');
+  assert.equal(check('authorization', '等待本机连接'), '无线调试');
+  assert.equal(home.issue(true, true, '正在核对签名身份', 'waiting', '', []), '账号');
+  assert.equal(home.issue(true, false, '证书已过期', 'restoring', '', []), '签名身份');
 });

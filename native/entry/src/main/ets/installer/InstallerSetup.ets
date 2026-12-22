@@ -13,6 +13,7 @@ import { AccountSession, DeveloperAccount } from '../data/DeveloperAccount';
 import { DevEcoLogin } from '../data/DevEcoLogin';
 import { SigningIdentityRecovery } from '../data/SigningIdentity';
 import { InstallAccountRecovery } from '../jobs/InstallAccountRecovery';
+import { LinkFeedback, LinkPhase } from '../jobs/LinkFeedback';
 import { FixedDebugPort } from '../jobs/FixedDebugPort';
 import { HdcDeviceBridge } from '../jobs/HdcDeviceBridge';
 import { JobScheduler } from '../jobs/JobScheduler';
@@ -96,10 +97,21 @@ export class InstallerSetup {
     if (port && (!/^\d{4,5}$/.test(port) || Number(port) < 1024 || Number(port) > 65535)) {
       throw new Error('请输入本机调试端口（1024–65535）');
     }
-    if (!(port ? await bridge.connect(Number(port)) : await bridge.connected())) {
-      throw new Error(bridge.connectionFailureMessage() || '请开启本机无线调试，并确认系统授权');
+    const feedback = LinkFeedback.current;
+    feedback?.startSetup();
+    let result: LinkPhase = 'idle';
+    try {
+      if (!(port ? await bridge.connect(Number(port)) : await bridge.connected())) {
+        throw new Error(bridge.connectionFailureMessage() || '请开启本机无线调试，并确认系统授权');
+      }
+      await bridge.udid();
+      result = 'connected';
+    } catch (error) {
+      if (feedback) result = bridge.failurePhase();
+      throw error as Error;
+    } finally {
+      feedback?.finishSetup(result);
     }
-    await bridge.udid();
     if (port && (FixedDebugPort.enabled || FixedDebugPort.resetPending)) FixedDebugPort.wake();
   }
   static async waitForPreparation(): Promise<void> { await InstallerSetup.preparing; }
@@ -117,6 +129,7 @@ export class InstallerSetup {
     const active = (): boolean => revision === (AppStorage.get<number>('accountRevision') ?? 0) && !InstallerSetup.loginTask;
     if (!active()) return;
     let signing = true;
+    let linking = false;
     try {
       AppStorage.setOrCreate<string>('identityStatus', '正在核对签名身份');
       const identity = await SigningIdentityRecovery.ensureForInstall(context, account);
@@ -126,7 +139,9 @@ export class InstallerSetup {
       signing = false;
       if (RenewalService.paused()) return;
       AppStorage.setOrCreate<string>('selfStatus', '正在恢复本机连接');
+      linking = true;
       await InstallerSetup.connect(context);
+      linking = false;
       if (!active() || RenewalService.paused()) return;
       const previous = (await InstallationHistory.list(context)).find(row => row.bundleName === SelfRenewal.BUNDLE);
       if (!active() || RenewalService.paused()) return;
@@ -145,7 +160,8 @@ export class InstallerSetup {
       InstallerSetup.preparedFor = key;
       AppStorage.setOrCreate<string>('selfStatus', row.lastError || '自身续签已就绪');
     } catch (error) {
-      if (active()) AppStorage.setOrCreate<string>(signing ? 'identityStatus' : 'selfStatus', String(error).replace(/^Error: /, ''));
+      if (active()) AppStorage.setOrCreate<string>(signing ? 'identityStatus' : 'selfStatus',
+        linking ? '等待本机连接' : String(error).replace(/^Error: /, ''));
     }
   }
 }

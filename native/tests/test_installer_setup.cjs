@@ -69,7 +69,13 @@ function setupFixture() {
   const state = new Map();
   const holds = new Set();
   const f = { state, account: { userId: 'user', teamId: 'team' }, rows: [], own: 0, checks: 0, logins: 0 };
+  const AppStorage = { get: k => state.get(k), setOrCreate: (k, v) => state.set(k, v) };
+  const feedback = loadEts('jobs/LinkFeedback', {}, { AppStorage });
+  feedback.LinkFeedback.foreground();
+  f.link = feedback.LinkFeedback.current;
+  f.phase = () => state.get('wirelessDebugPhase');
   class Bridge {
+    failurePhase() { return f.failure || 'failed'; }
     static async withHostWork(work) { return work(); }
     async connected() { return !f.offline; }
     async udid() { return 'test'; }
@@ -81,6 +87,7 @@ function setupFixture() {
     '../data/DevEcoLogin': { DevEcoLogin: { login: async () => { f.logins++; return f.account; } } },
     '../jobs/InstallAccountRecovery': { InstallAccountRecovery: { resolved() {} } },
     '../jobs/JobScheduler': { JobScheduler: { runningJobIds: () => [] } },
+    '../jobs/LinkFeedback': feedback,
     '../jobs/HdcDeviceBridge': { HdcDeviceBridge: Bridge },
     '../data/SigningIdentity': { SigningIdentityRecovery: { ensureForInstall: async () => {
       if (f.signingError) throw new Error('证书不可用'); return {};
@@ -89,7 +96,7 @@ function setupFixture() {
     './InstallationHistory': { InstallationHistory: { list: async () => f.rows, selfRemoved: async () => false } },
     './RenewalService': { RenewalService: { paused: () => holds.size > 0, busy: () => false,
       recoverFailures: async () => {}, run: async () => { f.checks++; }, waitForCurrent: async () => {}, hold: key => holds.add(key), release: key => holds.delete(key) } }
-  }, { AppStorage: { get: k => state.get(k), setOrCreate: (k, v) => state.set(k, v) } });
+  }, { AppStorage });
   f.setup = InstallerSetup;
   return f;
 }
@@ -213,4 +220,27 @@ test('short landscape and huge type keep a readable body and allow overflow abov
     assert.equal(fit.cardGap,8);
     assert.ok(fit.notesMax>=63);
   }
+});
+
+test('setup failures wait for the automatic probe and stay separate from renewal errors', async () => {
+  const f = setupFixture(); f.offline = true; f.failure = 'authorization';
+  await f.setup.resume({});
+  assert.equal(f.state.get('selfStatus'), '等待本机连接');
+  assert.equal(f.phase(), 'waiting');
+  f.link.restore('restoring');
+  assert.equal(f.phase(), 'restoring');
+  f.link.restore('idle');
+  assert.equal(f.phase(), 'authorization');
+  f.offline = false;
+  await f.setup.connect({});
+  assert.equal(f.phase(), 'connected');
+});
+
+test('overlapping preparation hides transient failures until both paths settle', async () => {
+  const f = setupFixture(); f.link.restore('restoring');
+  const connect = f.setup.connect({});
+  f.link.restore('failed');
+  assert.equal(f.phase(), 'restoring');
+  await connect;
+  assert.equal(f.phase(), 'connected');
 });

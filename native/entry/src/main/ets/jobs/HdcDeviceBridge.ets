@@ -1,3 +1,4 @@
+import type { LinkPhase } from './LinkFeedback';
 import { ConnectionHint } from './ConnectionHint';
 import { InstalledAppRegistry, InstalledDeviceApp, InstalledSigningIdentity } from './InstalledAppRegistry';
 import { common } from '@kit.AbilityKit';
@@ -16,6 +17,11 @@ export class AppQueryError extends Error {
 
 export interface FixedPortSettings { enabled: boolean; port: number; resetPending?: boolean; }
 
+interface ProbeResult {
+  udid: string;
+  failure: string;
+}
+
 // One embedded host, independent command lanes per authenticated device.
 // Commands for the same device cannot overtake its active transfer.
 export class HdcDeviceBridge implements NativeDeviceBridge {
@@ -30,8 +36,8 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
   private static scans: number = 0;
   private static connections: number = 0;
   private static connecting: Promise<void> = Promise.resolve();
-  private static probe: Promise<string> | undefined;
-  private static probeGuard:(()=>boolean)|undefined;
+  private static probe: Promise<ProbeResult> | undefined;
+  private static probeGuard: (() => boolean) | undefined;
   private static idleHandler: (() => void) | undefined;
   private static fixedSettings: FixedPortSettings | undefined;
   private static activePort: number = 0;
@@ -192,12 +198,16 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
     } finally { release(); }
   }
 
-  async restoreSavedLink(allowed: () => boolean): Promise<boolean> {
-    const port = await this.savedPort();
-    const fixed = await this.fixedPortSettings();
+  async restoreSavedLink(allowed: () => boolean): Promise<LinkPhase> {
     await HdcDeviceBridge.queue;
-    if (!allowed() || HdcDeviceBridge.busy()) return false;
-    return (await this.connectedUdid(allowed)).length>0;
+    if (!allowed() || HdcDeviceBridge.busy()) return 'idle';
+    const udid = await this.connectedUdid(allowed);
+    if (!allowed()) return 'idle';
+    return udid ? 'connected' : this.failurePhase();
+  }
+
+  failurePhase(): LinkPhase {
+    return ConnectionHint.authorization(this.connectFailure) ? 'authorization' : 'failed';
   }
 
   async savedPort(): Promise<number> {
@@ -320,7 +330,13 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
 
   private async liveUdid(): Promise<string> {
     this.verifiedUdid = '';
-    const output = await this.command(2);
+    let output = '';
+    try { output = await this.command(2); }
+    catch (error) {
+      if (ConnectionHint.authorization(String(error))) this.connectFailure = String(error);
+      throw error as Error;
+    }
+    if (output.includes('[Fail]') && ConnectionHint.authorization(output)) this.connectFailure = output;
     const match = /\b[0-9a-fA-F]{40,128}\b/.exec(output);
     const udid = !output.includes('[Fail]') && match ? match[0] : '';
     HdcDeviceBridge.linked = udid.length > 0;
@@ -355,18 +371,23 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
       try { return await this.liveUdid(); } catch (_) { return ''; }
     }
     if (!HdcDeviceBridge.probe) {
-      HdcDeviceBridge.probeGuard=allowed;
-      HdcDeviceBridge.probe = this.probeOrReconnect(allowed).finally(() => {
+      this.connectFailure = '';
+      HdcDeviceBridge.probeGuard = allowed;
+      HdcDeviceBridge.probe = this.probeOrReconnect(allowed).then((udid: string): ProbeResult => {
+        return { udid: udid, failure: udid ? '' : this.connectFailure };
+      }).finally(() => {
         HdcDeviceBridge.probe = undefined;
+        HdcDeviceBridge.probeGuard = undefined;
         HdcDeviceBridge.idleHandler?.();
       });
     }
-    const guard=HdcDeviceBridge.probeGuard;
-    const udid = await HdcDeviceBridge.probe;
+    const guard = HdcDeviceBridge.probeGuard;
+    const result = await HdcDeviceBridge.probe;
     // A user/installation waiting behind a cancelled automatic probe gets a fresh attempt.
-    if(!udid&&allowed()&&guard&&!guard())return this.connectedUdid(allowed);
-    this.verifiedUdid = udid;
-    return udid;
+    if (!result.udid && allowed() && guard && !guard()) return this.connectedUdid(allowed);
+    this.connectFailure = result.failure;
+    this.verifiedUdid = result.udid;
+    return result.udid;
   }
 
   private async probeOrReconnect(allowed:()=>boolean=()=>true): Promise<string> {

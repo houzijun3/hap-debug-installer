@@ -4,6 +4,7 @@ import { JobScheduler } from './JobScheduler';
 import { InstallTaskState, InstallTaskSnapshot } from './InstallTaskState';
 import { InstallStage } from './InstallJob';
 import { InstallCoordinator } from './InstallCoordinator';
+import { LinkFeedback, LinkPhase } from './LinkFeedback';
 import { ForegroundIdle } from './ForegroundIdle';
 import { FixedDebugPort } from './FixedDebugPort';
 import { DeviceNetwork } from './DeviceNetwork';
@@ -22,6 +23,7 @@ export class WirelessDebugLifecycle {
   private static filesDir: string = '';
   private static automaticKey:string='';
   private static automaticAttempts:number=0;
+  private static lastFailure: LinkPhase = 'idle';
   private static networkSubscription:number=-1;
   /** Long-lived foreground workflows (e.g. AppGallery extraction) that must keep HDC alive. */
   private static grabOwners:Set<string>=new Set();
@@ -78,6 +80,7 @@ export class WirelessDebugLifecycle {
   }
 
   static onBackground(): void {
+    LinkFeedback.background();
     FixedDebugPort.onBackground();
     if(WirelessDebugLifecycle.context&&!WirelessDebugLifecycle.hasWork())HdcDeviceBridge.cancelDiscovery(WirelessDebugLifecycle.context);
     ForegroundIdle.cancel('wireless-restore');
@@ -88,6 +91,7 @@ export class WirelessDebugLifecycle {
   }
 
   static onForeground(): void {
+    if (!WirelessDebugLifecycle.foreground || !WirelessDebugLifecycle.restoring) LinkFeedback.foreground();
     if (WirelessDebugLifecycle.checking) {
       WirelessDebugLifecycle.foreground = true;
       const epoch = ++WirelessDebugLifecycle.epoch;
@@ -158,26 +162,53 @@ export class WirelessDebugLifecycle {
   private static async restore(): Promise<void> {
     const context = WirelessDebugLifecycle.context;
     const epoch = WirelessDebugLifecycle.epoch;
-    if (!context || AppStorage.get<boolean>('deviceAddressEditing') || JobScheduler.runningJobIds().length > 0) return;
-    AppStorage.setOrCreate<boolean>('wirelessDebugRestoring', true);
+    const feedback = LinkFeedback.current;
+    const current = (): boolean => WirelessDebugLifecycle.foreground && epoch === WirelessDebugLifecycle.epoch;
+    const allowed = (): boolean => current() && !AppStorage.get<boolean>('deviceAddressEditing') &&
+      JobScheduler.runningJobIds().length === 0;
+    if (!context || !allowed()) {
+      if (current()) feedback?.restore('idle');
+      return;
+    }
+    let outcome: LinkPhase = 'idle';
+    feedback?.restore('restoring');
     try {
-      let connected:boolean=false;
-      if(FixedDebugPort.enabled||FixedDebugPort.resetPending){
-        await FixedDebugPort.restore();connected=HdcDeviceBridge.deviceLinked();
-      }else{
-        const bridge=new HdcDeviceBridge(context),key=DeviceNetwork.signature+'|'+await bridge.savedPort();
-        if(key!==WirelessDebugLifecycle.automaticKey){WirelessDebugLifecycle.automaticKey=key;WirelessDebugLifecycle.automaticAttempts=0;}
-        if(WirelessDebugLifecycle.automaticAttempts>=3&&!HdcDeviceBridge.deviceLinked())return;
-        WirelessDebugLifecycle.automaticAttempts++;
-        connected=await bridge.restoreSavedLink(() =>!AppStorage.get<boolean>('deviceAddressEditing')&&WirelessDebugLifecycle.foreground&&epoch===WirelessDebugLifecycle.epoch&&JobScheduler.runningJobIds().length===0);
-        if(connected)WirelessDebugLifecycle.automaticAttempts=0;
+      if (FixedDebugPort.enabled || FixedDebugPort.resetPending) {
+        await FixedDebugPort.restore();
+        outcome = FixedDebugPort.linkPhase();
+      } else {
+        const bridge = new HdcDeviceBridge(context);
+        const network = DeviceNetwork.signature;
+        const key = network + '|' + await bridge.savedPort();
+        if (!allowed() || network !== DeviceNetwork.signature) return;
+        if (key !== WirelessDebugLifecycle.automaticKey) {
+          WirelessDebugLifecycle.automaticKey = key;
+          WirelessDebugLifecycle.automaticAttempts = 0;
+          WirelessDebugLifecycle.lastFailure = 'idle';
+        }
+        if (WirelessDebugLifecycle.automaticAttempts >= 3 && !HdcDeviceBridge.deviceLinked()) {
+          outcome = WirelessDebugLifecycle.lastFailure;
+          return;
+        }
+        outcome = await bridge.restoreSavedLink(allowed);
+        if (!allowed() || network !== DeviceNetwork.signature) {
+          outcome = 'idle';
+          return;
+        }
+        if (outcome === 'connected') {
+          WirelessDebugLifecycle.automaticAttempts = 0;
+          WirelessDebugLifecycle.lastFailure = 'idle';
+        } else if (outcome === 'failed' || outcome === 'authorization') {
+          WirelessDebugLifecycle.automaticAttempts++;
+          WirelessDebugLifecycle.lastFailure = outcome;
+        }
       }
-      if (!connected || !WirelessDebugLifecycle.foreground || epoch !== WirelessDebugLifecycle.epoch) return;
+      if (outcome !== 'connected' || !current()) return;
       const revision = AppStorage.get<number>('wirelessLinkRevision') ?? 0;
       AppStorage.setOrCreate<number>('wirelessLinkRevision', revision + 1);
       InstallCoordinator.conditionReady(context, InstallStage.WAITING_DEVICE).catch(() => {});
     } finally {
-      AppStorage.setOrCreate<boolean>('wirelessDebugRestoring', false);
+      if (current()) feedback?.restore(outcome);
     }
   }
   static dispose(): void {

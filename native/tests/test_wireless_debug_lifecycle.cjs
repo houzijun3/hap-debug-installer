@@ -12,6 +12,10 @@ function deferred() {
 function fixture(configure = true) {
   const f = { jobs: [], rows: [], running: [], linked: true, busy: false, releases: 0, stops: 0, host: true,
     remote:false,nativeBusy:false,timers:new Map(), restores: [], resumed: [], storage: new Map(), reads: () => Promise.resolve(f.jobs) };
+  const AppStorage = { get: key => f.storage.get(key), setOrCreate: (key, value) => f.storage.set(key, value) };
+  f.feedback = require('./load_ets.cjs').loadEts('jobs/LinkFeedback', {}, { AppStorage });
+  f.phase = () => f.storage.get('wirelessDebugPhase');
+  f.network = { signature: 'wifi-1', subscribe: () => 1, unsubscribe() {} };
   const Bridge = class {
     static busy() { return f.busy; }
     static deviceLinked() { return f.linked; }
@@ -36,19 +40,22 @@ function fixture(configure = true) {
     async savedPort(){return 54321;}
     restoreSavedLink(allowed) {
       const work = deferred(); f.restores.push({ allowed, ...work });
-      return work.promise.then(linked => { if (linked) f.linked = true; return linked; });
+      return work.promise.then(result => {
+        if (result === true) f.linked = true;
+        return typeof result === 'string' ? result : result ? 'connected' : 'failed';
+      });
     }
   };
   const exports = {};
   vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(__dirname,
     '../entry/src/main/ets/jobs/WirelessDebugLifecycle.ets'), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
-  }).outputText, { exports, setTimeout:fn=>{const id=f.timers.size+1;f.timers.set(id,fn);return id;},clearTimeout:id=>f.timers.delete(id),AppStorage: {
-    get: key => f.storage.get(key), setOrCreate: (key, value) => f.storage.set(key, value) },
+  }).outputText, { exports, setTimeout:fn=>{const id=f.timers.size+1;f.timers.set(id,fn);return id;},clearTimeout:id=>f.timers.delete(id),AppStorage,
     require: name => ({
-      './DeviceNetwork':{DeviceNetwork:{signature:'wifi-1',subscribe:()=>1,unsubscribe(){}}},
+      './LinkFeedback': f.feedback,
+      './DeviceNetwork': { DeviceNetwork: f.network },
       './FixedDebugPort': { FixedDebugPort: { configure() {}, dispose() {}, idle() {}, onForeground() {}, onBackground() {} } },
-      './ForegroundIdle': { ForegroundIdle: { defer: (_key, fn) => fn(), cancel() {} } },
+      './ForegroundIdle': { ForegroundIdle: { defer: (_key, fn) => f.defer ? f.deferred = fn : fn(), cancel() {} } },
       './HdcDeviceBridge': { HdcDeviceBridge: Bridge },
       './JobStore': { JobStore: { open: async () => ({ listAll: () => f.reads() }) } },
       './JobScheduler': { JobScheduler: { runningJobIds: () => f.running } },
@@ -80,10 +87,10 @@ test('a scan/native operation keeps the link until its idle signal', async () =>
 });
 test('foreground reconnect coalesces events and wakes device-paused tasks only on success', async () => {
   const f = fixture(); f.lifecycle.onForeground(); f.lifecycle.onForeground();await tick();
-  assert.equal(f.restores.length, 1); assert.equal(f.storage.get('wirelessDebugRestoring'), true);
+  assert.equal(f.restores.length, 1); assert.equal(f.phase(), 'restoring');
   assert.equal(f.restores[0].allowed(), true);
   f.restores[0].resolve(true); await tick();
-  assert.equal(f.storage.get('wirelessDebugRestoring'), false);
+  assert.equal(f.phase(), 'connected');
   assert.deepEqual(f.resumed, ['waiting_device']); assert.equal(f.storage.get('wirelessLinkRevision'), 1);
   f.lifecycle.onForeground();await tick(); f.restores[1].resolve(false); await tick();
   assert.equal(f.resumed.length, 1); assert.equal(f.storage.get('wirelessLinkRevision'), 1);
@@ -196,6 +203,7 @@ test('main and installation windows share one host, including a background updat
   });
   const idle = { onForeground() {}, onBackground() {}, defer() {}, cancel() {} };
   const module = loadEts('jobs/WirelessDebugLifecycle', {
+    './LinkFeedback': loadEts('jobs/LinkFeedback', {}, { AppStorage: { setOrCreate() {} } }),
     './HdcDeviceBridge': { HdcDeviceBridge: Bridge },
     './ForegroundIdle': { ForegroundIdle: idle },
     './InstallTaskState': { InstallTaskState: { subscribe: () => 1, unsubscribe() {}, snapshot: () => [] } },
@@ -232,4 +240,43 @@ test('main and installation windows share one host, including a background updat
   ack.resolve(); await job; await tick();
   assert.deepEqual(ops, [2, 25, 29, 2, 4, 29]);
   assert.equal(Bridge.needsShutdown(), false);
+});
+
+test('home stays quiet before the deferred probe and discards errors from an older foreground', async () => {
+  const f = fixture(); f.defer = true; f.linked = false;
+  f.lifecycle.onForeground();
+  assert.equal(f.phase(), 'waiting');
+  assert.equal(f.restores.length, 0);
+  f.deferred(); await tick();
+  assert.equal(f.phase(), 'restoring');
+  const stale = f.feedback.LinkFeedback.current;
+  stale.startSetup();
+  f.lifecycle.onBackground(); f.lifecycle.onForeground();
+  f.restores[0].resolve('failed'); stale.finishSetup('authorization'); await tick();
+  assert.equal(f.phase(), 'waiting');
+  f.deferred(); await tick(); f.restores[1].resolve('authorization'); await tick();
+  assert.equal(f.phase(), 'authorization');
+  f.lifecycle.onBackground(); await tick();
+  assert.equal(f.phase(), 'idle');
+  f.lifecycle.onForeground(); f.deferred(); await tick(); f.restores[2].resolve(true); await tick();
+  assert.equal(f.phase(), 'connected');
+  assert.deepEqual(f.resumed, ['waiting_device']);
+});
+
+test('editing, busy work and obsolete network probes cannot exhaust the failure budget', async () => {
+  const f = fixture(); f.linked = false;
+  f.storage.set('deviceAddressEditing', true); f.lifecycle.onForeground(); await tick();
+  f.storage.clear(); f.running = ['install']; f.lifecycle.onForeground(); await tick();
+  assert.equal(f.phase(), 'idle');
+  assert.equal(f.restores.length, 0);
+  f.running = [];
+  for (let i = 0; i < 4; i++) {
+    f.lifecycle.onForeground(); await tick(); f.restores[i].resolve('idle'); await tick();
+    assert.equal(f.phase(), 'idle');
+  }
+  f.lifecycle.onForeground(); await tick(); f.network.signature = 'wifi-2';
+  f.restores[4].resolve('failed'); await tick();
+  assert.equal(f.phase(), 'idle');
+  f.lifecycle.onForeground(); await tick(); f.restores[5].resolve(false); await tick();
+  assert.equal(f.phase(), 'failed');
 });

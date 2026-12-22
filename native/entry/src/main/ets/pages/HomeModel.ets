@@ -1,3 +1,4 @@
+import type { LinkPhase } from '../jobs/LinkFeedback';
 import type { InstallationRecord } from '../installer/InstallationHistory';
 import type { Source } from '../updates/Policy';
 
@@ -73,12 +74,12 @@ export class HomeModel {
     return row.status || (row.paused ? '已暂停' : '尚未检查');
   }
 
-  static issue(signedIn: boolean, reauth: boolean, identity: string, connected: boolean,
-    restoring: boolean, self: string, records: InstallationRecord[]): string {
+  static issue(signedIn: boolean, reauth: boolean, identity: string, link: LinkPhase,
+    self: string, records: InstallationRecord[]): string {
     if (reauth || !signedIn) return '账号';
     if (/^(等待登录|尚未准备|正在核对)/.test(identity)) return '';
     if (!/^(证书有效至|签名身份已就绪)/.test(identity)) return '签名身份';
-    if (!connected) return restoring || self === '正在恢复本机连接' ? '' : '无线调试';
+    if (link === 'authorization' || link === 'failed') return '无线调试';
     if (records.some((r: InstallationRecord) => HomeModel.problem(r))) return '应用详情';
     return /^(等待|正在|自身续签已就绪|自动续签已关闭|已移除|自身原包已核对)/.test(self) ? '' : '自身续签';
   }

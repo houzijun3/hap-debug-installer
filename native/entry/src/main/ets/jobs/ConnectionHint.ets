@@ -5,6 +5,10 @@ export class ConnectionHint {
     return /connection refused|econnrefused|os error (?:61|111)\b/i.test(detail);
   }
 
+  static authorization(detail: string): boolean {
+    return /authentication (rejected|timeout|failed|required)|permission denied|not authorized|untrusted|unauthorized|E000003/i.test(detail);
+  }
+
   static desktop(detail: string): string {
     if (/unsupported|not supported|not implemented/i.test(detail)) return '本机调试暂不可用';
     if (/auth|untrusted|permission denied|E000003/i.test(detail)) return '等待系统授权';
@@ -19,7 +23,7 @@ export class ConnectionHint {
     if (/address.*in use|eaddrinuse|occupied|another (?:host|client)|port.*busy/i.test(detail)) {
       return I18n.t('调试连接已被占用。请断开电脑或其他侧载工具的调试连接，再重新连接。');
     }
-    if (/authentication rejected|permission denied|not authorized|untrusted|device unauthorized|E000003/i.test(detail)) {
+    if (ConnectionHint.authorization(detail) && !/authentication timeout/i.test(detail)) {
       return I18n.t('设备尚未授权本机调试。请在系统弹窗中允许连接；若没有弹窗，可关闭再开启无线调试。');
     }
     if (/authentication timeout/i.test(detail)) {

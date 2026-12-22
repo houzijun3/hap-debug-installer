@@ -10,7 +10,12 @@ function fixture(enabled = true) {
   let timerId = 0;
   const network={available:true,signature:'wifi-1',subscribe:fn=>{f.network=(changed=true)=>{if(changed)network.signature+='x';fn();};return 1;},start:async()=>true};
   const exports = {};
+  const AppStorage = { get: key => f.storage.get(key), setOrCreate: (key, value) => f.storage.set(key, value) };
+  f.feedback = require('./load_ets.cjs').loadEts('jobs/LinkFeedback', {}, { AppStorage });
+  f.feedback.LinkFeedback.foreground();
+  f.phase = () => f.storage.get('wirelessDebugPhase');
   class Bridge {
+    failurePhase() { return f.failure || 'failed'; }
     static busy() { return f.busy; }
     static connectedPort() { return f.linked ? f.active : 0; }
     static deviceLinked() { return f.linked; }
@@ -34,8 +39,10 @@ function fixture(enabled = true) {
   }).outputText, { exports,
     setTimeout: callback => { const id = ++timerId; f.timers.set(id, callback); return id; },
     clearTimeout: id => f.timers.delete(id),
-    AppStorage: { get: key => f.storage.get(key), setOrCreate: (key, value) => f.storage.set(key, value) },
+    AppStorage,
     require: name => ({
+      '../data/I18n': { I18n: { t: value => value } },
+      './LinkFeedback': f.feedback,
       './DeviceNetwork': {DeviceNetwork:network},
       './HdcDeviceBridge': { HdcDeviceBridge: Bridge },
       './ForegroundIdle': { ForegroundIdle: { defer: (key, callback) => f.deferred.set(key, callback),
@@ -64,10 +71,12 @@ function manualConnection(f, failure) {
       f.linked = true; f.active = port;
       return true;
     }
+    failurePhase() { return 'failed'; }
     connectionFailureMessage() { return 'closed'; }
     async udid() { if (failure === 'identity') throw Error('identity'); }
   }
   const { InstallerSetup } = loadEts('installer/InstallerSetup', {
+    '../jobs/LinkFeedback': f.feedback,
     '../jobs/HdcDeviceBridge': { HdcDeviceBridge: Bridge },
     '../jobs/FixedDebugPort': { FixedDebugPort: f.controller }
   });
@@ -101,10 +110,14 @@ test('a background transition cancels scheduled maintenance and foreground retri
 });
 test('offline recovery is bounded, coalesces commands and restarts only on an external event', async () => {
   const f = fixture(); f.linked = false; f.controller.configure({}); await tick(); await f.run();
-  await f.retry(); await f.retry(); await f.retry();
+  assert.equal(f.phase(), 'restoring');
+  await f.retry(); assert.equal(f.phase(), 'restoring');
+  await f.retry(); await f.retry();
+  assert.equal(f.phase(), 'failed');
   assert.equal(f.probes, 3); assert.equal(f.controller.phase, 'waiting');
   f.controller.idle(); await f.run(); assert.equal(f.probes, 3);
   f.linked = true; f.active = 45678; f.network(); await f.run();
+  assert.equal(f.phase(), 'connected');
   assert.equal(f.controller.phase, 'ready'); assert.equal(f.applied.length, 0);
 });
 test('manual reconnect after exhausted retries restores the desired port without another foreground event', async () => {
@@ -177,4 +190,13 @@ test('automatic port recovery also has an elapsed-time budget, renewed by explic
  const f=fixture();f.linked=false;f.controller.configure({});await tick();await f.run();f.controller.budgetUntil=Date.now()-1;
  await f.retry();f.controller.onForeground();await f.run();assert.equal(f.probes,1);
  f.controller.wake();await f.run();assert.equal(f.probes,2);
+});
+
+test('fixed-port recovery prompts for authorization only after retries, then clears on manual success', async () => {
+  const f = fixture(); f.linked = false; f.failure = 'authorization';
+  f.controller.configure({}); await tick(); await f.run();
+  await f.retry(); assert.equal(f.phase(), 'restoring');
+  await f.retry(); assert.equal(f.phase(), 'authorization');
+  await manualConnection(f, ''); await f.run();
+  assert.equal(f.phase(), 'connected');
 });

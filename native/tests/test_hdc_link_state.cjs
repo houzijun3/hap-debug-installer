@@ -1,4 +1,4 @@
-const { publicConsentModule } = require('./load_ets.cjs');
+const { publicConsentModule, loadEts } = require('./load_ets.cjs');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -38,7 +38,7 @@ function fixture(responses, savedPort = 0, fixed = undefined) {
     '@kit.ArkData': { preferences: { getPreferences: async () => preference } },
     '@kit.CoreFileKit': { fileIo: {} },
     './InstalledAppRegistry': registryExports,
-    './ConnectionHint': { ConnectionHint: { closed: detail => /connection refused/i.test(detail) } }
+    './ConnectionHint': loadEts('jobs/ConnectionHint')
   })[name] || publicConsentModule(name) });
   return { bridge: new exports.HdcDeviceBridge({ filesDir: '/data/app/files' }),
     Bridge: exports.HdcDeviceBridge,native,calls, get savedPort() { return savedPort; }, get fixed() { return JSON.parse(fixedText); } };
@@ -226,7 +226,7 @@ test('concurrent silent and install link checks share a single verified probe', 
 
 test('silent restoration without a saved port probes only this phone and discovers its daemon', async () => {
   const f = fixture([], 0);
-  assert.equal(await f.bridge.restoreSavedLink(() => true), false);
+  assert.equal(await f.bridge.restoreSavedLink(() => true), 'failed');
   assert.deepEqual(f.calls.map(row => row[0]), [2, 18]);
 });
 
@@ -249,7 +249,7 @@ test('a busy native disconnect preserves local and remote session bookkeeping un
 test('a cancelled automatic restore never starts late saved-port connection or discovery work',async()=>{
  let resolve,allowed=true;const gate=new Promise(done=>resolve=done),f=fixture([gate],54321,{enabled:true,port:54321});
  const work=f.bridge.restoreSavedLink(()=>allowed);await new Promise(done=>setImmediate(done));allowed=false;resolve('[Fail] offline');
- assert.equal(await work,false);assert.deepEqual(f.calls.map(row=>row[0]),[2]);
+ assert.equal(await work,'idle');assert.deepEqual(f.calls.map(row=>row[0]),[2]);
 });
 
 test('revoked consent blocks discovery starts but still allows native cancellation',async()=>{
@@ -293,4 +293,31 @@ test('nested host workflows prevent an idle shutdown and notify on exception', a
   assert.equal(f.calls.length, 0);
   assert.equal(await f.Bridge.shutdownHost('/files', () => true), true);
   assert.equal(f.Bridge.needsShutdown(), false);
+});
+
+test('busy link checks skip discovery without reporting a connection failure', async () => {
+  const f = fixture([], 5555);
+  f.Bridge.scans = 1;
+  assert.equal(await f.bridge.restoreSavedLink(() => true), 'idle');
+  assert.deepEqual(f.calls, []);
+});
+
+test('silent restore separates authorization from offline and clears it on recovery', async () => {
+  for (const detail of ['device unauthorized', 'authentication timeout', 'authentication rejected']) {
+    const f = fixture(['[Fail] offline', '[Fail] ' + detail, '[Fail] offline', ''], 5555);
+    assert.equal(await f.bridge.restoreSavedLink(() => true), 'authorization');
+    f.native.hdcCommand = async (_, op) => op === 2 ? UDID : 'ok';
+    assert.equal(await f.bridge.connect(6666), true);
+    assert.equal(await f.bridge.restoreSavedLink(() => true), 'connected');
+  }
+});
+
+test('two callers sharing the same device check both receive the authorization outcome', async () => {
+  const f = fixture(['[Fail] device unauthorized', '']);
+  const second = new f.Bridge({ filesDir: '/data/app/files' });
+  assert.deepEqual(await Promise.all([f.bridge.connected(), second.connected()]), [false, false]);
+  assert.deepEqual(f.calls.map(row => row[0]), [2, 18]);
+  assert.equal(f.bridge.failurePhase(), 'authorization');
+  assert.equal(second.failurePhase(), 'authorization');
+  assert.equal(await second.restoreSavedLink(() => true), 'failed');
 });

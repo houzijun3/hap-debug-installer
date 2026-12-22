@@ -12,7 +12,7 @@ function fixture(enabled = true) {
   const exports = {};
   const AppStorage = { get: key => f.storage.get(key), setOrCreate: (key, value) => f.storage.set(key, value) };
   f.feedback = require('./load_ets.cjs').loadEts('jobs/LinkFeedback', {}, { AppStorage });
-  f.feedback.LinkFeedback.foreground();
+  f.feedback.LinkFeedback.foreground(() => f.linked);
   f.phase = () => f.storage.get('wirelessDebugPhase');
   class Bridge {
     failurePhase() { return f.failure || 'failed'; }

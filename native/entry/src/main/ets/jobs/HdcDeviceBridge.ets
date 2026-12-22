@@ -27,6 +27,17 @@ interface ProbeResult {
 export class HdcDeviceBridge implements NativeDeviceBridge {
   /** 仅供界面显示最近的链路状态；不能作为安装前的在线证明。 */
   private static linked: boolean = false;
+  private static linkHandler?: () => void;
+
+  static setLinkHandler(handler: (() => void) | undefined): void {
+    HdcDeviceBridge.linkHandler = handler;
+  }
+
+  private static updateLinked(linked: boolean): void {
+    if (linked === HdcDeviceBridge.linked) return;
+    HdcDeviceBridge.linked = linked;
+    HdcDeviceBridge.linkHandler?.();
+  }
 
   private static queue: Promise<void> = Promise.resolve();
   private static peerQueues: Map<string, Promise<void>> = new Map();
@@ -82,12 +93,12 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
         target: DeviceInstallTarget.endpoint(this.target), udid: this.target.udid, operation: operation, parameter: parameter
       })) : await hdcCommand(this.context.filesDir, operation, parameter);
       // HDC 返回 [Fail] 时 Promise 仍会 resolve；执行过命令不等于链路可用。
-      if (output.includes('[Fail]') && this.isLocalDevice) HdcDeviceBridge.linked = false;
+      if (output.includes('[Fail]') && this.isLocalDevice) HdcDeviceBridge.updateLinked(false);
       if(this.target&&!output.includes('[Fail]')&&(operation===1||operation===2||operation===22))HdcDeviceBridge.sessions.add(this.target.key);
       if(this.isLocalDevice&&operation===23)HdcDeviceBridge.sessions.delete('local');
       return output;
     } catch (error) {
-      if (this.isLocalDevice) { HdcDeviceBridge.linked = false; HdcDeviceBridge.activePort = 0; }
+      if (this.isLocalDevice) { HdcDeviceBridge.updateLinked(false); HdcDeviceBridge.activePort = 0; }
       if (!PrivacyConsent.isBusinessAllowed()) PrivacyConsent.assertBusinessAllowed();
       throw new Error(String(error));
     } finally {
@@ -115,7 +126,7 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
     try {
       const dropped=hdcDisconnect();
       if(dropped<0){HdcDeviceBridge.releasePending=true;return false;}
-      HdcDeviceBridge.linked=false;HdcDeviceBridge.activePort=0;
+      HdcDeviceBridge.updateLinked(false);HdcDeviceBridge.activePort=0;
       HdcDeviceBridge.sessions.clear();HdcDeviceBridge.releasePending=false;
       return dropped>0;
     }catch(_){HdcDeviceBridge.releasePending=true;return false;}
@@ -186,7 +197,7 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
       await previous;
       if (HdcDeviceBridge.busy() || HdcDeviceBridge.hasHostWork() || !allowed()) return false;
       await hdcCommand(filesDir, 29, '');
-      HdcDeviceBridge.linked = false;
+      HdcDeviceBridge.updateLinked(false);
       HdcDeviceBridge.activePort = 0;
       HdcDeviceBridge.sessions.clear();
       HdcDeviceBridge.hostStarted = false;
@@ -339,7 +350,7 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
     if (output.includes('[Fail]') && ConnectionHint.authorization(output)) this.connectFailure = output;
     const match = /\b[0-9a-fA-F]{40,128}\b/.exec(output);
     const udid = !output.includes('[Fail]') && match ? match[0] : '';
-    HdcDeviceBridge.linked = udid.length > 0;
+    HdcDeviceBridge.updateLinked(udid.length > 0);
     if(udid)HdcDeviceBridge.sessions.add('local');
     this.verifiedUdid = udid;
     return udid;
@@ -425,7 +436,7 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
       }
     } catch (_) {
     }
-    HdcDeviceBridge.linked = false;
+    HdcDeviceBridge.updateLinked(false);
     return '';
   }
 
@@ -461,7 +472,7 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
     this.connectFailure = '';
     // 端口改变时旧会话仍留在内置 HDC 服务端，先释放才能切换目标。
     await this.command(23);
-    HdcDeviceBridge.linked=false;
+    HdcDeviceBridge.updateLinked(false);
     const hosts = retryTrust ? ['127.0.0.1', 'localhost'] : ['127.0.0.1'];
     for (const host of hosts) {
       for (let attempt = 0; attempt < (retryTrust && host === '127.0.0.1' ? 2 : 1); attempt++) {
@@ -489,7 +500,7 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
         }
       }
     }
-    HdcDeviceBridge.linked = false;
+    HdcDeviceBridge.updateLinked(false);
     return false;
   }
 

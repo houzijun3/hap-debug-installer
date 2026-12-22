@@ -98,7 +98,7 @@ export class InstallerSetup {
       throw new Error('请输入本机调试端口（1024–65535）');
     }
     const feedback = LinkFeedback.current;
-    feedback?.startSetup();
+    const attempt = feedback?.startSetup() ?? 0;
     let result: LinkPhase = 'idle';
     try {
       if (!(port ? await bridge.connect(Number(port)) : await bridge.connected())) {
@@ -110,7 +110,7 @@ export class InstallerSetup {
       if (feedback) result = bridge.failurePhase();
       throw error as Error;
     } finally {
-      feedback?.finishSetup(result);
+      feedback?.finishSetup(attempt, result);
     }
     if (port && (FixedDebugPort.enabled || FixedDebugPort.resetPending)) FixedDebugPort.wake();
   }

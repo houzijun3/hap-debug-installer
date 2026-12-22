@@ -71,13 +71,17 @@ function setupFixture() {
   const f = { state, account: { userId: 'user', teamId: 'team' }, rows: [], own: 0, checks: 0, logins: 0 };
   const AppStorage = { get: k => state.get(k), setOrCreate: (k, v) => state.set(k, v) };
   const feedback = loadEts('jobs/LinkFeedback', {}, { AppStorage });
-  feedback.LinkFeedback.foreground();
+  feedback.LinkFeedback.foreground(() => !!f.linked);
   f.link = feedback.LinkFeedback.current;
   f.phase = () => state.get('wirelessDebugPhase');
   class Bridge {
     failurePhase() { return f.failure || 'failed'; }
     static async withHostWork(work) { return work(); }
-    async connected() { return !f.offline; }
+    async connected() {
+      if (f.probe) return f.probe;
+      f.linked = !f.offline;
+      return f.linked;
+    }
     async udid() { return 'test'; }
     connectionFailureMessage() { return '离线'; }
   }
@@ -243,4 +247,20 @@ test('overlapping preparation hides transient failures until both paths settle',
   assert.equal(f.phase(), 'restoring');
   await connect;
   assert.equal(f.phase(), 'connected');
+});
+
+test('a late setup failure cannot replace a newer manual connection or its release', async () => {
+  const f = setupFixture();
+  f.link.restore('idle');
+  let finish;
+  f.probe = new Promise(resolve => { finish = resolve; });
+  const old = assert.rejects(f.setup.connect({}), /离线/);
+  f.probe = undefined;
+  await f.setup.connect({});
+  assert.equal(f.phase(), 'connected');
+  f.linked = false;
+  f.link.linkChanged();
+  finish(false);
+  await old;
+  assert.equal(f.phase(), 'idle');
 });

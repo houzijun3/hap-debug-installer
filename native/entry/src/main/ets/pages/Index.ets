@@ -152,7 +152,7 @@ struct Index {
   @State private addTarget: string = '';
   @State private loadedRevision: number = 0;
   @State private addError: string = '';
-  @StorageProp('wirelessDebugPhase') private linkPhase: LinkPhase = 'idle';
+  @StorageProp('wirelessDebugPhase') @Watch('onLinkPhaseChanged') private linkPhase: LinkPhase = 'idle';
   private scrolls: Scroller[] = [new Scroller(), new Scroller(), new Scroller(), new Scroller()];
   private detailScroll: Scroller = new Scroller();
   private subScroll: Scroller = new Scroller();
@@ -233,7 +233,7 @@ struct Index {
   private issue(): string {
     if (!this.accountLoaded) return '';
     return HomeModel.issue(!!this.accountLabel, this.reauth, this.identityStatus,
-      this.displayedPhase(), this.selfStatus, this.records);
+      this.linkPhase, this.selfStatus, this.records);
   }
   private issueText(): string {
     switch (this.issue()) {
@@ -262,7 +262,7 @@ struct Index {
   @State private accountLabel: string = '';
   @State private avatar: string = '';
   @State private port: string = '';
-  @State private linked: boolean = false;
+  private linkedAtLastResume: boolean = false;
   @State private busy: boolean = false;
   @State private mode: number = 0;
   @State private viewportWidth: number = 360;
@@ -429,14 +429,17 @@ struct Index {
       }
     } catch (_) { if (this.accountRead === revision) this.toast('暂时无法读取账号'); }
   }
-  private connectionChanged(): void {
-    const restored = !this.linked && HdcDeviceBridge.deviceLinked();
-    const linked = HdcDeviceBridge.deviceLinked();
-    if (this.linked !== linked && this.visible && !this.quiet) {
+  private onLinkPhaseChanged(): void {
+    if (this.visible && !this.quiet && this.linkPhase === 'connected') {
       this.pulse = 0;
       this.getUIContext().animateTo(Motion.ease(420, false), () => { this.pulse = 1; });
     }
-    this.linked = linked;
+  }
+  private connectionChanged(): void {
+    // Task resumption stays on the verified revision, independent of UI notifications.
+    const linked = HdcDeviceBridge.deviceLinked();
+    const restored = !this.linkedAtLastResume && linked;
+    this.linkedAtLastResume = linked;
     if (restored && this.visible && !this.busy) InstallerSetup.resume(this.context(), true);
   }
   private reload(): void {
@@ -820,13 +823,13 @@ struct Index {
     const root = this.stack[0];
     return title === (root === '无线调试' ? this.debugTitle() : root);
   }
-  @Builder private menu(title: string, value: string, action: () => void, icon?: Resource) {
+  @Builder private menu(title: string, value: string | (() => string), action: () => void, icon?: Resource) {
     Row({ space: 10 }) {
       if (icon) { SymbolGlyph(icon).fontSize(21).fontColor([this.palette().accent]).width(24) }
       Text(title).fontSize(16).fontColor(this.palette().text).layoutWeight(1)
       if (value) {
         if (title === this.debugTitle() && !this.rail()) { this.connectionDot() }
-        Text(value).fontSize(14).fontColor(this.palette().textSecondary)
+        Text(typeof value === 'string' ? value : value()).fontSize(14).fontColor(this.palette().textSecondary)
           .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis }).constraintSize({ maxWidth: '46%' })
       }
       this.arrow()
@@ -835,10 +838,10 @@ struct Index {
       .animation(Motion.ease(Motion.color, this.quiet))
       .clickEffect(Motion.press(this.quiet)).focusable(true).hoverEffect(HoverEffect.Highlight).onClick(action)
   }
-  @Builder private info(title: string, value: string) {
+  @Builder private info(title: string, value: string | (() => string)) {
     Row({ space: 14 }) {
       Text(title).fontSize(15).fontColor(this.palette().textBody).constraintSize({ maxWidth: '42%' })
-      Text(value).fontSize(15).textAlign(TextAlign.End).fontColor(this.palette().text).layoutWeight(1)
+      Text(typeof value === 'string' ? value : value()).fontSize(15).textAlign(TextAlign.End).fontColor(this.palette().text).layoutWeight(1)
         .wordBreak(WordBreak.BREAK_ALL).copyOption(CopyOptions.LocalDevice)
     }.width('100%').padding(16)
   }
@@ -854,8 +857,8 @@ struct Index {
       .fontColor(danger ? this.palette().danger : this.palette().accent)
       .backgroundColor(this.palette().surface).borderRadius(18).enabled(!this.blocked()).clickEffect(Motion.press(this.quiet)).onClick(action)
   }
-  @Builder private primary(label: string, action: () => void) {
-    Button(label).fontSize(16).fontWeight(FontWeight.Medium).width('100%').height(48)
+  @Builder private primary(label: string | (() => string), action: () => void) {
+    Button(typeof label === 'string' ? label : label()).fontSize(16).fontWeight(FontWeight.Medium).width('100%').height(48)
       .backgroundColor(this.palette().accent).fontColor(this.palette().onAccent).enabled(!this.blocked()).clickEffect(Motion.press(this.quiet)).onClick(action)
   }
   @Builder private empty(label: string, icon: Resource) {
@@ -1155,15 +1158,8 @@ struct Index {
     }.group().padding(18).backgroundColor(this.activeSetting('账号') ? this.palette().accentSoft : this.palette().surface)
       .clickEffect(Motion.press(this.quiet)).focusable(this.page() !== '账号').hoverEffect(HoverEffect.Highlight).onClick(() => { if (this.page() !== '账号') this.open('账号'); })
   }
-  private displayedPhase(): LinkPhase {
-    if (this.connecting) return 'restoring';
-    const phase = this.linkPhase;
-    // The revision watcher owns task resumption; display changes never consume that event.
-    if ((this.linked || phase === 'connected') && HdcDeviceBridge.deviceLinked()) return 'connected';
-    return phase === 'connected' ? 'idle' : phase;
-  }
   private connectionLabel(): string {
-    const phase = this.displayedPhase();
+    const phase = this.linkPhase;
     if (phase === 'connected') return '已连接';
     if (phase === 'authorization') return '等待系统授权';
     return phase === 'waiting' || phase === 'restoring' ? '正在连接本机' : '未连接';
@@ -1172,7 +1168,7 @@ struct Index {
     this.accountHeader()
     this.section('设备与签名')
     Column() {
-      this.menu(this.debugTitle(), this.connectionLabel(), () => this.open('无线调试'), $r('sys.symbol.wifi'))
+      this.menu(this.debugTitle(), () => this.connectionLabel(), () => this.open('无线调试'), $r('sys.symbol.wifi'))
       this.line()
       this.menu('签名身份', this.identityStatus.startsWith('证书有效至') ? '已就绪' : this.identityStatus,
         () => this.open('签名身份'), $r('sys.symbol.lock_fill'))
@@ -1282,7 +1278,7 @@ struct Index {
       if (this.accountLabel) { this.command('退出登录', () => this.logout(), true) }
     } else if (this.page() === '无线调试') {
       Column() {
-        this.info('本机', this.connectionLabel())
+        this.info('本机', () => this.connectionLabel())
         if (!this.manualPort && this.port) { this.line()
           this.info('已保存端口', this.port) }
       }.group()
@@ -1294,7 +1290,7 @@ struct Index {
           .onFocus(() => { AppStorage.setOrCreate<boolean>('deviceAddressEditing', true); })
           .onBlur(() => { AppStorage.setOrCreate<boolean>('deviceAddressEditing', false); })
       }
-      this.primary(this.connecting ? '正在连接本机' : this.displayedPhase() === 'connected' || this.manualPort ? '重新连接' : '连接本机', () => this.connect())
+      this.primary(() => this.connecting ? '正在连接本机' : this.linkPhase === 'connected' || this.manualPort ? '重新连接' : '连接本机', () => this.connect())
       if (this.manualPort) {
         this.command('自动查找端口', () => { this.manualPort = false; this.connect(); })
       }
@@ -1528,9 +1524,9 @@ struct Index {
   private clearance(): number { return this.rail() ? 24 : StoreLayout.navigationHeight + this.dockBottom() + 24; }
   private startX(): number { return this.desktop ? this.leftInset + this.layout.listX : this.leftInset + Math.max(0, (this.usableWidth() - (this.pane() ? 1190 : 680)) / 2); }
   private connectionColor(): string {
-    const phase = this.displayedPhase();
+    const phase = this.linkPhase;
     if (phase === 'connected') return this.palette().success;
-    return phase === 'failed' || phase === 'authorization' ? this.palette().star : this.palette().textTertiary;
+    return phase === 'waiting' || phase === 'restoring' ? this.palette().textTertiary : this.palette().star;
   }
   @Builder private connectionDot() {
     Stack() {

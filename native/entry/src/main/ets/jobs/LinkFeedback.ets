@@ -6,11 +6,18 @@ export class LinkFeedback {
   static current?: LinkFeedback;
   private automatic: LinkPhase = 'waiting';
   private setup: LinkPhase = 'idle';
-  private pending: number = 0;
+  private preparing: boolean = false;
+  private attempt: number = 0;
+  private readonly linked: () => boolean;
 
-  static foreground(): void {
-    if (!LinkFeedback.current) LinkFeedback.current = new LinkFeedback();
+  private constructor(linked: () => boolean) {
+    this.linked = linked;
+  }
+
+  static foreground(linked: () => boolean): LinkFeedback {
+    if (!LinkFeedback.current) LinkFeedback.current = new LinkFeedback(linked);
     LinkFeedback.current.restore('waiting');
+    return LinkFeedback.current;
   }
 
   static background(): void {
@@ -28,15 +35,25 @@ export class LinkFeedback {
     this.publish();
   }
 
-  startSetup(): void {
-    this.pending++;
+  // Probes by installation and renewal can change the link without a restore event.
+  linkChanged(): void {
     if (this.automatic !== 'waiting' && this.automatic !== 'restoring') this.automatic = 'idle';
     this.setup = 'idle';
     this.publish();
   }
 
-  finishSetup(result: LinkPhase): void {
-    this.pending--;
+  startSetup(): number {
+    this.attempt++;
+    this.preparing = true;
+    if (this.automatic !== 'waiting' && this.automatic !== 'restoring') this.automatic = 'idle';
+    this.setup = 'idle';
+    this.publish();
+    return this.attempt;
+  }
+
+  finishSetup(attempt: number, result: LinkPhase): void {
+    if (attempt !== this.attempt) return;
+    this.preparing = false;
     this.setup = result;
     if (this.automatic === 'connected') this.automatic = 'idle';
     this.publish();
@@ -44,10 +61,13 @@ export class LinkFeedback {
 
   private publish(): void {
     if (this !== LinkFeedback.current) return;
+    const linked = this.linked();
     let phase = this.automatic;
-    if (this.pending > 0) phase = 'restoring';
-    else if (this.setup === 'connected') phase = 'connected';
+    if (this.preparing) phase = 'restoring';
+    else if (linked) phase = 'connected';
     else if (phase === 'idle' || (phase === 'failed' && this.setup === 'authorization')) phase = this.setup;
+    // Completion can arrive after another operation has already released the link.
+    if (phase === 'connected' && !linked) phase = 'idle';
     AppStorage.setOrCreate<string>('wirelessDebugPhase', phase);
   }
 }

@@ -22,6 +22,7 @@ function fixture(configure = true) {
     static cancelDiscovery(){}
     static hasSessions(){return f.linked||f.remote;}
     static releasePending=false;
+    static setLinkHandler(callback) { f.linkChanged = callback; }
     static setIdleHandler(callback) { f.idle = callback; }
     static hasHostWork() { return !!f.work; }
     static needsShutdown() { return f.host || f.linked || f.remote || Bridge.releasePending; }
@@ -86,7 +87,7 @@ test('a scan/native operation keeps the link until its idle signal', async () =>
   f.busy = false; f.idle(); await tick(); assert.equal(f.releases, 1);
 });
 test('foreground reconnect coalesces events and wakes device-paused tasks only on success', async () => {
-  const f = fixture(); f.lifecycle.onForeground(); f.lifecycle.onForeground();await tick();
+  const f = fixture(); f.linked = false; f.lifecycle.onForeground(); f.lifecycle.onForeground();await tick();
   assert.equal(f.restores.length, 1); assert.equal(f.phase(), 'restoring');
   assert.equal(f.restores[0].allowed(), true);
   f.restores[0].resolve(true); await tick();
@@ -250,9 +251,9 @@ test('home stays quiet before the deferred probe and discards errors from an old
   f.deferred(); await tick();
   assert.equal(f.phase(), 'restoring');
   const stale = f.feedback.LinkFeedback.current;
-  stale.startSetup();
+  const attempt = stale.startSetup();
   f.lifecycle.onBackground(); f.lifecycle.onForeground();
-  f.restores[0].resolve('failed'); stale.finishSetup('authorization'); await tick();
+  f.restores[0].resolve('failed'); stale.finishSetup(attempt, 'authorization'); await tick();
   assert.equal(f.phase(), 'waiting');
   f.deferred(); await tick(); f.restores[1].resolve('authorization'); await tick();
   assert.equal(f.phase(), 'authorization');
@@ -279,4 +280,21 @@ test('editing, busy work and obsolete network probes cannot exhaust the failure 
   assert.equal(f.phase(), 'idle');
   f.lifecycle.onForeground(); await tick(); f.restores[5].resolve(false); await tick();
   assert.equal(f.phase(), 'failed');
+});
+
+test('a busy restore still shows the live connection and old foreground observers detach', async () => {
+  const f = fixture(); f.running = ['install']; f.lifecycle.onForeground(); await tick();
+  assert.equal(f.phase(), 'connected');
+  const stale = f.linkChanged;
+  f.linked = false; f.linkChanged();
+  assert.equal(f.phase(), 'idle');
+  f.lifecycle.onBackground(); await tick();
+  assert.equal(f.linkChanged, undefined);
+  f.lifecycle.onForeground(); await tick();
+  f.linked = true; stale();
+  assert.equal(f.phase(), 'idle');
+  f.linkChanged(); assert.equal(f.phase(), 'connected');
+  assert.equal(f.restores.length, 0);
+  assert.equal(f.resumed.length, 0);
+  assert.equal(f.storage.get('wirelessLinkRevision'), undefined);
 });

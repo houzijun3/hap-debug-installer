@@ -80,6 +80,7 @@ export class WirelessDebugLifecycle {
   }
 
   static onBackground(): void {
+    HdcDeviceBridge.setLinkHandler(undefined);
     LinkFeedback.background();
     FixedDebugPort.onBackground();
     if(WirelessDebugLifecycle.context&&!WirelessDebugLifecycle.hasWork())HdcDeviceBridge.cancelDiscovery(WirelessDebugLifecycle.context);
@@ -91,7 +92,10 @@ export class WirelessDebugLifecycle {
   }
 
   static onForeground(): void {
-    if (!WirelessDebugLifecycle.foreground || !WirelessDebugLifecycle.restoring) LinkFeedback.foreground();
+    if (!WirelessDebugLifecycle.foreground || !WirelessDebugLifecycle.restoring) {
+      const feedback = LinkFeedback.foreground(() => HdcDeviceBridge.deviceLinked());
+      HdcDeviceBridge.setLinkHandler(() => feedback.linkChanged());
+    }
     if (WirelessDebugLifecycle.checking) {
       WirelessDebugLifecycle.foreground = true;
       const epoch = ++WirelessDebugLifecycle.epoch;

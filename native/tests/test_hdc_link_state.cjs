@@ -321,3 +321,34 @@ test('two callers sharing the same device check both receive the authorization o
   assert.equal(second.failurePhase(), 'authorization');
   assert.equal(await second.restoreSavedLink(() => true), 'failed');
 });
+
+test('live probes, release and shutdown update foreground display without extra checks or task resumes', async () => {
+  const f = fixture([UDID, UDID, '[Fail] disconnected', '', UDID, UDID, '[Info] stopped']);
+  const phases = [];
+  const { LinkFeedback } = loadEts('jobs/LinkFeedback', {}, {
+    AppStorage: { setOrCreate(key, phase) {
+      assert.equal(key, 'wirelessDebugPhase');
+      phases.push(phase);
+    } }
+  });
+  const display = LinkFeedback.foreground(() => f.Bridge.deviceLinked());
+  f.Bridge.setLinkHandler(() => display.linkChanged());
+  display.restore('authorization');
+  assert.equal(phases.at(-1), 'authorization');
+  await f.bridge.connected();
+  await f.bridge.connected();
+  assert.deepEqual(phases, ['waiting', 'authorization', 'connected']);
+  await f.bridge.connected();
+  assert.equal(phases.at(-1), 'idle');
+  await f.bridge.connected();
+  assert.equal(phases.at(-1), 'connected');
+  f.Bridge.releaseDevice();
+  assert.equal(phases.at(-1), 'idle');
+  await f.bridge.connected();
+  assert.equal(phases.at(-1), 'connected');
+  await f.Bridge.shutdownHost('/data/app/files', () => true);
+  assert.equal(phases.at(-1), 'idle');
+  display.restore('connected');
+  assert.equal(phases.at(-1), 'idle');
+  assert.deepEqual(f.calls.map(row => row[0]), [2, 2, 2, 18, 2, 'disconnect', 2, 29]);
+});

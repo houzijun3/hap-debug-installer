@@ -11,6 +11,7 @@ function fixture(){
   '@kit.CoreFileKit':{fileIo:{accessSync:p=>f.files.has(p),readTextSync:p=>{if(!f.files.has(p))throw Error('missing');return f.files.get(p)},unlinkSync:p=>f.files.delete(p),renameSync:(a,b)=>{f.files.set(b,f.files.get(a));f.files.delete(a);}}},
   '@kit.ArkTS':{util:{TextEncoder:class{encodeInto(s){return Buffer.from(s)}}}},
   '@kit.CryptoArchitectureKit':{cryptoFramework:{createMd:()=>{let h;return {update:async({data})=>{h=crypto.createHash('sha256').update(data)},digest:async()=>({data:h.digest()})}}}},
+  './I18n':{I18n:{t:value=>value}},
   './AgcClient':{AgcClient:{cloudId:v=>{if(typeof v==='string'&&/^\d+$/.test(v))return v;throw Error('invalid id')}}},
   './SigningIdentity':{SigningIdentityRecovery:{writeFile:(p,b)=>f.files.set(p,b)}},
   './ServiceFailure':{ServiceFailure:class extends Error{constructor(kind,msg,status){super(msg);this.failureKind=kind;this.status=status}}},

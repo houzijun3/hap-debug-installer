@@ -13,6 +13,7 @@ function fixture() {
   vm.runInNewContext(ts.transpileModule(source, { compilerOptions: {
     module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020
   } }).outputText, { exports, setTimeout, require: name => ({
+    './I18n': { I18n: { t: value => value } },
     '@kit.CoreFileKit': { fileIo: {
       accessSync: p => p === dir ? f.directory : f.files.has(p),
       lstatSync: p => {

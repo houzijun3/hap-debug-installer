@@ -37,7 +37,7 @@ function fixture(t, globals = {}) {
   function make(id, local = false, device = 'local', version = 1, bundle = 'test.' + id) {
     const udid = createHash('sha256').update(device).digest('hex');
     const target = Object.assign(new targets.DeviceInstallTarget(), { key: udid,
-      udid, host: '192.168.1.9', port: 54321, name: device });
+      udid, kind: 'tablet', host: '192.168.1.9', port: 54321, name: device });
     const job = Object.assign(new jobs.InstallJob(), { id, sourceUrl: local ? 'local' : 'https://example.invalid/' + id + '.hap',
       installTarget: device === 'local' ? '' : targets.DeviceInstallTarget.snapshot(target),
       appId: local ? 0 : 1, catalogVersionCode: version, stageHistory: [{ at: rows.size + 1, stage: 'queued' }] });

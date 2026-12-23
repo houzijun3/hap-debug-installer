@@ -117,3 +117,16 @@ test('both entry points defer runtime, retain the HAP request and ignore a late 
   assert.equal(await page(home), 'pages/Index');
   assert.deepEqual(calls, ['foreground', 'foreground', 'resume']);
 });
+
+test('guide reserves safe space for both footer actions while resizing', () => {
+  const { GuideLayout } = loadEts('theme/GuideLayout');
+  for (const [width, height, top, bottom] of [[320,568,36,22],[360,780,38,26],[414,896,42,34],
+    [768,380,20,12],[540,720,0,0],[1024,768,24,24],[1280,800,0,0]]) {
+    const layout = new GuideLayout(width, height, top, bottom);
+    const action = layout.top + layout.panel + layout.gap;
+    assert.ok(action + layout.button + 44 <= height - bottom + 0.01);
+    assert.ok(layout.top >= top && layout.width <= Math.min(width, 560));
+    assert.ok(layout.illustration(202) + layout.heading < layout.panel);
+    assert.equal(layout.horizontal, height === 380);
+  }
+});

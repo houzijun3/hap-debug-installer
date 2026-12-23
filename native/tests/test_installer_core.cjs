@@ -57,7 +57,7 @@ function historyFixture() {
  const {InstallationHistory:H,InstallationRecord}=loadEts('installer/InstallationHistory',{
   './HistoryIcons':{HistoryIcons:{capture:async(_c,b,v,p)=>{assert.ok(f.files.has(p));f.icons.add(b+':'+v);},
     remove:(_c,b,v)=>f.icons.delete(b+':'+v)}},
-  '@kit.ArkData':{preferences:{getPreferencesSync:()=>({getSync:(k,v)=>f.prefs.get(k)??v,putSync:(k,v)=>f.prefs.set(k,v),flush:async()=>{}}),getPreferences:async()=>({get:async(k,v)=>f.prefs.get(k)??v,put:async(k,v)=>f.prefs.set(k,v),flush:async()=>{}})}},
+  '@kit.ArkData':{preferences:{getPreferencesSync:()=>({getSync:(k,v)=>f.prefs.get(k)??v,putSync:(k,v)=>f.prefs.set(k,v),flush:async()=>{if (f.failFlush) throw Error('disk full');}}),getPreferences:async()=>({get:async(k,v)=>f.prefs.get(k)??v,put:async(k,v)=>f.prefs.set(k,v),flush:async()=>{}})}},
   '@kit.CoreFileKit':{fileIo:io,hash:{hash:async p=>{if(!f.files.has(p))throw Error('missing');return digest(f.files.get(p));}}},
   '../jobs/InstallJob':jobs,'../jobs/JobStore':{JobStore:{open:async()=>({pruneCompleted:async(_c,id)=>{f.pruned.push(id);f.files.delete(f.job.cachePath);}})}},
   '../jobs/InstalledSigningExpiry':{InstalledSigningExpiry:{read:async()=>1900000000}},
@@ -363,6 +363,18 @@ test('manual deletion of installer itself persists the opt out until explicitly 
   await f.H.remove(f.context, row, true); assert.equal((await f.H.list(f.context)).length, 0);
   assert.equal(await f.H.selfRemoved(f.context), true);
   await f.H.update(f.context, row); assert.equal(await f.H.selfRemoved(f.context), false);
+});
+
+test('a failed default renewal write keeps the last saved setting available for retry', async () => {
+  const f = historyFixture();
+  for (const enabled of [true, false]) {
+    f.failFlush = true;
+    await assert.rejects(f.H.setDefaultRetention(f.context, enabled), /disk full/);
+    assert.equal(f.H.defaultRetention(f.context), !enabled);
+    f.failFlush = false;
+    await f.H.setDefaultRetention(f.context, enabled);
+    assert.equal(f.H.defaultRetention(f.context), enabled);
+  }
 });
 
 test('the default applies to new installs without losing existing automatic renewal during updates', async () => {

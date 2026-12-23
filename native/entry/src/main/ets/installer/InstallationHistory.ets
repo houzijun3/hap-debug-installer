@@ -84,8 +84,14 @@ export class InstallationHistory {
   }
   static async setDefaultRetention(context: common.UIAbilityContext, enabled: boolean): Promise<void> {
     const store = preferences.getPreferencesSync(context, { name: 'installer-display' });
+    const previous = store.getSync('retainAndRenew', false);
     store.putSync('retainAndRenew', enabled);
-    await store.flush();
+    try { await store.flush(); }
+    catch (error) {
+      // A failed flush still leaves the new preference visible to readers in this process.
+      if (store.getSync('retainAndRenew', false) === enabled) store.putSync('retainAndRenew', previous);
+      throw error as Error;
+    }
   }
   static async selfRemoved(context: common.UIAbilityContext): Promise<boolean> {
     const store = await preferences.getPreferences(context, 'hap-install-history');

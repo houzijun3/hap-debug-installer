@@ -35,8 +35,9 @@ function fixture() {
     height = 800;
     arcs = [];
     createRadialGradient() { return { addColorStop() {} }; }
-    clearRect() { this.arcs = []; }
-    fillRect() {}
+    clearRect() { this.arcs = []; this.fills = []; }
+    fills = [];
+    fillRect(x, y) { this.fills.push([x, y]); }
     beginPath() {}
     arc(x, y, radius) { this.arcs.push({ x, y, radius }); }
     fill() {}
@@ -55,7 +56,7 @@ function fixture() {
 }
 
 test('guide has one drawing loop while visible and none before canvas readiness, when reduced or after hide', () => {
-  const { lights, timers } = fixture();
+  const { lights, timers, tick } = fixture();
   lights.start();
   assert.equal(timers.size, 0);
   lights.ready = true;
@@ -63,7 +64,10 @@ test('guide has one drawing loop while visible and none before canvas readiness,
     lights.start();
     lights.start();
     assert.equal(timers.size, 1);
-    assert.ok(lights.canvas.arcs.length > 0);
+    const frame = lights.canvas.fills;
+    assert.equal(frame.length, 3);
+    tick(200);
+    assert.notDeepEqual(lights.canvas.fills, frame);
     lights.reduced = true;
     lights.start();
     assert.equal(timers.size, 0);

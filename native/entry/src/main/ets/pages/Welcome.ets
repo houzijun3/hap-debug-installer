@@ -1,7 +1,7 @@
 import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { KeyCode } from '@kit.InputKit';
 import { localDate } from '../data/LocalDate';
-import { deviceInfo } from '@kit.BasicServicesKit';
+import { GuideLayout } from '../theme/GuideLayout';
 import { common } from '@kit.AbilityKit';
 import { Motion } from '../theme/Motion';
 import { window } from '@kit.ArkUI';
@@ -22,14 +22,15 @@ import { Palette } from '../theme/Palette';
 import { PRIVACY, PrivacySection } from './PrivacyText';
 
 const titles: Map<GuideStep, string> = new Map<GuideStep, string>([
-  [GuideStep.Welcome, '欢迎使用'], [GuideStep.Privacy, '隐私声明'],
-  [GuideStep.Login, '登录华为开发者账号'], [GuideStep.Verify, '延长调试有效期'],
-  [GuideStep.Prepare, '准备签名'], [GuideStep.Retain, '自动续期'],
-  [GuideStep.Tutorial, '打开，即可安装'], [GuideStep.Ready, '一切准备就绪']
+  [GuideStep.Privacy, '隐私声明'], [GuideStep.Login, '登录华为账号'],
+  [GuideStep.Verify, '开发者认证'], [GuideStep.Prepare, '准备签名'],
+  [GuideStep.Retain, '自动续期'], [GuideStep.Tutorial, '打开，即可安装']
 ]);
-const steps: GuideStep[] = [GuideStep.Privacy, GuideStep.Login, GuideStep.Verify,
-  GuideStep.Prepare, GuideStep.Retain, GuideStep.Tutorial];
-const demo: string[] = ['在文件管理中找到 HAP 文件', '轻触文件，选择打开方式', '选择 HAP调测安装器', '等待检查、签名与验签', '确认应用后点击安装或更新', '安装完成，点击打开'];
+const demo: string[] = ['找到 HAP 文件', '轻触安装包', '选择打开方式', '选择 HAP调测安装器', '检查通过，点击安装', '安装完成'];
+const frames: Resource[] = [
+  $r('app.media.guide_0'), $r('app.media.guide_1'), $r('app.media.guide_2'),
+  $r('app.media.guide_3'), $r('app.media.guide_4'), $r('app.media.guide_5')
+];
 
 @Component
 struct PreparationRow {
@@ -82,6 +83,7 @@ struct Welcome {
   private introduced: boolean = false;
   @State private leaving: boolean = false;
   @State private retain: boolean = false;
+  private savedRetention: boolean = false;
   @State private reduced: boolean = false;
   @State private supported: boolean = false;
   @State private active: boolean = false;
@@ -102,9 +104,12 @@ struct Welcome {
   private dark(): boolean { return this.mode === 2 || (this.mode === 0 && this.systemDark); }
   private colors(): Palette { return Palette.forMode(this.dark()); }
   private hero(): boolean { return this.step === GuideStep.Welcome || this.step === GuideStep.Ready; }
-  private compact(): boolean {
-    return this.viewHeight < 650 || this.viewWidth < 330;
+  private layout(): GuideLayout {
+    return new GuideLayout(this.viewWidth - this.safe.left - this.safe.right,
+      this.viewHeight, this.safe.top, this.safe.bottom);
   }
+  private tile(): string { return this.dark() ? '#1AB9D7FF' : '#80FFFFFF'; }
+  private ink(): string { return this.dark() ? '#F5F7FF' : '#10131B'; }
   private paint(): void {
     if (!this.shown) return;
     this.lights.dark = this.dark(); this.lights.draw();
@@ -206,11 +211,15 @@ struct Welcome {
     }, 1750);
   }
   private show(step: GuideStep): void {
+    const wasPanel = !this.hero();
     const direction = step === this.step ? 0 : step > this.step ? 1 : -1;
     this.message = ''; this.step = step; this.readyAt = Date.now(); this.lights.hero = this.hero(); this.lights.draw();
     this.demoStep = 0; this.tutorial();
-    if (step === GuideStep.Retain) this.retain = InstallationHistory.defaultRetention(this.ctx());
-    if (this.shown) this.scroll.scrollEdge(Edge.Top);
+    if (step === GuideStep.Retain) {
+      this.savedRetention = InstallationHistory.defaultRetention(this.ctx());
+      this.retain = this.savedRetention;
+    }
+    if (wasPanel && this.shown && !this.hero()) this.scroll.scrollEdge(Edge.Top);
     if (direction || !this.introduced) this.introduce(direction);
   }
   private go(next: GuideStep): void {
@@ -293,7 +302,11 @@ struct Welcome {
   }
   private keep(enabled: boolean): void {
     this.run('正在保存', async (token: number) => {
-      if (this.retain !== enabled) await InstallationHistory.setDefaultRetention(this.ctx(), enabled);
+      if (this.savedRetention !== enabled) {
+        await InstallationHistory.setDefaultRetention(this.ctx(), enabled);
+        if (token !== this.generation) return;
+        this.savedRetention = enabled;
+      }
       if (token === this.generation) this.go(GuideStep.Tutorial);
     });
   }
@@ -334,30 +347,11 @@ struct Welcome {
     else this.ctx().terminateSelf().catch(() => {});
     return true;
   }
-  @Builder private textLine(value: string) {
-    Text(value).fontSize(15).lineHeight('23fp').textAlign(TextAlign.Center).fontColor(this.colors().textBody).width('100%')
-  }
-  @Builder private item(title: string, detail: string) {
-    Column({ space: 5 }) {
-      Text(title).fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.colors().text)
-      Text(detail).fontSize(14).lineHeight('21fp').fontColor(this.colors().textBody)
-    }.alignItems(HorizontalAlign.Start).width('100%')
-  }
-  @Builder private surface() {
-    if (deviceInfo.sdkApiVersion >= 26 && this.supported) {
-      Column().width('100%').height('100%').borderRadius(26).backgroundColor(this.dark() ? '#50233048' : '#70FFFFFF').systemMaterial(StoreMaterial.dock('adaptive', this.dark()))
-        .hitTestBehavior(HitTestMode.None)
-    } else {
-      Column().width('100%').height('100%').borderRadius(26).backgroundBlurStyle(BlurStyle.Thin)
-        .backgroundColor(this.dark() ? '#80233048' : '#AAFFFFFF').hitTestBehavior(HitTestMode.None)
-    }
-  }
   @Builder private action(label: string, click: () => void) {
-    Stack() {
-      this.surface()
-      Button(label).width('100%').height(52).borderRadius(26).fontSize(17).fontWeight(FontWeight.Medium)
-        .fontColor('#FFFFFF').backgroundColor('#ED195FEE').clickEffect(Motion.press(this.reduced)).onClick(click)
-    }.width('100%').height(52).borderRadius(26)
+    Button(label).width('100%').height(this.layout().button).borderRadius(30)
+      .fontSize(17).fontWeight(FontWeight.Medium).fontColor('#FFFFFF').backgroundColor('#0A59F7')
+      .shadow({ radius: 16, color: '#1820304F', offsetY: 8 })
+      .clickEffect(Motion.press(this.reduced)).onClick(click)
   }
   @Builder private secondary(label: string, click: () => void) {
     Button(label).height(44).width('100%').fontSize(16).fontColor(this.colors().accent)
@@ -368,7 +362,7 @@ struct Welcome {
       Row({ space: 10 }) {
         LoadingProgress().width(22).height(22).color(this.colors().accent)
         Text(this.work).fontSize(15).fontColor(this.colors().textBody)
-      }.height(52)
+      }.height(this.layout().button)
     } else if (this.step === GuideStep.Welcome) {
       this.action('开始使用', () => this.go(GuideStep.Privacy))
     } else if (this.step === GuideStep.Privacy) {
@@ -407,151 +401,184 @@ struct Welcome {
         }
       }
     } else if (this.step === GuideStep.Retain) {
-      this.action(this.retain ? '保持开启' : '启用自动续期', () => this.keep(true))
-      this.secondary(this.retain ? '关闭默认续期' : '暂不开启', () => this.keep(false))
+      this.action('继续', () => this.keep(this.retain))
     } else if (this.step === GuideStep.Tutorial) {
-      this.action('我知道了', () => this.go(GuideStep.Ready))
+      this.action('继续', () => this.go(GuideStep.Ready))
+    } else if (this.step === GuideStep.Ready) {
+      this.action('立即体验', () => this.finish(this.viewWidth / 2, this.viewHeight - this.layout().bottom))
+    }
+  }
+  private artwork(): Resource {
+    if (this.step === GuideStep.Login) return DeviceEnvironment.desktop() ? $r('app.media.guide_login_pc') : $r('app.media.guide_login');
+    if (this.step === GuideStep.Verify) return $r('app.media.guide_verify');
+    if (this.step === GuideStep.Prepare) return DeviceEnvironment.desktop() ? $r('app.media.guide_prepare_pc') : $r('app.media.guide_prepare');
+    if (this.step === GuideStep.Retain) return $r('app.media.guide_renew');
+    return frames[this.demoStep];
+  }
+  private imageHeight(): number {
+    if (this.step === GuideStep.Prepare) return this.layout().illustration(192);
+    if (this.step === GuideStep.Retain || this.step === GuideStep.Tutorial) return this.layout().illustration(202);
+    return this.layout().illustration(108);
+  }
+  @Builder private illustration() {
+    Image(this.artwork()).width(this.layout().horizontal ? '39%' : '100%').height(this.imageHeight())
+      .objectFit(ImageFit.Contain).interpolation(ImageInterpolation.High)
+      .scale({ x: 0.85 + this.badge * 0.10 + this.demoReveal * 0.05, y: 0.85 + this.badge * 0.10 + this.demoReveal * 0.05 })
+      .opacity(0.6 + this.demoReveal * 0.4)
+      .focusable(this.step === GuideStep.Tutorial)
+      .accessibilityLevel(this.step === GuideStep.Tutorial ? 'yes' : 'no')
+      .accessibilityText(demo[this.demoStep] + '，点击查看下一步')
+      .onClick(() => {
+        if (this.step === GuideStep.Tutorial) {
+          this.selectDemo((this.demoStep + 1) % demo.length);
+          this.tutorial();
+        }
+      })
+  }
+  @Builder private paragraph(value: string) {
+    Text(value).fontSize(this.layout().compact ? 15 : 17).lineHeight(this.layout().compact ? '22fp' : '26fp')
+      .width('100%').fontColor(this.ink()).textAlign(TextAlign.Start)
+  }
+  @Builder private privacy() {
+    ForEach(PRIVACY, (section: PrivacySection) => {
+      Column({ space: 6 }) {
+        Text(section.title).fontSize(17).fontWeight(FontWeight.Medium).fontColor(this.ink())
+        Text(section.text + (section.choice ?
+          (this.replay ? '重看时可随时返回。' : '不同意将退出向导。') : ''))
+          .fontSize(14).lineHeight('21fp').fontColor(this.colors().textBody)
+      }.width('100%').alignItems(HorizontalAlign.Start).padding(15).borderRadius(20).backgroundColor(this.tile())
+    }, (section: PrivacySection) => section.title)
+  }
+  @Builder private preparation() {
+    Column({ space: 12 }) {
+      PreparationRow({ title: '调试证书', value: this.certificate || (this.work ? '正在核对' : '等待准备'),
+        done: !!this.certificate, pending: !!this.work && !this.certificate, reduced: this.reduced, dark: this.dark() })
+      Divider().color(this.colors().borderStrong).opacity(0.45)
+      PreparationRow({ title: '本机设备', value: this.linked ? '已连接' : this.work && this.certificate ? '正在连接本机' :
+        this.certificate ? '等待重连' : '等待连接',
+        done: this.linked, pending: !!this.work && !!this.certificate, reduced: this.reduced, dark: this.dark() })
+    }.width('100%').padding(14).backgroundColor(this.tile()).borderRadius(20)
+    if (this.certificate && !this.linked && !this.work) {
+      Column({ space: 12 }) {
+        Text(DeviceEnvironment.desktop() ? '在开发者选项中开启本机调试，按系统提示授权。可填写本机显示的端口后重新连接。' :
+          '在「设置 → 系统和更新 → 开发者选项」中开启无线调试，按提示确认授权。可填写本机显示的端口后重新连接。')
+          .fontSize(15).lineHeight('22fp').fontColor(this.colors().textBody)
+        TextInput({ placeholder: '本机端口（可选）', text: this.port }).type(InputType.Number).maxLength(5)
+          .onChange((port: string) => { this.port = port; })
+      }.width('100%').padding(14).backgroundColor(this.tile()).borderRadius(20)
     }
   }
   @Builder private info() {
-    if (this.step === GuideStep.Privacy) {
-      ForEach(PRIVACY, (section: PrivacySection) => {
-        this.item(section.title, section.text + (section.choice ?
-          (this.replay ? '重看时可随时返回。' : '不同意将退出向导。') : ''))
-      }, (section: PrivacySection) => section.title)
-    } else if (this.step === GuideStep.Login) {
+    if (this.step === GuideStep.Login) {
       if (this.name) {
         Row({ space: 12 }) {
           if (this.avatar) { Image(this.avatar).width(48).height(48).borderRadius(24) }
           else { SymbolGlyph($r('sys.symbol.person_fill')).fontSize(34).fontColor([this.colors().accent]) }
-          Column() { this.item(this.name, '已登录') }.layoutWeight(1)
-          Image($r('app.media.install_ok')).width(24).height(24).transition(Motion.appear(this.reduced, 50, 0.8))
-        }.width('100%').transition(Motion.appear(this.reduced))
+          Column({ space: 4 }) {
+            Text(this.name).fontSize(17).fontColor(this.ink())
+            Text('已登录').fontSize(14).fontColor(this.colors().textBody)
+          }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          Image($r('app.media.install_ok')).width(24).height(24)
+        }.width('100%').padding(14).borderRadius(20).backgroundColor(this.tile()).transition(Motion.appear(this.reduced))
       } else {
-        this.item('使用自己的华为账号', '我们将打开华为授权页。完成登录后，请返回这里继续。')
+        this.paragraph('使用华为账号申请调试证书，为本机应用签名。')
       }
     } else if (this.step === GuideStep.Verify) {
-      this.item('推荐完成开发者实名认证', '当前账号尚未实名，调试授权的有效期可能较短。前往华为开发者联盟完成个人或企业认证，可以减少重新签名的次数。')
-      this.item('仍可继续使用', '你可以暂时跳过认证。具体有效期以实际签发的证书和调试授权为准。')
+      this.paragraph('完成开发者实名认证后，可延长调试有效期，减少续签次数。')
     } else if (this.step === GuideStep.Prepare) {
-      PreparationRow({ title: '调试证书', value: this.certificate || '优先复用已有签名，必要时申请新证书',
-        done: !!this.certificate, pending: !!this.work && !this.certificate, reduced: this.reduced, dark: this.dark() })
-      Divider().color(this.colors().borderStrong).opacity(0.45)
-      PreparationRow({ title: '本机设备', value: this.linked ? '本机已连接' : DeviceEnvironment.desktop() ? '本机调试' : '通过无线调试连接这台设备',
-        done: this.linked, pending: !!this.work && !!this.certificate, reduced: this.reduced, dark: this.dark() })
-      if (this.certificate && !this.linked && !this.work) {
-        this.item('连接本机', DeviceEnvironment.desktop() ? '在开发者选项中开启本机调试，按系统提示授权。可填写本机显示的端口后重新连接。' : '在「设置 → 系统和更新 → 开发者选项」中开启无线调试，按提示确认授权。自动连接失败时，可填写设备显示的端口。')
-        TextInput({ placeholder: '本机端口（可选）', text: this.port }).type(InputType.Number).maxLength(5)
-          .onChange((port: string) => { this.port = port; })
-      }
+      this.preparation()
     } else if (this.step === GuideStep.Retain) {
-      this.item('保留原始安装包', '启用后，新安装的应用会在本机保留一份原包，占用部分存储空间。安装器自身的原包单独管理。')
-      this.item(this.account?.developerVerified === true ? '提前 30 天检查' : '提前 7 天检查',
-        '到期前请打开安装器并保持本机调试可用。短期授权会在有效期过半后自动续签。')
-      this.item('随时可以关闭', '可在「我的」中调整默认设置。已有应用的续期选择不变，可在「管理」中单独关闭或删除原包。')
+      this.paragraph('开启后，将保留原始安装包，在调试授权到期前自动续期。可随时在「我的」中关闭。')
+      Row({ space: 10 }) {
+        Text('自动续期').fontSize(17).fontWeight(FontWeight.Medium).fontColor(this.ink()).layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.retain }).selectedColor('#0A59F7').accessibilityText('自动续期')
+          .enabled(!this.work).onChange((on: boolean) => { this.retain = on; })
+      }.width('100%').padding({ left: 15, right: 12, top: 12, bottom: 12 }).borderRadius(20).backgroundColor(this.tile())
     } else if (this.step === GuideStep.Tutorial) {
-      ForEach(demo, (label: string, index: number) => {
-        Row({ space: 12 }) {
-          Text((index + 1).toString()).fontSize(13).fontWeight(FontWeight.Bold).fontColor(this.demoStep === index ? '#FFFFFF' : this.colors().accent)
-            .width(28).height(28).borderRadius(14).textAlign(TextAlign.Center)
-            .backgroundColor(this.demoStep === index ? '#2463E9' : this.colors().accentSoft)
-            .scale({ x: this.demoStep === index && !this.reduced ? 1.08 : 1, y: this.demoStep === index && !this.reduced ? 1.08 : 1 })
-            .animation(Motion.ease(Motion.content, this.reduced))
-          Text(label).fontSize(15).layoutWeight(1).fontColor(this.demoStep === index ? this.colors().accent : this.colors().textBody)
-            .animation(Motion.ease(Motion.color, this.reduced))
-        }.width('100%').onClick(() => this.selectDemo(index))
-      }, (s: string) => s)
+      Text(demo[this.demoStep]).fontSize(15).fontWeight(FontWeight.Medium).fontColor(this.colors().accent)
+        .opacity(this.demoReveal)
+      this.paragraph('在文件管理中打开 HAP 文件，选择「HAP调测安装器」，检查通过后点击安装。')
     }
   }
-  @Builder private detailPanel() {
-    Column({ space: this.compact() || this.step === GuideStep.Privacy ? 12 : 18 }) { this.info() }
-      .padding(this.compact() || this.step === GuideStep.Privacy ? 16 : 22).width('100%')
+  @Builder private errorText() {
+    if (this.message) {
+      Text(this.message).fontSize(14).fontColor(this.colors().danger).textAlign(TextAlign.Center)
+    }
   }
-  @Builder private illustration() {
-    if (this.step === GuideStep.Login || this.step === GuideStep.Verify) {
-      SymbolGlyph($r('sys.symbol.person_fill')).fontSize(38).fontColor([this.colors().accent])
-    } else if (this.step === GuideStep.Privacy) {
-      SymbolGlyph($r('sys.symbol.lock_fill')).fontSize(38).fontColor([this.colors().accent])
-    } else if (this.step === GuideStep.Retain) {
-      SymbolGlyph($r('sys.symbol.arrow_clockwise')).fontSize(38).fontColor([this.colors().accent])
-    } else if (this.step === GuideStep.Tutorial && this.demoStep < 2) {
-      SymbolGlyph($r('sys.symbol.folder_fill')).fontSize(38).fontColor([this.colors().accent])
-    } else if (this.step === GuideStep.Tutorial && this.demoStep === 3) {
-      LoadingProgress().width(40).height(40).color(this.colors().accent)
-    } else if (this.step === GuideStep.Tutorial && this.demoStep === 5) {
-      Image($r('app.media.install_ok')).width(40).height(40)
+  @Builder private bodyContent() {
+    if (this.step === GuideStep.Privacy) {
+      this.privacy()
+    } else if (this.message || (this.step === GuideStep.Prepare && this.certificate && !this.linked && !this.work)) {
+      this.info()
+    } else if (this.layout().horizontal) {
+      Row({ space: 16 }) {
+        this.illustration()
+        Column({ space: 12 }) { this.info() }.layoutWeight(1)
+      }.width('100%')
     } else {
-      Image($r('app.media.app_icon')).width(54).height(54).borderRadius(15)
+      this.illustration()
+      this.info()
     }
   }
-  @Builder private content() {
-    if (this.hero()) {
-      Column({ space: 10 }) {
-        Image($r('app.media.app_icon')).width(this.compact() ? 76 : 104).aspectRatio(1).borderRadius(this.compact() ? 21 : 28)
-          .shadow({ radius: 36, color: '#48365CFF', offsetY: 12 })
+  @Builder private sheet() {
+    Column() {
+      Text(titles.get(this.step) || '').fontSize(this.layout().compact ? 26 : Math.min(36, this.viewWidth * 0.088))
+        .fontWeight(FontWeight.Bold).fontColor(this.ink()).textAlign(TextAlign.Center)
+        .maxLines(2).minFontSize(18).maxFontSize(this.layout().compact ? 26 : Math.min(36, this.viewWidth * 0.088))
+        .height(this.layout().heading).width('94%')
+        .opacity(this.reveal).translate({ x: this.stepShift * 22 })
+      Scroll(this.scroll) {
+        Column({ space: this.layout().compact || this.step === GuideStep.Privacy ? 14 : 24 }) {
+          this.errorText()
+          this.bodyContent()
+        }.width('100%').padding({ left: this.layout().inset, right: this.layout().inset, bottom: this.layout().inset })
+          .opacity(this.card).translate({ x: this.stepShift * 22, y: (1 - this.card) * 10 })
+      }.layoutWeight(1).width('100%').scrollBar(BarState.Off).edgeEffect(EdgeEffect.None)
+        .align(this.step === GuideStep.Privacy || this.message ? Alignment.Top : Alignment.Center)
+    }.width('100%').height(this.layout().panel).borderRadius(this.layout().compact ? 28 : 38)
+      .backgroundBlurStyle(BlurStyle.Thin).backgroundColor(this.dark() ? '#56142139' : '#36FFFFFF')
+      .border({ color: this.dark() ? '#45E4EDFF' : '#DCFFFFFF', width: 1 })
+      .clip(true).shadow({ radius: 20, color: this.dark() ? '#33010615' : '#14182D4E', offsetY: 10 })
+      .transition(Motion.appear(this.reduced, 0, 0.97))
+  }
+  @Builder private brand() {
+    Scroll() {
+      Column({ space: this.layout().panel < 160 ? 8 : 20 }) {
+        Image($r('app.media.app_icon')).width(this.layout().compact ? 76 : 104).aspectRatio(1)
+          .borderRadius(this.layout().compact ? 18 : 24).shadow({ radius: 16, color: '#33275EE4', offsetY: 9 })
           .scale({ x: 0.82 + this.badge * 0.18, y: 0.82 + this.badge * 0.18 })
-          .onAreaChange((_old: Area, area: Area) => {
-            this.lights.center = Number(area.globalPosition.y) + Number(area.height) / 2; this.lights.draw();
-          })
-        Text(titles.get(this.step) || '').fontSize(this.compact() ? 29 : 36).fontWeight(FontWeight.Bold).fontColor(this.colors().text)
-          .margin({ top: DeviceEnvironment.desktop() ? (this.compact() ? 20 : 42) : this.compact() ? 46 : 86 }).textAlign(TextAlign.Center)
-        Text('HAP调测安装器').fontSize(21).fontWeight(FontWeight.Medium).fontColor(this.colors().text)
-          .opacity(this.card).translate({ y: (1 - this.card) * 8 })
-        this.textLine(this.step === GuideStep.Ready ? (DeviceEnvironment.desktop() ? '点击窗口，开始体验' : '轻触屏幕，开始体验') : '安装、管理和续期，都在这台设备上完成。')
-      }.width('100%').padding({ top: DeviceEnvironment.desktop() ? Math.max(12, (this.viewHeight - 456) / 2) : Math.max(56, this.viewHeight * 0.23), bottom: 24 })
-    } else {
-      Stack() { this.surface(); this.illustration() }.width(56).height(56).margin({ top: 6 })
-        .scale({ x: 0.74 + this.badge * 0.16 + this.demoReveal * 0.1, y: 0.74 + this.badge * 0.16 + this.demoReveal * 0.1 })
-      Text(titles.get(this.step) || '').fontSize(26).fontWeight(FontWeight.Bold).fontColor(this.colors().text).textAlign(TextAlign.Center)
-      if (this.step === GuideStep.Tutorial) { this.textLine('在文件管理中打开 HAP，按系统提示选择默认打开方式。') }
-      if (this.step === GuideStep.Prepare) { this.textLine('准备好签名和本机连接，就可以安装应用了。') }
-      if (deviceInfo.sdkApiVersion >= 26 && this.supported) {
-        Column() { this.detailPanel() }.width('100%').borderRadius(26)
-          .opacity(this.card).translate({ y: (1 - this.card) * 12 })
-          .backgroundColor(this.dark() ? '#50233048' : '#70FFFFFF').systemMaterial(StoreMaterial.dock('adaptive', this.dark()))
-      } else {
-        Column() { this.detailPanel() }.width('100%').borderRadius(26)
-          .opacity(this.card).translate({ y: (1 - this.card) * 12 }).backgroundBlurStyle(BlurStyle.Thin)
-          .backgroundColor(this.dark() ? '#99233048' : '#AAFFFFFF')
-      }
-    }
+        Text('HAP调测安装器').fontSize(Math.min(36, this.viewWidth * 0.08)).fontWeight(FontWeight.Medium)
+          .fontColor(this.ink()).textAlign(TextAlign.Center)
+        this.errorText()
+      }.width('100%').opacity(this.reveal).translate({ y: (1 - this.reveal) * 10 })
+    }.width('100%').height(this.layout().panel).align(Alignment.Center).scrollBar(BarState.Off)
+      .edgeEffect(EdgeEffect.None)
   }
   build() {
     Stack() {
       Canvas(this.lights.canvas).width('100%').height('100%').hitTestBehavior(HitTestMode.None)
-        .onReady(() => { this.lights.ready = true; if (this.shown && !this.routing && this.active && this.owner === this.own) this.lights.start(); })
-
+        .onReady(() => {
+          this.lights.ready = true;
+          if (this.shown && !this.routing && this.active && this.owner === this.own) this.lights.start();
+        })
       if (this.active) {
         Column() {
-          Scroll(this.scroll) {
-            Column({ space: 12 }) {
-              this.content()
-              if (this.message) { Text(this.message).fontSize(14).fontColor(this.colors().danger).textAlign(TextAlign.Center) }
-            }.width('100%').opacity(this.reveal).translate({ x: this.stepShift * 24, y: (1 - this.reveal) * 10 })
-          }.layoutWeight(1).width('100%').scrollBar(BarState.Auto).align(Alignment.Top)
-          if (!this.hero()) {
-            Row({ space: 6 }) {
-              ForEach(steps, (id: GuideStep) => {
-                if (id !== GuideStep.Verify || this.account?.realNameVerified === false) {
-                  Row().width(this.step === id ? 18 : 6).height(6).borderRadius(3)
-                    .backgroundColor(this.step === id ? this.colors().accent : this.colors().textTertiary)
-                    .opacity(this.step === id ? 1 : 0.38)
-                    .animation(Motion.ease(Motion.content, this.reduced))
-                }
-              })
-            }.margin({ top: 10, bottom: DeviceEnvironment.desktop() && this.compact() ? 8 : 20 })
+          if (this.hero()) {
+            this.brand()
+          } else {
+            this.sheet()
           }
-          if (this.step !== GuideStep.Ready || this.work) {
-            // Reserve the optional second row even when only the primary action is visible.
-            Column({ space: 6 }) {
-              this.actions()
-            }.width('100%').constraintSize({ maxWidth: 380 }).height(52 + 6 + 44).justifyContent(FlexAlign.Start)
-          }
-        }.height('100%').width(Math.min(DeviceEnvironment.desktop() ? 560 : 556, this.viewWidth))
-          .padding({ top: this.safe.top + 16, bottom: this.safe.bottom + (this.viewHeight < 520 ? 8 : 30),
-            left: 22 + this.safe.left, right: 22 + this.safe.right })
+          Column() {
+            this.actions()
+          }.width(Math.min(this.layout().width, Math.max(192, Math.min(268, this.viewWidth * 0.522))))
+            .height(this.layout().button + 44).margin({ top: this.layout().gap }).opacity(this.leaving ? 0 : 1)
+        }.height('100%').width(this.layout().width).padding({ top: this.layout().top })
+          .translate({ x: (this.safe.left - this.safe.right) / 2 })
       }
-    }.height('100%').width('100%').backgroundColor(this.colors().bg)
+    }.height('100%').width('100%')
+      .linearGradient({ direction: GradientDirection.Bottom,
+        colors: this.dark() ? [['#152D57', 0], ['#111D37', 0.56], ['#090E19', 1]] :
+          [['#BFD8FF', 0], ['#DDE7F9', 0.53], ['#F1F3F9', 1]] })
       .expandSafeArea(DeviceEnvironment.desktop() ? [] : [SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM, SafeAreaEdge.START, SafeAreaEdge.END])
       .ignoreLayoutSafeArea(DeviceEnvironment.desktop() ? [] : [LayoutSafeAreaType.SYSTEM], [LayoutSafeAreaEdge.TOP, LayoutSafeAreaEdge.BOTTOM, LayoutSafeAreaEdge.START, LayoutSafeAreaEdge.END])
       .onAreaChange((_old: Area, area: Area) => {

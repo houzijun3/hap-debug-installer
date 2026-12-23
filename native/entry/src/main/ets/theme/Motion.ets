@@ -9,6 +9,9 @@ export class Motion {
   static readonly pop: number = 280;
   static readonly entrance: number = 420;
   static readonly burst: number = 695;
+  static readonly guideTitle: number = 360;
+  static readonly guideContent: number = 300;
+  static readonly guideItem: number = 260;
 
   static ease(duration: number, reduced: boolean, delay: number = 0): AnimateParam {
     return { duration: reduced ? 0 : duration, delay: reduced ? 0 : delay, curve: Curve.EaseOut };

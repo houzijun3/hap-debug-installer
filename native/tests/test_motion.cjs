@@ -28,7 +28,7 @@ test('reduced motion skips presses, delayed entrances and both push and split tr
 });
 
 function fixture() {
-  let now = 1000, next = 0;
+  let now = 1000, next = 0, sync;
   const timers = new Map();
   class Canvas {
     width = 400;
@@ -43,34 +43,50 @@ function fixture() {
     fill() {}
     stroke() {}
   }
-  const { GuideLights } = loadEts('theme/GuideLights', { './Motion': { Motion } }, {
+  const { GuideLights } = loadEts('theme/GuideLights', { './Motion': { Motion },
+    '@kit.ArkUI': { display: { getDefaultDisplaySync: () =>
+      ({ refreshRate: 60, supportedRefreshRates: [60, 90, 120] }) } },
+    '@kit.ArkGraphics2D': { displaySync: { create() {
+      const handlers = new Map();
+      sync = { rate: undefined, running: false, setExpectedFrameRateRange(range) { this.rate = range.expected; },
+        on(_event, callback) { handlers.set(callback, callback); },
+        off(_event, callback) { if (callback) handlers.delete(callback); else handlers.clear(); },
+        start() { this.running = true; }, stop() { this.running = false; },
+        frame() { for (const callback of handlers.values()) callback({ timestamp: now * 1000000,
+          targetTimestamp: (now + 8) * 1000000 }); } };
+      return sync;
+    } } } }, {
     Date: { now: () => now },
     RenderingContextSettings: class {}, CanvasRenderingContext2D: Canvas,
-    setInterval(callback) { timers.set(++next, callback); return next; },
-    clearInterval(id) { timers.delete(id); }
+    setTimeout(callback) { timers.set(++next, callback); return next; },
+    clearTimeout(id) { timers.delete(id); }
   });
-  return { lights: new GuideLights(), timers, tick(ms) {
+  return { lights: new GuideLights(), timers, currentSync: () => sync, tick(ms) {
     now += ms;
-    for (const callback of timers.values()) callback();
+    if (sync?.running) sync.frame();
+    else for (const callback of [...timers.values()]) callback();
   } };
 }
 
 test('guide has one drawing loop while visible and none before canvas readiness, when reduced or after hide', () => {
-  const { lights, timers, tick } = fixture();
+  const { lights, timers, tick, currentSync } = fixture();
   lights.start();
   assert.equal(timers.size, 0);
   lights.ready = true;
   for (let i = 0; i < 10; i++) {
     lights.start();
     lights.start();
-    assert.equal(timers.size, 1);
+    assert.equal(timers.size, 0);
+    assert.equal(currentSync().running, true);
+    assert.equal(currentSync().rate, 120);
     const frame = lights.canvas.fills;
-    assert.equal(frame.length, 3);
+    assert.equal(frame.length, 4);
     tick(200);
     assert.notDeepEqual(lights.canvas.fills, frame);
     lights.reduced = true;
     lights.start();
     assert.equal(timers.size, 0);
+    assert.equal(currentSync().running, false);
     assert.equal(lights.canvas.arcs.length, 0);
     lights.reduced = false;
     lights.start();

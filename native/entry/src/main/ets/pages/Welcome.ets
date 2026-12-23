@@ -16,7 +16,6 @@ import { InstallerRuntime } from '../installer/InstallerRuntime';
 import { InstallerSetup } from '../installer/InstallerSetup';
 import { FirstRun, GuideStep } from '../installer/FirstRun';
 import { InstallerWindow, WindowInsets } from '../theme/InstallerWindow';
-import { StoreMaterial } from '../theme/InstallerDock';
 import { GuideLights } from '../theme/GuideLights';
 import { Palette } from '../theme/Palette';
 import { PRIVACY, PrivacySection } from './PrivacyText';
@@ -80,12 +79,12 @@ struct Welcome {
   @State private card: number = 1;
   @State private stepShift: number = 0;
   @State private demoReveal: number = 1;
+  @State private actionPressed: boolean = false;
   private introduced: boolean = false;
   @State private leaving: boolean = false;
   @State private retain: boolean = false;
   private savedRetention: boolean = false;
   @State private reduced: boolean = false;
-  @State private supported: boolean = false;
   @State private active: boolean = false;
   private frame: InstallerWindow = new InstallerWindow();
   private lights: GuideLights = new GuideLights();
@@ -131,7 +130,6 @@ struct Welcome {
     this.own = this.ctx().abilityInfo.name;
     const options = this.getUIContext().getRouter().getParams() as GuideOptions;
     this.replay = options?.replay === true && this.own === 'EntryAbility' && FirstRun.complete(this.ctx());
-    this.supported = StoreMaterial.supported(); this.lights.lite = !this.supported;
     try {
       this.motion(accessibility.isAnimationReduceEnabledSync());
       accessibility.onAnimationReduceStateChange(this.motion);
@@ -183,6 +181,7 @@ struct Welcome {
   }
   private resetMotion(): void {
     this.badge = 1; this.reveal = 1; this.card = 1; this.stepShift = 0; this.demoReveal = 1;
+    this.actionPressed = false;
   }
   private introduce(direction: number): void {
     this.introduced = true;
@@ -192,16 +191,16 @@ struct Welcome {
     this.reveal = 0; this.badge = 0; this.card = 0; this.stepShift = direction;
     const ui = this.getUIContext();
     ui.animateTo(Motion.spring(false), () => { this.badge = 1; });
-    ui.animateTo(Motion.ease(direction < 0 ? Motion.pop : Motion.push, false, 24),
+    ui.animateTo(Motion.ease(direction < 0 ? Motion.pop : Motion.guideTitle, false, 24),
       () => { this.reveal = 1; this.stepShift = 0; });
-    ui.animateTo(Motion.ease(290, false, 76), () => { this.card = 1; });
+    ui.animateTo(Motion.ease(Motion.guideContent, false, 76), () => { this.card = 1; });
   }
   private selectDemo(index: number): void {
     if (this.demoStep === index) return;
     this.demoStep = index;
     if (this.reduced) return;
     this.demoReveal = 0;
-    this.getUIContext().animateTo(Motion.spring(false), () => { this.demoReveal = 1; });
+    this.getUIContext().animateTo(Motion.ease(Motion.guideItem, false), () => { this.demoReveal = 1; });
   }
   private tutorial(): void {
     clearInterval(this.demoTimer); this.demoTimer = -1;
@@ -351,7 +350,13 @@ struct Welcome {
     Button(label).width('100%').height(this.layout().button).borderRadius(30)
       .fontSize(17).fontWeight(FontWeight.Medium).fontColor('#FFFFFF').backgroundColor('#0A59F7')
       .shadow({ radius: 16, color: '#1820304F', offsetY: 8 })
-      .clickEffect(Motion.press(this.reduced)).onClick(click)
+      .scale({ x: this.actionPressed ? 0.975 : 1, y: this.actionPressed ? 0.975 : 1 })
+      .animation(Motion.ease(120, this.reduced))
+      .clickEffect(Motion.press(this.reduced)).onTouch((event: TouchEvent) => {
+        if (this.reduced) return;
+        if (event.type === TouchType.Down) this.actionPressed = true;
+        else if (event.type === TouchType.Up || event.type === TouchType.Cancel) this.actionPressed = false;
+      }).onClick(() => { this.actionPressed = false; click(); })
   }
   @Builder private secondary(label: string, click: () => void) {
     Button(label).height(44).width('100%').fontSize(16).fontColor(this.colors().accent)
@@ -425,6 +430,7 @@ struct Welcome {
       .objectFit(ImageFit.Contain).interpolation(ImageInterpolation.High)
       .scale({ x: 0.85 + this.badge * 0.10 + this.demoReveal * 0.05, y: 0.85 + this.badge * 0.10 + this.demoReveal * 0.05 })
       .opacity(0.6 + this.demoReveal * 0.4)
+      .transition(Motion.appear(this.reduced, 36, 0.94))
       .focusable(this.step === GuideStep.Tutorial)
       .accessibilityLevel(this.step === GuideStep.Tutorial ? 'yes' : 'no')
       .accessibilityText(demo[this.demoStep] + '，点击查看下一步')
@@ -447,6 +453,7 @@ struct Welcome {
           (this.replay ? '重看时可随时返回。' : '不同意将退出向导。') : ''))
           .fontSize(14).lineHeight('21fp').fontColor(this.colors().textBody)
       }.width('100%').alignItems(HorizontalAlign.Start).padding(15).borderRadius(20).backgroundColor(this.tile())
+        .transition(Motion.appear(this.reduced, 40, 0.98))
     }, (section: PrivacySection) => section.title)
   }
   @Builder private preparation() {
@@ -458,6 +465,7 @@ struct Welcome {
         this.certificate ? '等待重连' : '等待连接',
         done: this.linked, pending: !!this.work && !!this.certificate, reduced: this.reduced, dark: this.dark() })
     }.width('100%').padding(14).backgroundColor(this.tile()).borderRadius(20)
+      .transition(Motion.appear(this.reduced, 40, 0.98))
     if (this.certificate && !this.linked && !this.work) {
       Column({ space: 12 }) {
         Text(DeviceEnvironment.desktop() ? '在开发者选项中开启本机调试，按系统提示授权。可填写本机显示的端口后重新连接。' :
@@ -466,6 +474,7 @@ struct Welcome {
         TextInput({ placeholder: '本机端口（可选）', text: this.port }).type(InputType.Number).maxLength(5)
           .onChange((port: string) => { this.port = port; })
       }.width('100%').padding(14).backgroundColor(this.tile()).borderRadius(20)
+        .transition(Motion.appear(this.reduced, 80, 0.98))
     }
   }
   @Builder private info() {

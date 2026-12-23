@@ -7,6 +7,7 @@ import { certificateQuotaFailure } from './CertificateQuota';
 import { PrivacyConsent } from './PrivacyConsent';
 import { I18n } from './I18n';
 
+import { HuaweiNetworkRoute } from './HuaweiNetworkRoute';
 import { huaweiAgcBase } from './HuaweiSite';
 
 class SourceUrlsBody { sourceUrls: string = ''; }
@@ -52,7 +53,6 @@ export class AgcClient {
     method?: http.RequestMethod, retried: boolean = false, appId: string = '',
     form?: string): Promise<Record<string, Object>> {
     PrivacyConsent.assertBusinessAllowed();
-    const request = http.createHttp();
     const startedAt = Date.now();
     const verb = method ?? (body ? http.RequestMethod.POST : http.RequestMethod.GET);
     try {
@@ -72,7 +72,8 @@ export class AgcClient {
       // HarmonyOS rejects extraData: '' before a bodyless GET reaches AGC.
       if (body) options.extraData = JSON.stringify(body);
       if (form !== undefined) options.extraData = form;
-      const response = await request.request(huaweiAgcBase(this.account.site) + path, options);
+      const response = await HuaweiNetworkRoute.request(this.account.site, huaweiAgcBase(this.account.site) + path,
+        options, verb === http.RequestMethod.GET);
       PrivacyConsent.assertBusinessAllowed();
       if (response.responseCode === 401 && !retried) {
         const team = this.account.teamId;
@@ -105,7 +106,6 @@ export class AgcClient {
       if ((error as ClassifiedFailure).failureKind !== undefined) throw error as Error;
       throw new ServiceFailure(FailureKind.NETWORK, 'AGC 网络请求失败：' + String(error));
     } finally {
-      request.destroy();
       console.info('AGC request: path=' + path.split('?')[0] + ' elapsedMs=' + (Date.now() - startedAt));
     }
   }
@@ -113,24 +113,18 @@ export class AgcClient {
   async download(url: string): Promise<ArrayBuffer> {
     PrivacyConsent.assertBusinessAllowed();
     if (!/^https:\/\/[^/@\s]+\//.test(url)) throw new Error('AGC 下载地址无效');
-    const request = http.createHttp();
-    try {
-      const response = await request.request(url, {
-        method: http.RequestMethod.GET,
-        expectDataType: http.HttpDataType.ARRAY_BUFFER,
-        connectTimeout: 8000,
-        readTimeout: 15000,
-        maxLimit: 2 * 1024 * 1024
-      });
-      PrivacyConsent.assertBusinessAllowed();
-      if (response.responseCode !== 200 || !(response.result instanceof ArrayBuffer) ||
-        response.result.byteLength < 100 || response.result.byteLength > 2 * 1024 * 1024) {
-        throw new Error('AGC 文件下载失败');
-      }
-      return response.result;
-    } finally {
-      request.destroy();
+    const response = await HuaweiNetworkRoute.request(this.account.site, url, {
+      method: http.RequestMethod.GET,
+      expectDataType: http.HttpDataType.ARRAY_BUFFER,
+      connectTimeout: 8000,
+      readTimeout: 15000,
+      maxLimit: 2 * 1024 * 1024
+    }, true);
+    if (response.responseCode !== 200 || !(response.result instanceof ArrayBuffer) ||
+      response.result.byteLength < 100 || response.result.byteLength > 2 * 1024 * 1024) {
+      throw new Error('AGC 文件下载失败');
     }
+    return response.result;
   }
 
   async certificates(): Promise<Array<Record<string, Object>>> {

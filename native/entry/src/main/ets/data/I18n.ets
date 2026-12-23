@@ -233,6 +233,7 @@ ENGLISH.set("AGC 未返回设备授权下载地址", "AGC did not return a downl
 ENGLISH.set("AGC 权限不足，请检查开发者账号授权", "Insufficient AGC permissions, check your developer account authorization");
 ENGLISH.set("AGC 设备登记尚未生效", "AGC device registration is not yet active");
 ENGLISH.set("AGC 证书列表与签发状态尚未同步，已保留签名材料，稍后自动重试", "The AGC certificate list and issuance status are not synced yet. Signing materials were kept; retrying automatically later");
+ENGLISH.set("与华为服务器通信需要使用中国内地网络，请检查网络或代理设置。", "Connect to Huawei services using a mainland China network. Check your network or proxy settings.");
 ENGLISH.set("AGC 请求过于频繁，请稍后重试", "Too many AGC requests, try again later");
 ENGLISH.set("AGC 调试证书", "AGC Debug Certificate");
 ENGLISH.set("AGC 调试证书与设备授权，在本机重新签名后再装到这台设备。", "AGC debug certificate and device authorization in your account to re-sign locally and then install on this device.");

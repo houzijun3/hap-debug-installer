@@ -13,7 +13,9 @@ function load(name, http, accountService = {}) {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 }
   }).outputText;
   const exports = {};
+  const route = loadEts('data/HuaweiNetworkRoute', { '@kit.NetworkKit': { http } }, {setTimeout, clearTimeout});
   vm.runInNewContext(code, { exports, require: id => id === '@kit.NetworkKit' ? { http } :
+    id === './HuaweiNetworkRoute' ? route :
     id === './AccountService' ? { AccountService: accountService } :
       id === './DeveloperAccount' ? loadEts('data/DeveloperAccount') : publicConsentModule(id) });
   return exports[name];

@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "io.github.houzijun3.hapdebuginstaller",
     "vendor": "houzijun3",
-    "versionCode": 10030,
-    "versionName": "0.1.30",
+    "versionCode": 10031,
+    "versionName": "0.1.31",
     "icon": "$media:app_icon",
     "label": "$string:app_name"
   }

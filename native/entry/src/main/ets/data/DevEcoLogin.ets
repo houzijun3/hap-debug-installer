@@ -4,6 +4,7 @@ import { util } from '@kit.ArkTS';
 import { AccountSession, DeveloperAccount } from './DeveloperAccount';
 import { PrivacyConsent } from './PrivacyConsent';
 import { I18n } from './I18n';
+import { HuaweiNetworkRoute } from './HuaweiNetworkRoute';
 import { HuaweiLoginPreferences } from './HuaweiLoginPreferences';
 import { HuaweiSite, huaweiAuthBase, loginParameter, parseHuaweiSite } from './HuaweiSite';
 
@@ -47,9 +48,8 @@ class PlainTokenResponse {
 export class DevEcoLogin {
   private static async requestJson(url: string, method: http.RequestMethod,
     headers: Record<string, string> = {}, body: string = '',
-    allowPlainToken: boolean = false): Promise<Record<string, Object>> {
+    allowPlainToken: boolean = false, site: HuaweiSite = 'CN', repeatable: boolean = false): Promise<Record<string, Object>> {
     PrivacyConsent.assertBusinessAllowed();
-    const request = http.createHttp();
     try {
       const options: http.HttpRequestOptions = {
         method: method,
@@ -59,7 +59,7 @@ export class DevEcoLogin {
         maxLimit: 1024 * 1024
       };
       if (body.length > 0) options.extraData = body;
-      const response = await request.request(url, options);
+      const response = await HuaweiNetworkRoute.request(site, url, options, repeatable);
       PrivacyConsent.assertBusinessAllowed();
       if (response.responseCode !== 200 || typeof response.result !== 'string') {
         const code = response.responseCode;
@@ -96,8 +96,6 @@ export class DevEcoLogin {
       }
       // 其余是连接超时 / 断网：属于临时故障，不能据此判定登录态失效
       throw new Error(TRANSIENT + text);
-    } finally {
-      request.destroy();
     }
   }
 
@@ -120,7 +118,7 @@ export class DevEcoLogin {
 
   private static async userInfo(jwt: string, refresh: boolean, site: HuaweiSite = 'CN'): Promise<DeveloperAccount> {
     const data = await DevEcoLogin.requestJson(huaweiAuthBase(site) + AUTH_API_PATH + '/jwToken/check',
-      http.RequestMethod.GET, { 'jwtToken': jwt, 'refresh': refresh ? 'true' : 'false' });
+      http.RequestMethod.GET, { 'jwtToken': jwt, 'refresh': refresh ? 'true' : 'false' }, '', false, site, !refresh);
     const info = data['userInfo'] as Record<string, Object> | undefined;
     if (!info) throw new Error(I18n.t('华为登录态已失效，请重新登录'));
     const account = DevEcoLogin.fromUserInfo(info, jwt, site);
@@ -133,7 +131,7 @@ export class DevEcoLogin {
       const form = 'access_token=' + encodeURIComponent(account.accessToken) + '&getNickName=1';
       const profile = await DevEcoLogin.requestJson(PROFILE_API,
         http.RequestMethod.POST,
-        { 'Content-Type': 'application/x-www-form-urlencoded' }, form);
+        { 'Content-Type': 'application/x-www-form-urlencoded' }, form, false, account.site, true);
       if (String(profile['userID'] ?? '') !== account.userId) return;
       const name = String(profile['displayName'] ?? '');
       if (name.length > 0 && !name.includes('*') && !name.includes('＊')) {
@@ -160,7 +158,7 @@ export class DevEcoLogin {
   private static async exchange(tempToken: string, site: HuaweiSite): Promise<string> {
     const url = huaweiAuthBase(site) + AUTH_API_PATH + '/temptoken/check?site=' + site + '&tempToken=' +
       encodeURIComponent(tempToken) + '&appid=1007&version=' + (site === 'CN' ? '0.0.0' : '4.2.0');
-    const data = await DevEcoLogin.requestJson(url, http.RequestMethod.GET, {}, '', true);
+    const data = await DevEcoLogin.requestJson(url, http.RequestMethod.GET, {}, '', true, site);
     const ret = data['ret'] as Record<string, Object> | undefined;
     const jwt = String(ret?.['msg'] ?? '').trim();
     // The exchange can return a plain-text error as well as a plain-text JWT.

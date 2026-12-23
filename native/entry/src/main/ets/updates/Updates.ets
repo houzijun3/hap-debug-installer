@@ -1,10 +1,12 @@
+import { TaskHandle, TaskRegistry } from '../jobs/TaskRegistry';
+import { Deadline } from '../jobs/Deadline';
 import { UpdateProgress } from './UpdateProgress';
 import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { connection, http } from '@kit.NetworkKit';
 import { fileIo, hash } from '@kit.CoreFileKit';
-import { Asset, Release, Source, Policy } from './Policy';
+import { Asset, Release, Source, Policy, PERIOD } from './Policy';
 
 interface Repository {
   id: number;
@@ -22,7 +24,9 @@ export class Updates {
   private db: preferences.Preferences;
   private cache: preferences.Preferences;
   readonly context: common.Context;
-  constructor(context: common.Context) {
+  readonly task?: TaskHandle;
+  constructor(context: common.Context, task?: TaskHandle) {
+    this.task = task;
     this.context = context;
     this.db = preferences.getPreferencesSync(context, { name: 'hdi-updates' });
     this.cache = preferences.getPreferencesSync(context, { name: 'hdi-http' });
@@ -59,11 +63,18 @@ export class Updates {
       else rows[index] = row;
     }
     this.set('sources', JSON.stringify(rows));
-    if (remove) UpdateProgress.clear(row.bundle);
+    if (remove) {
+      this.set('resume:' + row.bundle, '');
+      this.set('submitted:' + row.bundle, '');
+      UpdateProgress.clear(row.bundle);
+    }
     AppStorage.setOrCreate<number>('updateRevision', (AppStorage.get<number>('updateRevision') ?? 0) + 1);
   }
+  defer(bundle: string): void { this.set('resume:' + bundle, String(Date.now() + PERIOD)); }
+  deferred(bundle: string): boolean { return Number(this.get('resume:' + bundle)) > Date.now(); }
   async network(): Promise<boolean> {
-    const net = await connection.getNetCapabilities(await connection.getDefaultNet());
+    const net = await Deadline.wait(async () => connection.getNetCapabilities(await connection.getDefaultNet()),
+      3000, '网络状态查询超时', this.task);
     return net.bearerTypes.includes(connection.NetBearType.BEARER_WIFI) ||
       (DeviceEnvironment.desktop() && net.bearerTypes.includes(connection.NetBearType.BEARER_ETHERNET)) ||
       (this.get('mobile') === 'yes' && net.bearerTypes.includes(connection.NetBearType.BEARER_CELLULAR));
@@ -85,10 +96,10 @@ export class Updates {
     if (entry?.etag) headers['If-None-Match'] = entry.etag;
     const client = http.createHttp();
     try {
-      const res = await client.request('https://api.github.com/repos/' + path, {
+      const res = await Deadline.wait(() => client.request('https://api.github.com/repos/' + path, {
         header: headers, usingCache: false, expectDataType: http.HttpDataType.STRING,
-        readTimeout: 20000, connectTimeout: 12000, maxLimit: 12 * 1024 * 1024
-      });
+        readTimeout: 30000, connectTimeout: 12000, maxLimit: 12 * 1024 * 1024
+      }), 30000, 'GitHub 请求超时，请重试', this.task);
       const info = res.header as Record<string, string>;
       if (res.responseCode === 304 && entry) return entry.data;
       if (res.responseCode === 403 || res.responseCode === 429) {
@@ -148,20 +159,25 @@ export class Updates {
     if (!sums) return '';
     const client = http.createHttp();
     try {
-      const response = await client.request(this.assetUrl(repo, sums), { expectDataType: http.HttpDataType.STRING,
-        usingCache: false, maxLimit: 1024 * 1024, readTimeout: 20000 });
+      const response = await Deadline.wait(() => client.request(this.assetUrl(repo, sums), { expectDataType: http.HttpDataType.STRING,
+        usingCache: false, maxLimit: 1024 * 1024, readTimeout: 20000 }), 20000, '校验清单请求超时', this.task);
       if (response.responseCode !== 200) throw new Error('无法获取校验清单');
       return Policy.manifest(String(response.result), item.name);
     } finally { client.destroy(); }
   }
   async download(url: string, digest: string, size: number = 0, progress?: UpdateProgress): Promise<string> {
+    return TaskRegistry.phase('download', 2, this.task, () => this.transfer(url, digest, size, progress));
+  }
+  private async transfer(url: string, digest: string, size: number, progress?: UpdateProgress): Promise<string> {
     Policy.https(url);
     if (size > 2147483648) throw new Error('文件超出安装上限');
     const key = Policy.sha(digest) || Date.now() + '-' + Math.random();
     const path = this.context.cacheDir + '/release-' + key + '.hap';
     if (digest && fileIo.accessSync(path)) {
       progress?.stage('正在校验');
-      if ((await hash.hash(path, 'sha256')).toLowerCase() === digest) return path;
+      const cached = await hash.hash(path, 'sha256');
+      this.task?.check();
+      if (cached.toLowerCase() === digest) return path;
     }
     progress?.downloaded(0, size);
     const part = path + '.' + Math.random() + '.tmp';
@@ -170,9 +186,11 @@ export class Updates {
       const file = fileIo.openSync(part, fileIo.OpenMode.CREATE | fileIo.OpenMode.WRITE_ONLY);
       let length = 0;
       let failed = false;
+      const deadline = new Deadline();
       try {
         client.on('dataReceive', (data: ArrayBuffer) => {
-          if (failed) return;
+          if (failed || this.task?.cancelled || !data.byteLength) return;
+          deadline.touch();
           length += data.byteLength;
           try {
             if (length > (size || 536870912) || fileIo.writeSync(file.fd, data) !== data.byteLength) failed = true;
@@ -180,17 +198,22 @@ export class Updates {
           if (failed) client.destroy();
           else progress?.downloaded(length, size);
         });
-        const code = await client.requestInStream(url, { usingCache: false, readTimeout: 120000,
-          connectTimeout: 15000, maxRedirects: url.startsWith('https://github.com/') ? 4 : 0 });
+        const code = await deadline.stream(() => client.requestInStream(url, { usingCache: false, readTimeout: 30000,
+          connectTimeout: 15000, maxRedirects: url.startsWith('https://github.com/') ? 4 : 0 }), this.task);
         if (failed || code !== 200 || !length || (size && length !== size)) throw new Error('下载未完成，请检查网络或可用空间');
-      } finally { fileIo.closeSync(file); }
+      } finally {
+        failed = true;
+        try { client.off('dataReceive'); } catch (_) {}
+        fileIo.closeSync(file);
+      }
       progress?.stage('正在校验');
       if (digest && (await hash.hash(part, 'sha256')).toLowerCase() !== digest) throw new Error('SHA-256 不匹配，已拒绝安装');
+      this.task?.check();
       fileIo.renameSync(part, path);
       return path;
     } finally {
-      client.destroy();
-      if (fileIo.accessSync(part)) fileIo.unlinkSync(part);
+      try { client.destroy(); }
+      finally { if (fileIo.accessSync(part)) fileIo.unlinkSync(part); }
     }
   }
 }

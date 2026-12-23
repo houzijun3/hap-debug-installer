@@ -1290,6 +1290,8 @@ pub extern "C" fn qingqi_hdc_command(
                 else if operation == 16 { 4 }
                 else if operation == 15 || operation == 17 { 8 }
                 else if operation == 2 { 8 }
+                else if matches!(operation, 3 | 5 | 14) { 10 }
+                else if matches!(operation, 6 | 13) { 15 }
                 else { 30 }))
             .map_err(|error| format!("HDC command: {error}"))
     });

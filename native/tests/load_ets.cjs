@@ -5,6 +5,8 @@ const ts = require(process.env.QINGQI_TYPESCRIPT || (process.env.DEVECO_STUDIO_H
 // Existing host regressions model the public sideload build, whose invite-only
 // consent flag is disabled. Invite tests pass explicit, stateful consent mocks.
 function publicConsentModule(name) {
+  if(name.endsWith('/Deadline'))return loadEts('jobs/Deadline');
+  if(name.endsWith('/TaskRegistry'))return loadEts('jobs/TaskRegistry');
   if(name.endsWith('/InstallResourceQueue'))return loadEts('jobs/InstallResourceQueue');
   if(name.endsWith('/InstallScheduling'))return loadEts('jobs/InstallScheduling');
   if(name.endsWith('/StoreRoute'))return{StoreRoute:{onNetworkChange(){},revalidate(){},observedScope(){},prepare:async()=>{},request:(request,path,options)=>request.request(/^https:\/\//.test(path)?path:'https://store.example.invalid'+path,options)}};
@@ -57,7 +59,7 @@ function loadEts(file, mocks = {}, globals = {}) {
   const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets', file + '.ets'), 'utf8');
   vm.runInNewContext(ts.transpileModule(source, { compilerOptions: {
     target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS
-  } }).outputText, { exports, require: name => mocks[name] || publicConsentModule(name), console, ...globals });
+  } }).outputText, { exports, require: name => mocks[name] || publicConsentModule(name), console, setTimeout, clearTimeout, ...globals });
   return exports;
 }
 module.exports = { loadEts, publicConsentModule };

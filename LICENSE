@@ -1,21 +1,3 @@
-HAP Debug Installer, beginning with version 0.1.7
-SPDX-License-Identifier: AGPL-3.0-only
-Copyright (c) 2026 HAP Debug Installer contributors
-
-Additional permission under GNU AGPL version 3 section 7
-
-An independent application may invoke the documented public interfaces of
-HAP Debug Installer through HarmonyOS Want, URI and result messages, including
-commercially and under proprietary terms, without being subject to this
-license solely because of those calls. This permission does not extend to
-copying, linking or incorporating installer implementation code or to
-modifications of the installer itself.
-
-The sdk/ directory and integration examples are separately licensed under
-MIT. Previous releases retain their original licenses. QSStore and other
-third-party code retain their original notices and permissions, see
-LICENSE.QSStore and THIRD_PARTY_NOTICES.md.
-
                     GNU AFFERO GENERAL PUBLIC LICENSE
                        Version 3, 19 November 2007
 
@@ -651,8 +633,8 @@ the "copyright" line and a pointer to where the full notice is found.
     Copyright (C) <year>  <name of author>
 
     This program is free software: you can redistribute it and/or modify
-    it under the terms of the GNU Affero General Public License as published by
-    the Free Software Foundation, either version 3 of the License, or
+    it under the terms of the GNU Affero General Public License as published
+    by the Free Software Foundation, either version 3 of the License, or
     (at your option) any later version.
 
     This program is distributed in the hope that it will be useful,

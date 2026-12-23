@@ -72,7 +72,8 @@ def catalog():
 
     crates = packages()
     by_name = {pkg['name']: pkg for pkg in crates}
-    add('HAP调测安装器', 'AGPL-3.0-only · 公开接口调用豁免', [read(ROOT.parent / 'LICENSE')])
+    add('HAP调测安装器', 'AGPL-3.0-only', [read(ROOT.parent / 'LICENSE')])
+    add('公开接口调用豁免', 'AGPL-3.0 §7', [read(ROOT.parent / 'ADDITIONAL-PERMISSIONS.md')])
     add('接入 SDK 与示例', 'MIT', [read(ROOT.parent / 'sdk/LICENSE')])
     add('QSStore', 'MIT', [read(ROOT.parent / 'LICENSE.QSStore')])
     add('Muka Rust HDC', 'MIT', [read(ROOT / 'hdc_transport/LICENSE.upstream')])

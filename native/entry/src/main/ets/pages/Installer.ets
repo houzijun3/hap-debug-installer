@@ -1,3 +1,4 @@
+import { TaskHandle, TaskRegistry } from '../jobs/TaskRegistry';
 import accessibility from '@ohos.accessibility';
 import { DetailsTransition } from '../installer/DetailsTransition';
 import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
@@ -64,6 +65,19 @@ struct Installer {
     this.reducedMotion = reduced;
     if (reduced && this.details.moving) this.details.settle(this.details.progress === 1);
   };
+  private lease?: TaskHandle;
+  private reserve(bundle: string): void {
+    if (this.lease?.key === 'app:' + bundle && this.lease.active()) return;
+    if (this.lease) throw new Error('应用身份已变化');
+    this.lease = TaskRegistry.begin('app:' + bundle);
+    if (!this.lease) throw new Error('正在处理此应用，请稍后重试');
+    this.lease.interactive = true;
+  }
+  private releaseTask(): void {
+    this.lease?.cancel();
+    this.lease?.finish();
+    this.lease = undefined;
+  }
   private candidate?: Candidate;
   @State private releaseText: string = '';
   @State private versionText: string = '';
@@ -74,7 +88,8 @@ struct Installer {
   }
   private async external(request: InstallRequest, token: number): Promise<Candidate | undefined> {
     const key = this.receiptKey(request);
-    const db = new Updates(this.context());
+    if (!request.query) this.reserve(request.caller);
+    const db = new Updates(this.context(), this.lease);
     if (request.query) {
       if (!db.get(key)) throw new Error('没有该请求的记录');
       await this.returnResult(JSON.parse(db.get(key)) as InstallResponse);
@@ -89,7 +104,7 @@ struct Installer {
       await UpdateFlow.github(db, request.link, request.preview, pattern, ui) :
       await UpdateFlow.link(db, ui, request.link, request.notes, request.digest);
     if (this.generation !== token || this.disposed) return undefined;
-    const job = await UpdateFlow.inspect(this.context(), item, request.caller);
+    const job = await UpdateFlow.inspect(this.context(), item, request.caller, undefined, this.lease);
     if (this.generation !== token || this.disposed) {
       LocalImport.discardPreview(this.context(), job);
       return undefined;
@@ -178,7 +193,8 @@ struct Installer {
     }
     InstallTaskState.unsubscribe(this.subscription); this.subscription = -1;
     this.releasePixels();
-    if (this.request && this.local) RenewalService.release('interactive-' + this.request.id);
+    if (this.request) RenewalService.release('interactive-' + this.request.id);
+    if (this.stage !== 'installing' || !this.submitting) this.releaseTask();
     if (this.selected && !this.submitting) LocalImport.discardPreview(this.context(), this.selected);
   }
   private context(): common.UIAbilityContext { return this.getUIContext().getHostContext() as common.UIAbilityContext; }
@@ -231,6 +247,7 @@ struct Installer {
         throw new Error('一次只能安装一个 HAP 或 APP 包');
       }
       this.selected = previews[0];
+      this.reserve(this.selected.bundleName);
       const parsed = await PackageArchive.inspect(this.selected.cachePath);
       if (token !== this.generation || this.disposed || this.closing || !this.selected) return;
       const report = await PermissionReport.inspect(this.selected.cachePath);
@@ -258,6 +275,7 @@ struct Installer {
       await this.checkSetup(token);
     } catch (error) {
       if (token === this.generation && !this.disposed) {
+        this.releaseTask();
         this.stage = 'blocked'; this.message = '无法安装'; this.detail = String(error).replace(/^(Error: )+/, '');
       }
     } finally {
@@ -372,7 +390,8 @@ struct Installer {
     this.stage = confirm ? 'installing' : 'preparing';
     this.message = confirm ? (this.updating ? '正在更新' : '正在安装') : '正在检查'; this.detail = '';
     try {
-      await RenewalService.waitForCurrent();
+      if (RenewalService.exclusive()) throw new Error('签名身份正在调整，请稍后重试');
+      this.lease?.check();
       if (token !== this.generation || this.closing || this.disposed) return;
       if (!confirm && this.selected && !await this.checkVersion(this.selected, token, true)) return;
       const store = await JobStore.open(context);
@@ -380,6 +399,7 @@ struct Installer {
       if (!confirm && this.selected) {
         this.canCancel = false;
         this.installed = await LocalImport.commitPreview(context, store, this.selected, false, '');
+        if (token === this.generation && !this.disposed) this.lease?.bind(this.installed.id);
         this.selected = undefined;
         this.canCancel = true;
       }
@@ -440,6 +460,7 @@ struct Installer {
         }
       }
     } finally {
+      if (this.disposed || (token === this.generation && this.stage === 'success')) this.releaseTask();
       if (token === this.generation) {
         if (confirm) this.approval = undefined;
         this.submitting = false; this.canCancel = true;
@@ -500,8 +521,9 @@ struct Installer {
   private async returnResult(result: InstallResponse): Promise<void> {
     const request = this.request;
     if (!request) return;
-    this.receipt(request, result);
-    RenewalService.release('interactive-' + request.id);
+    this.releaseTask();
+    try { this.receipt(request, result); }
+    finally { RenewalService.release('interactive-' + request.id); }
     this.request = undefined;
     if (this.local) {
       const context = this.context();

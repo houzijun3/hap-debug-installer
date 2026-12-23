@@ -1,6 +1,7 @@
 class ResourceWaiter {
   id: string = '';
   local: boolean = false;
+  timer: number = -1;
   resolve: (release: () => void) => void = () => {};
   reject: (error: Error) => void = () => {};
 }
@@ -24,6 +25,15 @@ export class InstallResourceQueue {
       if (current.used >= current.capacity) onWait?.();
       const waiter = new ResourceWaiter(); waiter.id = id; waiter.local = local;
       waiter.resolve = resolve; waiter.reject = reject; current.waiting.push(waiter);
+      if (current.used >= current.capacity) {
+        waiter.timer = setTimeout(() => {
+          const index = current.waiting.indexOf(waiter);
+          if (index < 0) return;
+          current.waiting.splice(index, 1);
+          reject(new Error('等待任务资源超时，请重试'));
+          this.drain(key, current);
+        }, 360000);
+      }
       this.drain(key, current);
     });
   }
@@ -33,7 +43,10 @@ export class InstallResourceQueue {
       const lane = this.lanes.get(key)!;
       const removed = lane.waiting.filter((row: ResourceWaiter) => row.id === id);
       lane.waiting = lane.waiting.filter((row: ResourceWaiter) => row.id !== id);
-      removed.forEach((row: ResourceWaiter) => row.reject(new Error('安装任务已取消')));
+      removed.forEach((row: ResourceWaiter) => {
+        if (row.timer >= 0) clearTimeout(row.timer);
+        row.reject(new Error('安装任务已取消'));
+      });
       this.drain(key, lane);
     }
   }
@@ -44,6 +57,7 @@ export class InstallResourceQueue {
       const store = lane.waiting.findIndex((row: ResourceWaiter) => !row.local);
       const index = store >= 0 && (local < 0 || lane.localStreak >= 2) ? store : local >= 0 ? local : 0;
       const row = lane.waiting.splice(index, 1)[0];
+      if (row.timer >= 0) clearTimeout(row.timer);
       lane.localStreak = row.local ? Math.min(2, lane.localStreak + 1) : 0;
       lane.used++;
       let held = true;

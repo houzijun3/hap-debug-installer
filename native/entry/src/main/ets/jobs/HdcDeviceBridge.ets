@@ -1,3 +1,5 @@
+import { TaskHandle } from './TaskRegistry';
+import { Deadline } from '../jobs/Deadline';
 import type { LinkPhase } from './LinkFeedback';
 import { ConnectionHint } from './ConnectionHint';
 import { InstalledAppRegistry, InstalledDeviceApp, InstalledSigningIdentity } from './InstalledAppRegistry';
@@ -71,38 +73,50 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
   }
 
   private async command(operation: number, parameter: string = '',
-    onStart?: () => void): Promise<string> {
+    onStart?: () => void, until: number = Number.MAX_SAFE_INTEGER, task?: TaskHandle): Promise<string> {
     PrivacyConsent.assertBusinessAllowed();
     const queuedAt = Date.now();
+    const budget = operation === 2 ? 8000 : operation === 3 || operation === 5 || operation === 14 ? 10000 :
+      operation === 6 || operation === 13 ? 15000 : operation === 16 ? 4000 : 30000;
+    const end = Math.min(until, queuedAt + budget);
+    const timeout = '本机调试请求超时';
     HdcDeviceBridge.commands++;
     const lane = this.target?.key ?? 'local';
     const previous = lane === 'local' ? HdcDeviceBridge.queue : HdcDeviceBridge.peerQueues.get(lane) ?? Promise.resolve();
     let release: () => void = () => {};
-    const tail = new Promise<void>((resolve: () => void) => { release = resolve; });
+    const permit = new Promise<void>((resolve: () => void) => { release = resolve; });
+    // An expired queue entry must not let its successor overtake the current command.
+    const tail = previous.then(() => permit);
     if (lane === 'local') HdcDeviceBridge.queue = tail; else HdcDeviceBridge.peerQueues.set(lane, tail);
-    await previous;
-    const startedAt = Date.now();
+    let startedAt = 0;
     try {
+      await Deadline.wait(() => previous, end - Date.now(), timeout, task);
+      task?.check();
+      startedAt = Date.now();
+      if (startedAt >= end) throw new Error(timeout);
       // A queued command must not begin after consent was withdrawn.
       // Do not interrupt a command already committing an installation.
       PrivacyConsent.assertBusinessAllowed();
       onStart?.();
       // A failed connection may still have started the loopback listener.
       if (operation !== 18 && operation !== 23) HdcDeviceBridge.hostStarted = true;
-      const output = this.target && operation !== 20 ? await hdcCommand(this.context.filesDir, 19, JSON.stringify({
+      const execute = (): Promise<string> => this.target && operation !== 20 ? hdcCommand(this.context.filesDir, 19, JSON.stringify({
         target: DeviceInstallTarget.endpoint(this.target), udid: this.target.udid, operation: operation, parameter: parameter
-      })) : await hdcCommand(this.context.filesDir, operation, parameter);
+      })) : hdcCommand(this.context.filesDir, operation, parameter);
+      // Mutating commands keep the lane until the native operation has really ended.
+      const output = [2, 3, 5, 6, 13, 14, 18, 26].includes(operation) ?
+        await Deadline.wait(execute, end - Date.now(), timeout, task) : await execute();
       // HDC 返回 [Fail] 时 Promise 仍会 resolve；执行过命令不等于链路可用。
       if (output.includes('[Fail]') && this.isLocalDevice) HdcDeviceBridge.updateLinked(false);
       if(this.target&&!output.includes('[Fail]')&&(operation===1||operation===2||operation===22))HdcDeviceBridge.sessions.add(this.target.key);
       if(this.isLocalDevice&&operation===23)HdcDeviceBridge.sessions.delete('local');
       return output;
     } catch (error) {
-      if (this.isLocalDevice) { HdcDeviceBridge.updateLinked(false); HdcDeviceBridge.activePort = 0; }
+      if (startedAt && !task?.cancelled && this.isLocalDevice) { HdcDeviceBridge.updateLinked(false); HdcDeviceBridge.activePort = 0; }
       if (!PrivacyConsent.isBusinessAllowed()) PrivacyConsent.assertBusinessAllowed();
       throw new Error(String(error));
     } finally {
-      if (operation === 2 || operation === 3 || operation === 6 || operation === 13 || operation === 14) {
+      if (startedAt && [2, 3, 6, 13, 14].includes(operation)) {
         console.info('InstalledApps command: op=' + operation + ' queueMs=' +
           (startedAt - queuedAt) + ' runMs=' + (Date.now() - startedAt));
       }
@@ -210,9 +224,11 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
   }
 
   async restoreSavedLink(allowed: () => boolean): Promise<LinkPhase> {
-    await HdcDeviceBridge.queue;
+    const end = Date.now() + 20000;
+    await Deadline.wait(() => HdcDeviceBridge.queue, 8000, '本机状态查询超时');
     if (!allowed() || HdcDeviceBridge.busy()) return 'idle';
-    const udid = await this.connectedUdid(allowed);
+    const udid = await Deadline.wait(() => this.connectedUdid(() => allowed() && Date.now() < end),
+      end - Date.now(), '本机重连超时');
     if (!allowed()) return 'idle';
     return udid ? 'connected' : this.failurePhase();
   }
@@ -339,10 +355,10 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
     await store.flush();
   }
 
-  private async liveUdid(): Promise<string> {
+  private async liveUdid(until: number = Number.MAX_SAFE_INTEGER): Promise<string> {
     this.verifiedUdid = '';
     let output = '';
-    try { output = await this.command(2); }
+    try { output = await this.command(2, '', undefined, until); }
     catch (error) {
       if (ConnectionHint.authorization(String(error))) this.connectFailure = String(error);
       throw error as Error;
@@ -383,8 +399,11 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
     }
     if (!HdcDeviceBridge.probe) {
       this.connectFailure = '';
+      const end = Date.now() + 20000;
+      const current = (): boolean => allowed() && Date.now() < end;
       HdcDeviceBridge.probeGuard = allowed;
-      HdcDeviceBridge.probe = this.probeOrReconnect(allowed).then((udid: string): ProbeResult => {
+      HdcDeviceBridge.probe = Deadline.wait(() => this.probeOrReconnect(current, end), 20000, '本机重连超时')
+        .catch(() => '').then((udid: string): ProbeResult => {
         return { udid: udid, failure: udid ? '' : this.connectFailure };
       }).finally(() => {
         HdcDeviceBridge.probe = undefined;
@@ -401,29 +420,29 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
     return result.udid;
   }
 
-  private async probeOrReconnect(allowed:()=>boolean=()=>true): Promise<string> {
+  private async probeOrReconnect(allowed:()=>boolean, end: number): Promise<string> {
     try {
       await HdcDeviceBridge.connecting;
       if(!allowed())return '';
       try {
-        const udid = await this.liveUdid();
+        const udid = await this.liveUdid(end);
         if (udid.length > 0) return udid;
       } catch (_) { /* A missing native session must still reach the saved-port reconnect. */ }
       if(!allowed())return '';
       const port = await this.savedPort();
       const fixed = await this.fixedPortSettings();
       if(!allowed())return '';
-      if (fixed.enabled && await this.connect(fixed.port, true, false, true)) return this.verifiedUdid;
+      if (fixed.enabled && await this.connect(fixed.port, true, false, true, end)) return this.verifiedUdid;
       if(!allowed())return '';
       if (port > 0 && (!fixed.enabled || fixed.port !== port) &&
-        await this.connect(port, false, false, true)) return this.verifiedUdid;
+        await this.connect(port, false, false, true, end)) return this.verifiedUdid;
       if(!allowed())return '';
       if (allowed()) {
         // The system switch replaces persist.hdc.port. Discover this phone's
         // current daemon before restoring the user's desired fixed port.
         let discovery = '';
         try {
-          discovery = await this.command(18);
+          discovery = await this.command(18, '', undefined, end);
           console.info('FixedPort local discovery: ' + (discovery || 'no reply'));
         } catch (error) {
           console.warn('FixedPort local discovery failed: ' + String(error));
@@ -432,11 +451,11 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
         const discovered = Number(discovery);
         if (Number.isInteger(discovered) && discovered >= 1024 && discovered <= 65535 &&
           discovered !== port && (!fixed.enabled || discovered !== fixed.port) &&
-          await this.connect(discovered, true, false, true)) return this.verifiedUdid;
+          await this.connect(discovered, true, false, true, end)) return this.verifiedUdid;
       }
     } catch (_) {
     }
-    HdcDeviceBridge.updateLinked(false);
+    if (allowed()) HdcDeviceBridge.updateLinked(false);
     return '';
   }
 
@@ -446,17 +465,20 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
   }
 
   async connect(port: number, persist: boolean = true,
-    retryTrust: boolean = true, quick: boolean = false): Promise<boolean> {
+    retryTrust: boolean = true, quick: boolean = false, until: number = Number.MAX_SAFE_INTEGER): Promise<boolean> {
+    const end = Math.min(until, Date.now() + (retryTrust ? 90000 : 20000));
     HdcDeviceBridge.connections++;
     const previous = HdcDeviceBridge.connecting;
     let release: () => void = () => {};
-    HdcDeviceBridge.connecting = new Promise<void>((resolve: () => void) => { release = resolve; });
+    const gate = new Promise<void>((resolve: () => void) => { release = resolve; });
+    HdcDeviceBridge.connecting = previous.then(() => gate);
     try {
-      await previous;
-      await HdcDeviceBridge.queue;
+      await Deadline.wait(() => previous, end - Date.now(), '本机连接超时');
+      await Deadline.wait(() => HdcDeviceBridge.queue, end - Date.now(), '本机连接超时');
       // A manual reconnect may have succeeded while a quiet fallback was waiting.
-      if (!retryTrust && HdcDeviceBridge.linked && (await this.liveUdid()).length > 0) return true;
-      return await this.connectNow(port, persist, retryTrust, quick);
+      if (!retryTrust && HdcDeviceBridge.linked && (await this.liveUdid(end)).length > 0) return true;
+      return await Deadline.wait(() => this.connectNow(port, persist, retryTrust, quick, end),
+        end - Date.now(), '本机连接超时');
     } finally {
       HdcDeviceBridge.connections--;
       release();
@@ -465,27 +487,29 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
   }
 
   private async connectNow(port: number, persist: boolean, retryTrust: boolean,
-    quick: boolean = false): Promise<boolean> {
+    quick: boolean = false, end: number = Date.now() + 90000): Promise<boolean> {
     if (!Number.isInteger(port) || port < 1024 || port > 65535) {
       throw new Error(I18n.t('请输入无线调试页显示的端口号'));
     }
     this.connectFailure = '';
     // 端口改变时旧会话仍留在内置 HDC 服务端，先释放才能切换目标。
-    await this.command(23);
+    await this.command(23, '', undefined, end);
+    if (Date.now() >= end) return false;
     HdcDeviceBridge.updateLinked(false);
     const hosts = retryTrust ? ['127.0.0.1', 'localhost'] : ['127.0.0.1'];
     for (const host of hosts) {
       for (let attempt = 0; attempt < (retryTrust && host === '127.0.0.1' ? 2 : 1); attempt++) {
+        if (Date.now() >= end) return false;
         try {
-          const response = await this.command(quick ? 16 : 1, host + ':' + port);
+          const response = await this.command(quick ? 16 : 1, host + ':' + port, undefined, end);
           if (response.includes('[Fail]') && this.connectFailure.length === 0) this.connectFailure = response;
         } catch (error) {
           if (this.connectFailure.length === 0) this.connectFailure = String(error);
         }
         // 明确拒绝连接时重试同一端口无法恢复，不再浪费授权等待时间。
-        if (ConnectionHint.closed(this.connectFailure)) return false;
+        if (Date.now() >= end || ConnectionHint.closed(this.connectFailure)) return false;
         try {
-          if ((await this.liveUdid()).length > 0) {
+          if ((await this.liveUdid(end)).length > 0) {
             HdcDeviceBridge.activePort = port;
             HdcDeviceBridge.sessions.add('local');
             if (persist) await this.rememberPort(port);
@@ -500,7 +524,7 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
         }
       }
     }
-    HdcDeviceBridge.updateLinked(false);
+    if (Date.now() < end) HdcDeviceBridge.updateLinked(false);
     return false;
   }
 
@@ -553,31 +577,36 @@ export class HdcDeviceBridge implements NativeDeviceBridge {
   }
 
   /** Only a completed inventory can prove absence. Retry reads, never installation. */
-  async installedState(bundleName: string): Promise<InstalledSigningIdentity> {
+  async installedState(bundleName: string, task?: TaskHandle): Promise<InstalledSigningIdentity> {
     if (!/^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/.test(bundleName)) {
       throw new Error(I18n.t('应用包名无效'));
     }
-    await InstalledAppRegistry.load(this.context);
+    const end = Date.now() + 30000;
+    const active = (): boolean => Date.now() < end && (!task || task.active());
+    try {
+      await Deadline.wait(() => InstalledAppRegistry.load(this.context), end - Date.now(), '应用查询超时', task);
+    } catch (_) { throw new AppQueryError(); }
     for (const delay of [0, 300, 800]) {
+      if (!active() || Date.now() + delay >= end) break;
       if (delay) await new Promise<void>((resolve: () => void) => setTimeout(resolve, delay));
       PrivacyConsent.assertBusinessAllowed();
       try {
-        if (!await this.connected()) {
+        if (!await Deadline.wait(() => this.connected(active), end - Date.now(), '应用查询超时', task)) {
           if (!this.restoreLink) break;
           continue;
         }
         const revision = InstalledAppRegistry.observationRevision(bundleName);
-        const output = await this.command(3, bundleName);
+        const output = await this.command(3, bundleName, undefined, end, task);
         if (revision !== InstalledAppRegistry.observationRevision(bundleName) || output.includes('[Fail]')) continue;
         if (output.includes('{')) {
           const state = InstalledAppRegistry.observeState(output, bundleName);
           const observed = InstalledAppRegistry.observationRevision(bundleName);
-          await InstalledAppRegistry.persist(this.context).catch(() => {});
-          if (observed === InstalledAppRegistry.observationRevision(bundleName)) return state;
+          await Deadline.wait(() => InstalledAppRegistry.persist(this.context), end - Date.now(), '应用查询超时', task).catch(() => {});
+          if (active() && observed === InstalledAppRegistry.observationRevision(bundleName)) return state;
           continue;
         }
-        const names = InstalledAppRegistry.parseNames(await this.command(6));
-        if (names && !names.has(bundleName) && revision === InstalledAppRegistry.observationRevision(bundleName)) {
+        const names = InstalledAppRegistry.parseNames(await this.command(6, '', undefined, end, task));
+        if (active() && names && !names.has(bundleName) && revision === InstalledAppRegistry.observationRevision(bundleName)) {
           return new InstalledSigningIdentity();
         }
       } catch (_) {

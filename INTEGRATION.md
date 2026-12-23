@@ -2,7 +2,7 @@
 
 从 0.1.20 起实验性支持鸿蒙电脑。接口始终只操作本机，无需传入设备地址。电脑端安装包须在入口模块的 `deviceTypes` 中声明 `2in1`。
 
-复制 [SDK](https://github.com/houzijun3/hap-debug-installer/tree/v0.1.7/sdk) 中的 Installer.ets，随附 MIT 声明。SDK 和本文示例允许商业及闭源使用。独立应用通过公开接口调用安装器享有接口豁免。保留原有 `hapdebuginstaller://fileopen` 检测和文件授权方式，详见 README。
+复制 [SDK](https://github.com/houzijun3/hap-debug-installer/tree/v0.1.7/sdk) 中的 Installer.ets，随附 MIT 声明。SDK 和本文示例允许商业及闭源使用。独立应用通过公开接口调用安装器享有[接口调用豁免](https://github.com/houzijun3/hap-debug-installer/blob/main/ADDITIONAL-PERMISSIONS.md)。保留原有 `hapdebuginstaller://fileopen` 检测和文件授权方式，详见 README。
 
 使用显式 Want 指定安装器包名 `io.github.houzijun3.hapdebuginstaller` 和 `InstallAbility`，action 为 `ohos.want.action.viewData`。仅可为本应用请求，调用者由系统提供，包名参数无效。请在用户操作后发起请求。requestId 为 1 至 64 位字母、数字、下划线、点或短横线，每次生成唯一值，并在调用前保存到本机。
 

@@ -8,3 +8,5 @@
 - libarchive、bzip2、XZ Utils 的来源和随附许可见 [归档组件说明](native/third_party/archive/NOTICE.md)。
 - [Octicons](native/entry/src/main/resources/rawfile/licenses/octicons.txt) 与 [Mesh Gradient Generator](native/entry/src/main/resources/rawfile/licenses/mesh-gradient-generator.txt) 采用 MIT 许可。
 - [num-bigint-dig](native/third_party/num-bigint-dig/LOCAL_CHANGES.md) 0.8.6 采用 MIT 或 Apache-2.0。随附原始作者、许可、上游文件摘要及本地修改说明。其他 Rust 依赖版本见 [Cargo.lock](native/rust_signer/Cargo.lock)。
+
+安装器主体：[AGPL-3.0-only](LICENSE)；[第 7 条附加许可](ADDITIONAL-PERMISSIONS.md) 仅适用于独立应用对公开接口的调用。SDK 和示例采用 [MIT](sdk/LICENSE)。

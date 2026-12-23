@@ -1,3 +1,4 @@
+import { Deadline } from './Deadline';
 import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { InstallationHistory } from '../installer/InstallationHistory';
 import { AccountService } from '../data/AccountService';
@@ -819,14 +820,16 @@ export class NativeJobRuntime implements JobRuntime {
       // A real signature, authorization, storage or package rejection cannot
       // be repaired by resubmitting the same bytes. Unknown errors stay visible.
       if (!this.recoverableInstallError(error as Error)) throw error as Error;
-      if (!await this.device.connected()) throw error as Error;
+      const end = Date.now() + 15000;
+      if (!await Deadline.wait(() => this.device.connected(), end - Date.now(), '安装结果核对超时')) throw error as Error;
       progress('verifying', 0, 0);
       // The daemon can finish after its receipt is lost. Confirm before any
       // repeat; same-version edits/renewals need stronger proof than a version.
       for (let probe = 0; probe < 3; probe++) {
         JobCancellation.assertActive(job.id);
         try {
-          const confirmed = await this.installResultAfterError(job, baseline, baselineKnown);
+          const confirmed = await Deadline.wait(() => this.installResultAfterError(job, baseline, baselineKnown),
+            end - Date.now(), '安装结果核对超时');
           JobCancellation.assertActive(job.id);
           if (confirmed) return;
         } catch (_) { throw error as Error; }

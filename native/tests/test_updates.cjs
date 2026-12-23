@@ -56,25 +56,27 @@ function fixture(){
   const f={state,submits:0,history:0,wifi:true,api:[],headers:[],disk:new Map(),permissions:['net']};
   const fs={OpenMode:{},accessSync:p=>f.disk.has(p),renameSync:(a,b)=>{f.disk.set(b,f.disk.get(a));f.disk.delete(a)},
     openSync:path=>({fd:path}),writeSync:(path,data)=>{f.disk.set(path,data);return data.byteLength},
-    closeSync(){},unlinkSync:p=>f.disk.delete(p)};
+    closeSync(){f.closed=true},unlinkSync:p=>f.disk.delete(p)};
   const net={connection:{getDefaultNet:async()=>1,getNetCapabilities:async()=>({bearerTypes:f.wifi?[1]:[]}),NetBearType:{BEARER_WIFI:1}},
-    http:{HttpDataType:{STRING:1},createHttp:()=>({destroy(){},request:async(url,opt)=>{
+    http:{HttpDataType:{STRING:1},createHttp:()=>({off(){f.detached=true},destroy(){f.destroyed=(f.destroyed||0)+1},request:async(url,opt)=>{
       f.headers.push(opt.header);
       if(!f.api.length)throw Error('interrupted');
       return f.api.shift();
     },on(k,cb){this.cb=cb},async requestInStream(){
+      if(f.stream)return f.stream(this.cb);
       for (const bytes of f.chunks || [12]) { clock.now+=60; this.cb(new ArrayBuffer(bytes)); }
       return 200;
     }})}};
   const core={fileIo:fs,hash:{hash:async()=>f.actual||'a'.repeat(64)},fileUri:{getUriFromPath:s=>s}};
-  const storage=loadEts('updates/Updates',{'./UpdateProgress':progress,'./Policy':policy,'@kit.ArkData':{preferences:{getPreferencesSync:()=>db}},
+  const registry=loadEts('jobs/TaskRegistry');
+  const storage=loadEts('updates/Updates',{'../jobs/TaskRegistry':registry,'./UpdateProgress':progress,'./Policy':policy,'@kit.ArkData':{preferences:{getPreferencesSync:()=>db}},
     '@kit.NetworkKit':net,'@kit.CoreFileKit':core},{AppStorage:app});
   const bridge=class {async installedState(){if(f.offline)throw new AppQueryError();return state}};
   const task={id:'job',bundleName:'me.demo',expectedSha256:'a'.repeat(64),versionCode:2,versionName:'2',cachePath:'p'};
-  const coordinator={prepare:async()=>{f.prepare?.();return {...task,stage:1}},
-    confirm:async(c,a)=>{assert.ok(a.valid());f.submits++;if(f.failed) throw Error('failed');
+  const coordinator={prepare:async()=>{await f.prepare?.();return {...task,stage:1}},
+    confirm:async(c,a)=>{assert.ok(a.valid());registry.TaskRegistry.job(task.id)?.commit();f.submits++;await f.submitted?.();if(f.failed) throw Error('failed');
       return {...task,stage:2,installedFingerprint:'signer'}}};
-  const {UpdateFlow,Candidate}=loadEts('updates/UpdateFlow',{'./UpdateProgress':progress,'./Policy':policy,'./Updates':storage,
+  const {UpdateFlow,Candidate}=loadEts('updates/UpdateFlow',{'../jobs/TaskRegistry':registry,'./UpdateProgress':progress,'./Policy':policy,'./Updates':storage,
     '@kit.CoreFileKit':core,'../jobs/HdcDeviceBridge':{HdcDeviceBridge:bridge,AppQueryError},
     '../installer/RenewalService':{RenewalService:{paused:()=>false}},
     '../jobs/InstallJob':{InstallStage:{SIGNATURE_VERIFIED:1,INSTALLED:2}},
@@ -82,8 +84,8 @@ function fixture(){
     '../jobs/LocalImport':{LocalImport:{previewsFromUri:async()=>[task],commitPreview:async()=>task,discardPreview(){}}},
     '../jobs/PackageArchive':{PackageArchive:{inspect:async()=>({displayName:'Test'}),permissions:async()=>f.permissions}},
     '../jobs/InstallDeviceCompatibility':{InstallDeviceCompatibility:{confirmPackage:async()=>true}},
-    '../jobs/JobStore':{JobStore:{open:async()=>({})}},'../jobs/JobScheduler':{JobScheduler:{cancel:async()=>{}}},
-    '../installer/InstallationHistory':{InstallationHistory:{baseline:async(c,b,s)=>s.requested,installed:async()=>f.history++}},
+    '../jobs/JobStore':{JobStore:{open:async()=>({get:async()=>f.saved,save:async j=>{f.saved=j}})}},'../jobs/JobScheduler':{JobScheduler:{isRunning:()=>false,cancel:async()=>{f.cancelled=true}}},
+    '../installer/InstallationHistory':{InstallationHistory:{list:async()=>[],baseline:async(c,b,s)=>s.requested,installed:async()=>f.history++}},
     '../data/AccountService':{AccountService:{current:async()=>({userId:'1',teamId:'2'})}}
   },{AppStorage:app});
   const context={cacheDir:'cache'};
@@ -93,7 +95,7 @@ function fixture(){
   store.save(row);
   f.respond=(x)=>f.api.push({header:{etag:'"stable"'},responseCode:200,result:JSON.stringify(x)});
   f.ready=()=>{f.respond({id:2,owner:{id:1},full_name:'owner/repo'});f.respond([release(2)])};
-  return Object.assign(f,{store,row,task,UpdateFlow,Candidate,context,Progress:progress.UpdateProgress,timers,clock,scan:(manual=false)=>UpdateFlow.scan(context,manual),
+  return Object.assign(f,{registry,store,row,task,UpdateFlow,Candidate,context,Progress:progress.UpdateProgress,timers,clock,scan:(manual=false)=>UpdateFlow.scan(context,manual),
     read:()=>store.find(row.bundle)});
 }
 test('ETag reuse, 429 backoff persists, connection error retains source',async()=>{
@@ -380,4 +382,71 @@ test('an interrupted download removes progress and temp file before a successful
   assert.equal(snapshot.length,0);assert.equal(f.disk.size,0);assert.equal(f.history,0);
   f.ready();f.chunks=[4,8];await f.scan(true);
   assert.equal(f.read().status,'有可用更新');assert.equal(snapshot.length,0);
+});
+
+test('cancel a stalled stream, ignore late bytes, defer background but permit manual retry', async () => {
+  const f = fixture();
+  let frame, late, signal;
+  f.Progress.watch(rows => { frame = rows[0]; });
+  const started = new Promise(resolve => { signal = resolve; });
+  f.stream = cb => {
+    late = cb;
+    cb(new ArrayBuffer(4));
+    signal();
+    return new Promise(() => {});
+  };
+  f.ready();
+  const scan = f.scan();
+  await started;
+  const id = frame.id;
+  f.UpdateFlow.cancel(f.context, f.row.bundle, 'stale');
+  assert.equal(frame.step, '正在下载');
+  f.UpdateFlow.cancel(f.context, f.row.bundle, id);
+  await scan;
+  assert.ok(f.closed && f.detached && f.destroyed === 3);
+  late(new ArrayBuffer(8));
+  assert.equal(f.disk.size, 0);
+  assert.equal(frame, undefined);
+  assert.equal(f.read().revision, f.row.revision);
+  assert.equal(f.submits, 0);
+  await f.scan();
+  assert.equal(f.headers.length, 2);
+  f.stream = undefined;
+  f.ready();
+  await f.scan(true);
+  assert.equal(f.read().status, '有可用更新');
+});
+
+test('signing cancellation drains safely; a committed install ignores cancellation', async () => {
+  for (const step of ['prepare', 'submitted']) {
+    const f = fixture();
+    let frame;
+    f.Progress.watch(rows => { frame = rows[0]; });
+    f[step] = () => {
+      assert.equal(frame.cancellable, step === 'prepare');
+      f.UpdateFlow.cancel(f.context, f.row.bundle, frame.id);
+      assert.equal(frame.step, step === 'prepare' ? '正在取消' : '正在安装');
+    };
+    f.ready();
+    await f.scan();
+    assert.equal(f.submits, step === 'prepare' ? 0 : 1);
+    assert.equal(!!f.cancelled, step === 'prepare');
+    assert.equal(f.history, f.submits);
+    assert.equal(f.registry.TaskRegistry.get('app:' + f.row.bundle), undefined);
+  }
+});
+
+test('lost receipt is reconciled after restart without a second submission', async () => {
+  const f = fixture();
+  f.failed = true;
+  f.ready();
+  await f.scan();
+  assert.equal(f.store.get('submitted:' + f.row.bundle), f.task.id);
+  assert.equal(f.cancelled, undefined);
+  f.saved = {...f.task, stage:2, sourceUrl:'local', installedUpdateTime:99, installedFingerprint:'signer'};
+  Object.assign(f.state, {versionCode:2, versionName:'2', updateTime:99});
+  await f.scan(true);
+  assert.equal(f.history, 1);
+  assert.equal(f.submits, 1);
+  assert.equal(f.store.get('submitted:' + f.row.bundle), '');
 });

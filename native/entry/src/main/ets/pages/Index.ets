@@ -1,3 +1,4 @@
+import { TaskHandle, TaskRegistry } from '../jobs/TaskRegistry';
 import accessibility from '@ohos.accessibility';
 import { Motion } from '../theme/Motion';
 import { AdaptiveLayout } from '../theme/AdaptiveLayout';
@@ -172,7 +173,10 @@ struct Index {
   private split(): boolean { return this.desktop ? this.layout.split : this.usableWidth() >= 840 && (this.tab === 1 || this.tab === 2); }
   private pane(): boolean { return this.desktop ? this.layout.split : this.split() && (!this.page() || this.page() === '应用详情'); }
   private listWidth(): number { return this.desktop ? this.layout.list : this.pane() ? Math.min(this.usableWidth() * 0.43, 510) : Math.min(this.usableWidth(), 680); }
-  private blocked(): boolean { return this.busy || this.scanning; }
+  private blocked(): boolean {
+    return this.page() === '添加订阅' ? !!this.resolving :
+      this.page() === '本机调试' ? this.connecting : !this.page() && this.actions.includes('picker');
+  }
   private app(): HomeApp { return HomeModel.app(this.selected, this.records, this.sources); }
   private open(page: string, bundle: string = '', fromSettings: boolean = false): void {
     this.generation++;
@@ -248,11 +252,17 @@ struct Index {
   }
   @State private connecting: boolean = false;
   private retrySetup(): void {
-    this.action(async () => {
-      const account = await AccountService.current(this.context());
-      if (account) await SigningIdentityRecovery.retryCertificate(this.context(), account);
+    this.action('identity', async () => {
+      RenewalService.hold('retry-identity');
+      try {
+        await RenewalService.waitForCurrent();
+        await InstallerSetup.waitForPreparation();
+        if (JobScheduler.runningJobIds().length) throw new Error('请先完成当前安装');
+        const account = await AccountService.current(this.context());
+        if (account) await SigningIdentityRecovery.retryCertificate(this.context(), account);
+      } finally { RenewalService.release('retry-identity'); }
       InstallerSetup.reset();
-      await InstallerSetup.resume(this.context());
+      InstallerSetup.resume(this.context()).catch(() => {});
     });
   }
   @State private filter: number = 0;
@@ -263,7 +273,7 @@ struct Index {
   @State private avatar: string = '';
   @State private port: string = '';
   private linkedAtLastResume: boolean = false;
-  @State private busy: boolean = false;
+  @State private actions: string[] = [];
   @State private mode: number = 0;
   @State private viewportWidth: number = 360;
   @State private viewportHeight: number = 780;
@@ -393,7 +403,7 @@ struct Index {
       this.toast(item.deleteReason || '当前证书无法删除');
       return;
     }
-    this.action(async () => {
+    this.action('identity', async () => {
       const result = await this.getUIContext().getPromptAction().showDialog({
         title: '删除云端调试证书？',
         message: item.name + '\n' + item.deadline + '\n删除后关联 Profile 可能失效，已安装应用和应用数据会保留。',
@@ -440,7 +450,7 @@ struct Index {
     const linked = HdcDeviceBridge.deviceLinked();
     const restored = !this.linkedAtLastResume && linked;
     this.linkedAtLastResume = linked;
-    if (restored && this.visible && !this.busy) InstallerSetup.resume(this.context(), true);
+    if (restored && this.visible && !this.actions.includes('identity')) InstallerSetup.resume(this.context(), true);
   }
   private reload(): void {
     if (!this.visible) return;
@@ -449,18 +459,25 @@ struct Index {
       if (this.visible && !this.manualPort) this.port = port ? String(port) : '';
     }).catch(() => {});
   }
-  private async action(work: () => Promise<void>): Promise<void> {
-    if (this.blocked()) { this.toast('请等待当前任务完成'); return; }
+  private async action(key: string, work: (task: TaskHandle) => Promise<void>): Promise<void> {
+    const task = TaskRegistry.begin(key);
+    if (!task) { this.toast('正在处理此任务'); return; }
     const generation = this.generation;
-    this.busy = true;
-    try { await work(); } catch (error) {
+    this.actions = this.actions.concat([key]);
+    try { await work(task); } catch (error) {
+      if (task.cancelled) return;
       const message = cleanFailure(String(error));
-      if (generation !== this.generation && this.resolving) return;
+      if (generation !== this.generation && (task.key.startsWith('app:') || task.key === 'subscribe')) return;
       if (message !== '未选择安装文件' && message !== '已取消选择') {
-        if (this.page() === '添加订阅' && this.resolving) this.addError = message;
+        if (this.page() === '添加订阅' && this.resolving === task.id) this.addError = message;
         else this.toast(message);
       }
-    } finally { this.busy = false; this.reload(); }
+    } finally {
+      task.finish();
+      this.actions = this.actions.filter((name: string) => name !== key);
+      if (this.resolving === task.id) this.resolving = '';
+      this.reload();
+    }
   }
   private drop(event: DragEvent): void {
     this.setDrag(false);
@@ -476,7 +493,7 @@ struct Index {
     event.setResult(DragResult.DRAG_FAILED);
   }
   private async choose(uri: string = ''): Promise<void> {
-    await this.action(async () => {
+    await this.action('picker', async () => {
       const context = this.context();
       RenewalService.hold('file-picker');
       try {
@@ -501,7 +518,7 @@ struct Index {
     });
   }
   private login(): void {
-    this.action(async () => {
+    this.action('identity', async () => {
       if (InstallRequests.pending() || JobScheduler.runningJobIds().length) throw new Error('请先完成当前安装任务');
       const account = await InstallerSetup.login(this.context());
       this.leadDays = RenewalPolicy.days(account.developerVerified);
@@ -510,7 +527,7 @@ struct Index {
     });
   }
   private logout(): void {
-    this.action(async () => {
+    this.action('identity', async () => {
       const answer = await this.getUIContext().getPromptAction().showDialog({ title: '退出开发者账号？',
         message: '自动续签将暂停。本机的签名材料、安装记录和保留的原包都会保留。',
         buttons: [{ text: '取消', color: this.palette().textSecondary }, { text: '退出登录', color: this.palette().danger }] });
@@ -520,7 +537,7 @@ struct Index {
     });
   }
   private async importKey(): Promise<void> {
-    await this.action(async () => {
+    await this.action('identity', async () => {
       RenewalService.hold('key-import');
       try {
         await RenewalService.waitForCurrent();
@@ -541,7 +558,7 @@ struct Index {
     });
   }
   private connect(): void {
-    this.action(async () => {
+    this.action('device', async () => {
       AppStorage.setOrCreate<boolean>('deviceAddressEditing', false);
       this.connecting = true;
       const generation = this.generation;
@@ -556,7 +573,7 @@ struct Index {
     });
   }
   private async importSelf(): Promise<void> {
-    await this.action(async () => {
+    await this.action('identity', async () => {
       const context = this.context();
       RenewalService.hold('import-self');
       try {
@@ -573,8 +590,7 @@ struct Index {
     });
   }
   private async checkRenewal(bundle: string): Promise<void> {
-    await this.action(async () => {
-      if (RenewalService.busy()) throw new Error('已有续签任务，请稍候');
+    await this.action('app:' + bundle, async () => {
       await InstallerSetup.waitForPreparation();
       await RenewalService.checkResult(this.context(), bundle);
       const row = (await InstallationHistory.list(this.context())).find((item: InstallationRecord) => item.bundleName === bundle);
@@ -585,8 +601,7 @@ struct Index {
     });
   }
   private async toggle(row: InstallationRecord, enabled: boolean): Promise<void> {
-    await this.action(async () => {
-      if (RenewalService.busy()) throw new Error('请等待当前续签结束');
+    await this.action('app:' + row.bundleName, async () => {
       if (enabled && !await InstallationHistory.validOriginal(this.context(), row)) throw new Error('请先安装并保留原始安装包');
       if (enabled) await InstallationHistory.setAutoRenew(this.context(), row, true);
       else await RenewalService.disableAutoRenew(this.context(), row);
@@ -596,8 +611,7 @@ struct Index {
     });
   }
   private async removeOriginal(row: InstallationRecord): Promise<void> {
-    await this.action(async () => {
-      if (RenewalService.busy()) throw new Error('请等待当前续签结束');
+    await this.action('app:' + row.bundleName, async () => {
       const result = await this.getUIContext().getPromptAction().showDialog({ title: '删除保留的安装包',
         message: '安装历史和已安装应用会保留，自动续签将关闭。',
         buttons: [{ text: '取消', color: '#777777' }, { text: '删除原包', color: '#C42B32' }] });
@@ -605,24 +619,19 @@ struct Index {
     });
   }
   private removeRecord(row: InstallationRecord): void {
-    this.action(async () => {
+    this.action('app:' + row.bundleName, async () => {
       const context = this.context();
       const result = await this.getUIContext().getPromptAction().showDialog({
         title: '删除这条安装记录？',
         message: '删除“' + row.name + '”的历史和保留的安装包，停止自动续签。已安装应用及其数据会保留。',
         buttons: [{ text: '取消', color: this.palette().textSecondary }, { text: '删除', color: this.palette().danger }] });
       if (result.index !== 1) return;
-      RenewalService.hold('remove-record');
-      try {
-        await InstallerSetup.waitForPreparation();
-        await RenewalService.waitForCurrent();
-        if (InstallRequests.pending() || JobScheduler.runningJobIds().length) throw new Error('请先完成当前安装');
-        await InstallationHistory.remove(context, row, true);
-        if (this.page() === '应用详情' && this.selected === row.bundleName && (this.desktop || !this.app().source)) this.back();
-        if (row.bundleName === SelfRenewal.BUNDLE) {
-          AppStorage.setOrCreate<string>('selfStatus', '已移除，可在高级设置导入原包恢复');
-        }
-      } finally { RenewalService.release('remove-record'); }
+      if (row.bundleName === SelfRenewal.BUNDLE) await InstallerSetup.waitForPreparation();
+      await InstallationHistory.remove(context, row, true);
+      if (this.page() === '应用详情' && this.selected === row.bundleName && (this.desktop || !this.app().source)) this.back();
+      if (row.bundleName === SelfRenewal.BUNDLE) {
+        AppStorage.setOrCreate<string>('selfStatus', '已移除，可在高级设置导入原包恢复');
+      }
     });
   }
   private openProject(): void {
@@ -630,15 +639,17 @@ struct Index {
       .catch((error: Error) => { this.toast(String(error)); });
   }
   private async scan(bundle: string = ''): Promise<void> {
-    if (this.blocked()) return;
-    this.scanning = true;
+    if (!bundle && this.scanning) return;
+    if (bundle && TaskRegistry.get('app:' + bundle)) { this.toast('正在处理此应用'); return; }
+    if (!bundle) this.scanning = true;
     try {
       await RenewalService.updates(() => UpdateFlow.scan(this.context(), true, false, bundle));
       this.toast('检查完成');
     } catch (error) {
       this.toast(String(error).replace(/^Error: /, ''));
     } finally {
-      this.scanning = false; this.reload();
+      if (!bundle) this.scanning = false;
+      this.reload();
     }
   }
   private shortcut(row: Source): void {
@@ -646,7 +657,7 @@ struct Index {
     else this.scan(row.bundle);
   }
   private pause(row: Source): void {
-    this.action(async () => {
+    this.action('app:' + row.bundle, async () => {
       const db = new Updates(this.context());
       const current = db.find(row.bundle);
       if (!current || current.revision !== row.revision) throw new Error('订阅已变化，请重试');
@@ -672,7 +683,7 @@ struct Index {
     this.mobile = db.get('mobile') === 'yes';
   }
   private foregroundCheck(): void {
-    if (this.visible && !this.busy) this.checkSelf(false).catch(() => {});
+    if (this.visible && !this.actions.includes('identity')) this.checkSelf(false).catch(() => {});
   }
   private async checkSelf(manual: boolean): Promise<void> {
     if (this.selfChecking) { if (manual) this.toast('正在检查更新'); return; }
@@ -695,7 +706,7 @@ struct Index {
         if (manual) this.toast('安装器已是最新版本');
         return;
       }
-      if (!this.visible || (!manual && this.busy) || !Policy.remind(tag, LocalBundles.selfVersionName(), db.get('ignored'), manual)) return;
+      if (!this.visible || (!manual && this.actions.includes('identity')) || !Policy.remind(tag, LocalBundles.selfVersionName(), db.get('ignored'), manual)) return;
       const choice = await this.getUIContext().getPromptAction().showDialog({
         title: 'HAP调测安装器 ' + tag,
         message: (item.size / 1048576).toFixed(1) + ' MB\n\n' + item.notes,
@@ -725,29 +736,28 @@ struct Index {
     }
   }
   private resolveUpdate(row?: Source, changeChannel: boolean = false): void {
-    if (this.blocked()) return;
+    if (!row && this.resolving) return;
     const generation = this.generation;
     const expected = row?.bundle || this.addTarget;
     if (expected && this.progressFor(expected)) { this.toast('正在处理此应用'); return; }
     const active = (): boolean => this.visible && (generation === this.generation ||
       (!!row && !changeChannel && this.page() === '应用详情' && this.selected === row.bundle));
-    this.resolving = expected || 'new';
-    this.addError = '';
-    this.action(async () => {
+    this.action(expected ? 'app:' + expected : 'subscribe', async (task: TaskHandle) => {
+      if (!row) { this.resolving = task.id; this.addError = ''; }
       const context = this.context();
-      const db = new Updates(context);
+      const db = new Updates(context, task);
       const repo = row?.repo || Policy.repo(this.repo);
       const preview = row ? (changeChannel ? !row.preview : row.preview) : this.channel === 1;
       const ui = this.getUIContext();
-      const progress = expected ? new UpdateProgress(expected) : undefined;
+      const progress = expected ? new UpdateProgress(expected, task.id) : undefined;
       let item: Candidate;
       let job: InstallJob;
       try {
         item = await UpdateFlow.github(db, repo, preview, row?.pattern || '', ui);
-        if (!active()) return;
-        job = await UpdateFlow.inspect(context, item, expected, progress);
+        if (!task.active() || !active()) return;
+        job = await UpdateFlow.inspect(context, item, expected, progress, task);
       } catch (error) {
-        if (row && !changeChannel && active()) {
+        if (task.active() && row && !changeChannel && active()) {
           const message = cleanFailure(String(error));
           const current = db.find(row.bundle);
           if (current && current.revision === row.revision && message !== '已取消选择') {
@@ -763,8 +773,9 @@ struct Index {
       } finally { progress?.end(); }
       let staged = false;
       try {
-        if (!active()) return;
+        if (!task.active() || !active()) return;
         const source = item.source;
+        if (!expected && TaskRegistry.get('app:' + source.bundle)) throw new Error('正在处理此应用，请稍后重试');
         if (source.bundle === SELF_BUNDLE) throw new Error('请在「我的」中检查安装器更新');
         const previous = db.find(source.bundle);
         if (row && row.revision !== previous?.revision) throw new Error('订阅已变化，请重试');
@@ -775,6 +786,7 @@ struct Index {
           return;
         }
         if (!await UpdateFlow.trust(ui, item, previous) || !active()) return;
+        if (!expected && TaskRegistry.get('app:' + source.bundle)) throw new Error('正在处理此应用，请稍后重试');
         if ((db.find(source.bundle)?.revision || '') !== source.revision) throw new Error('订阅已变化，请重试');
         if (item.version && (!row || changeChannel || job.versionCode <= item.version)) {
           UpdateFlow.bind(db, item, undefined, !!previous?.paused && !previous.status && (!row || changeChannel));
@@ -786,12 +798,13 @@ struct Index {
         item.subscribe = true;
         if (!row && this.page() === '添加订阅') this.back();
         staged = true;
+        task.finish();
         await this.showUpdate(item);
       } finally { if (!staged) LocalImport.discardPreview(context, job); }
-    }).finally(() => { this.resolving = ''; });
+    });
   }
   private removeSource(row: Source): void {
-    this.action(async () => {
+    this.action('app:' + row.bundle, async () => {
       const result = await this.getUIContext().getPromptAction().showDialog({
         title: '移除订阅？', message: row.title + ' 将停止自动更新。已安装应用、数据和续签记录会保留。',
         buttons: [{ text: '取消', color: this.palette().textSecondary }, { text: '移除', color: this.palette().danger }] });
@@ -849,7 +862,7 @@ struct Index {
     Row({ space: 12 }) {
       Text(label).fontSize(16).fontColor(this.palette().text).layoutWeight(1)
       Toggle({ type: ToggleType.Switch, isOn: on }).selectedColor(this.palette().accent)
-        .enabled(!disabled && !this.busy).onChange(change)
+        .enabled(!disabled).onChange(change)
     }.width('100%').constraintSize({ minHeight: 58 }).padding({ left: 16, right: 12, top: 10, bottom: 10 })
   }
   @Builder private command(label: string, action: () => void, danger: boolean = false) {
@@ -954,7 +967,8 @@ struct Index {
   }
   @Builder private updatesPanel() {
     if (this.sources.length) {
-      SubscriptionList({ claimEntrance: () => this.claimList(2), desktop: this.desktop, records: this.records, rows: this.sources, selected: this.selected, dark: this.dark(), blocked: this.blocked(),
+      SubscriptionList({ claimEntrance: () => this.claimList(2), desktop: this.desktop, records: this.records, rows: this.sources, selected: this.selected, dark: this.dark(),
+        cancel: (bundle: string) => UpdateFlow.cancel(this.context(), bundle, this.progressFor(bundle)?.id || ''),
         showing: this.tab === 2 && (!this.page() || this.pane()), frames: this.frames, show: (bundle: string) => this.open('应用详情', bundle),
         run: (row: Source) => this.shortcut(row) })
     } else {
@@ -997,11 +1011,11 @@ struct Index {
       if (row.originalPath) {
         this.line()
         this.setting(RenewalPolicy.label(row.expiresAt, row.installedAt, this.leadDays), row.autoRenew, (on: boolean) => { this.toggle(row, on); },
-          this.scanning || (!!row.pendingJobId && !row.autoRenew))
+          this.actions.includes('app:' + row.bundleName) || (!!row.pendingJobId && !row.autoRenew))
         if (!row.expiresAt && !row.pendingJobId) {
           this.line()
           this.command('核对有效期', () => {
-            this.action(async () => {
+            this.action('app:' + row.bundleName, async () => {
               await InstallerSetup.waitForPreparation();
               await RenewalService.checkExpiry(this.context(), row);
               this.toast('已核对授权有效期');
@@ -1020,7 +1034,7 @@ struct Index {
     }.group()
     if (!row.autoRenew && row.lastError && !row.pendingJobId) {
       this.command('清除续签提示', () => {
-        this.action(async () => {
+        this.action('app:' + row.bundleName, async () => {
           await InstallationHistory.clearRenewalFailure(this.context(), row);
           this.toast('已清除续签提示');
         });
@@ -1040,6 +1054,10 @@ struct Index {
       this.line()
       if (this.progressFor(row.bundle)) {
         UpdateMeter({ frame: this.progressFor(row.bundle), dark: this.dark(), showing: this.page() === '应用详情' })
+        if (this.progressFor(row.bundle)?.cancellable) {
+          this.line()
+          this.command('取消', () => UpdateFlow.cancel(this.context(), row.bundle, this.progressFor(row.bundle)?.id || ''))
+        }
       } else {
         this.info('状态', HomeModel.status(row))
       }
@@ -1050,7 +1068,7 @@ struct Index {
       if (row.tag) {
         this.line()
         this.menu('查看 Release', row.tag, () => {
-          this.action(async () => {
+          this.action('release:' + row.bundle, async () => {
             await this.context().startAbility({ action: 'ohos.want.action.viewData',
               uri: 'https://github.com/' + row.repo + '/releases/tag/' + encodeURIComponent(row.tag) });
           });
@@ -1101,7 +1119,7 @@ struct Index {
     this.section('自动更新')
     if (app.bundle === SELF_BUNDLE) {
       Column() {
-        this.menu('检查更新', '官方正式版', () => { this.action(() => this.checkSelf(true)); })
+        this.menu('检查更新', '官方正式版', () => { this.action('self-check', () => this.checkSelf(true)); })
       }.group()
     } else if (app.source) {
       this.subscription(app.source)
@@ -1201,7 +1219,7 @@ struct Index {
       this.menu('高级设置', '', () => this.open('高级设置'))
       this.line()
       this.menu('重新体验引导', '', () => {
-        this.action(async () => {
+        this.action('welcome', async () => {
           await this.getUIContext().getRouter().pushUrl({ url: 'pages/Welcome', params: { replay: true } });
         });
       })
@@ -1212,11 +1230,11 @@ struct Index {
   }
   @Builder private retentionSetting() {
       this.setting('默认保存安装包并自动续签', this.retainAndRenew, (on: boolean) => {
-        this.action(async () => {
+        this.action('retention', async () => {
           await InstallationHistory.setDefaultRetention(this.context(), on);
           this.retainAndRenew = on;
         });
-      }, this.scanning)
+      }, this.actions.includes('retention'))
   }
   @Builder private networkSetting() {
       this.setting('允许移动网络自动下载', this.mobile, (on: boolean) => {
@@ -1234,7 +1252,7 @@ struct Index {
         .copyOption(CopyOptions.LocalDevice)
     }.width('100%').padding({ top: 24, bottom: 26 })
     Column() {
-      this.menu('检查更新', '', () => { this.action(() => this.checkSelf(true)); }, $r('sys.symbol.arrow_clockwise'))
+      this.menu('检查更新', '', () => { this.action('self-check', () => this.checkSelf(true)); }, $r('sys.symbol.arrow_clockwise'))
     }.group()
     Column() {
       this.menu('隐私声明', '', () => this.open('隐私声明'))
@@ -1260,7 +1278,7 @@ struct Index {
     Button(this.deletingCertificate === item.id ? '删除中…' : '删除', { type: ButtonType.Normal })
       .fontSize(14).fontColor(item.canDelete ? this.palette().danger : this.palette().textTertiary)
       .backgroundColor(this.palette().surface).borderRadius(14)
-      .enabled(item.canDelete && this.deletingCertificate !== item.id && !this.blocked())
+      .enabled(item.canDelete && this.deletingCertificate !== item.id && !this.actions.includes('identity'))
       .clickEffect(Motion.press(this.quiet)).onClick(() => { this.deleteCertificate(item); })
   }
   @Builder private settingsPanel() {
@@ -1510,13 +1528,13 @@ struct Index {
             }
           }.height(38).clickEffect(Motion.press(this.quiet))
             .padding({ left: 12, right: 12 }).backgroundColor(this.palette().accentSoft).fontColor(this.palette().accent)
-            .enabled(!this.blocked()).onClick(() => { this.scan(); })
+            .enabled(!this.scanning).onClick(() => { this.scan(); })
         }
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.plus')).fontColor([this.palette().accent]).fontSize(21)
         }.width(42).height(42).clickEffect(Motion.press(this.quiet)).accessibilityText('添加订阅').backgroundColor(this.palette().surface)
           .onClick(() => this.open('添加订阅'))
-      } else if (this.busy && this.tab === index && (!this.page() || this.pane()) && !this.quiet) { LoadingProgress().width(24).height(24).color(this.palette().accent) }
+      } else if (this.actions.includes('identity') && this.tab === index && (!this.page() || this.pane()) && !this.quiet) { LoadingProgress().width(24).height(24).color(this.palette().accent) }
     }.opacity(this.entrance).translate({ y: 12 * (1 - this.entrance) })
       .width('100%').padding({ top: this.top + 16, bottom: 20, left: 6, right: 4 })
   }
@@ -1650,7 +1668,7 @@ struct Index {
           .onClick(() => this.back())
         Text(detail ? '应用详情' : this.licenseTitle || this.pageTitle()).fontSize(22).fontWeight(FontWeight.Bold)
           .fontColor(this.palette().text).layoutWeight(1).minFontSize(16).maxFontSize(22).maxLines(1)
-        if ((this.busy || this.scanning) && !this.quiet && (this.page() === '应用详情') === detail) { LoadingProgress().width(24).height(24).color(this.palette().accent) }
+        if ((this.actions.includes('identity') || this.scanning) && !this.quiet && (this.page() === '应用详情') === detail) { LoadingProgress().width(24).height(24).color(this.palette().accent) }
       }.width('100%').padding({ top: this.top + (this.desktop ? 16 : 10), bottom: this.desktop ? 20 : 14, left: this.gap(), right: this.gap() })
       if (!detail && this.page() === '开放源代码许可') {
         LicenseReader({ title: $licenseTitle, dark: this.dark(), bottom: this.bottom })

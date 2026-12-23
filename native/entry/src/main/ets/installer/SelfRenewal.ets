@@ -1,3 +1,5 @@
+import { Updates } from '../updates/Updates';
+import { Deadline } from '../jobs/Deadline';
 import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { bundleManager, common } from '@kit.AbilityKit';
 import { fileIo, fileUri, hash } from '@kit.CoreFileKit';
@@ -27,19 +29,15 @@ export class SelfRenewal {
     const path = context.cacheDir + '/self-original-' + version + '.hap';
     try {
       const root = 'https://github.com/houzijun3/hap-debug-installer/releases/download/v' + version + '/';
-      const sums = await client.request(root + 'SHA256SUMS', { method: http.RequestMethod.GET,
-        expectDataType: http.HttpDataType.STRING, readTimeout: 30000, connectTimeout: 15000 });
+      const sums = await Deadline.wait(() => client.request(root + 'SHA256SUMS', { method: http.RequestMethod.GET,
+        expectDataType: http.HttpDataType.STRING, readTimeout: 20000, connectTimeout: 15000 }), 20000, '校验清单请求超时');
       if (sums.responseCode !== 200) throw new Error('当前版本发布原包暂不可用，请手动导入');
       const name = 'hap-debug-installer-' + version + '-unsigned.hap';
       const line = String(sums.result).split('\n').find((item: string) => item.trim().endsWith(name));
       const expected = line?.trim().split(/\s+/)[0] ?? '';
       if (!/^[a-fA-F0-9]{64}$/.test(expected)) throw new Error('发布原包校验清单无效');
-      const reply = await client.request(root + name, { method: http.RequestMethod.GET,
-        expectDataType: http.HttpDataType.ARRAY_BUFFER, maxLimit: 100 * 1024 * 1024,
-        readTimeout: 120000, connectTimeout: 15000 });
-      if (reply.responseCode !== 200 || !(reply.result instanceof ArrayBuffer)) throw new Error('原包下载失败');
-      SigningIdentityRecovery.writeFile(path, reply.result);
-      if ((await hash.hash(path, 'sha256')).toLowerCase() !== expected.toLowerCase()) throw new Error('发布原包摘要不匹配');
+      const original = await new Updates(context).download(root + name, expected.toLowerCase());
+      fileIo.copyFileSync(original, path);
       return path;
     } catch (error) {
       if (fileIo.accessSync(path)) fileIo.unlinkSync(path);

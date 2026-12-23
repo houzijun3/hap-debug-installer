@@ -1,3 +1,4 @@
+import { Deadline } from '../jobs/Deadline';
 import { connection } from '@kit.NetworkKit';
 import { DeviceInstallTarget } from './DeviceInstallTarget';
 
@@ -53,7 +54,16 @@ export class DeviceNetwork {
   }
   static refresh():Promise<boolean>{
     if(DeviceNetwork.flight)return DeviceNetwork.flight;
-    const flight=DeviceNetwork.read();DeviceNetwork.flight=flight;
+    const revision = DeviceNetwork.generation + 1;
+    const flight = Deadline.wait(() => DeviceNetwork.read(), 3000, '网络状态查询超时').catch(() => {
+      if (revision === DeviceNetwork.generation) {
+        DeviceNetwork.generation++;
+        DeviceNetwork.ids.clear();
+        DeviceNetwork.publish(false);
+      }
+      return false;
+    });
+    DeviceNetwork.flight=flight;
     flight.finally(()=>{if(DeviceNetwork.flight===flight)DeviceNetwork.flight=undefined;
       if(DeviceNetwork.pendingRefresh){DeviceNetwork.pendingRefresh=false;DeviceNetwork.requestRefresh();}}).catch(()=>{});
     return flight;

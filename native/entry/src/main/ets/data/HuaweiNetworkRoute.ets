@@ -1,3 +1,4 @@
+import { Deadline } from '../jobs/Deadline';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { util } from '@kit.ArkTS';
 import { connection, http } from '@kit.NetworkKit';
@@ -156,7 +157,7 @@ async function send(url: string, options: http.HttpRequestOptions, proxy?: boole
   const request = http.createHttp();
   try {
     let response: http.HttpResponse;
-    try { response = await request.request(url, options); }
+    try { response = await Deadline.wait(() => request.request(url, options), 25000, '华为服务请求超时，请重试'); }
     catch (error) {
       PrivacyConsent.assertBusinessAllowed();
       throw error as Error;

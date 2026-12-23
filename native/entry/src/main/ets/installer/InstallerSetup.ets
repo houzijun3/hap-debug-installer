@@ -52,12 +52,15 @@ export class InstallerSetup {
     try { await InstallerSetup.prepare(context); }
     catch (_) { AppStorage.setOrCreate<string>('identityStatus', '暂时无法读取签名身份'); }
     if (!RenewalService.paused()) {
-      await RenewalService.run(context).catch(() => {
-        AppStorage.setOrCreate<string>('selfStatus', '续签检查未完成，请稍后重试');
-      });
+      let updates = Promise.resolve();
       try {
-        if (new Updates(context).list().length) await RenewalService.updates(() => UpdateFlow.scan(context, false, restored));
-      } catch (_) { /* An interactive request owns the queue. */ }
+        if (new Updates(context).list().length) {
+          updates = RenewalService.updates(() => UpdateFlow.scan(context, false, restored)).catch(() => {});
+        }
+      } catch (_) { /* Retry when preferences are available. */ }
+      await Promise.all([updates, RenewalService.run(context, undefined, updates).catch(() => {
+        AppStorage.setOrCreate<string>('selfStatus', '续签检查未完成，请稍后重试');
+      })]);
     }
   }
   static async logout(context: common.UIAbilityContext): Promise<void> {

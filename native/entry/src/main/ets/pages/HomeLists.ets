@@ -151,7 +151,7 @@ export struct SubscriptionList {
   private progressFor(bundle: string): UpdateFrame | undefined {
     return this.frames.find((frame: UpdateFrame) => frame.bundle === bundle);
   }
-  @Prop blocked: boolean = false;
+  cancel: (bundle: string) => void = () => {};
   show: (bundle: string) => void = () => {};
   run: (row: Source) => void = () => {};
   private colors(): Palette { return Palette.forMode(this.dark); }
@@ -189,11 +189,14 @@ export struct SubscriptionList {
         }.layoutWeight(1).alignItems(HorizontalAlign.Start)
       }.layoutWeight(1).padding({ top: this.desktop ? 9 : 14, bottom: this.desktop ? 9 : 14 })
         .accessibilitySelected(this.selected === cell.item.bundle).clickEffect(Motion.press(this.quiet)).focusable(true).hoverEffect(HoverEffect.Highlight).onClick(() => this.show(cell.item.bundle))
-      if (!this.progressFor(cell.item.bundle) && HomeModel.shortcut(cell.item)) {
+      if (this.progressFor(cell.item.bundle)?.cancellable) {
+        Button('取消').height(36).fontSize(14).fontColor(this.colors().accent)
+          .backgroundColor(this.colors().accentSoft).onClick(() => this.cancel(cell.item.bundle))
+      } else if (!this.progressFor(cell.item.bundle) && HomeModel.shortcut(cell.item)) {
         Button(HomeModel.shortcut(cell.item)).labelStyle({ maxLines: 1, minFontSize: 11, maxFontSize: 14 })
           .padding({ left: 12, right: 12 }).height(36).constraintSize({ maxWidth: '36%' })
           .backgroundColor(this.colors().accentSoft).fontColor(this.colors().accent)
-          .enabled(!this.blocked).onClick(() => this.run(cell.item))
+          .onClick(() => this.run(cell.item))
       } else {
         SymbolGlyph($r('sys.symbol.chevron_right')).fontColor([this.colors().textTertiary]).fontSize(14)
           .onClick(() => this.show(cell.item.bundle))

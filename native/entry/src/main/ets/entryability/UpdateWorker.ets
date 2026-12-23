@@ -1,3 +1,4 @@
+import { TaskOwner, TaskRegistry } from '../jobs/TaskRegistry';
 import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { WorkSchedulerExtensionAbility, workScheduler } from '@kit.BackgroundTasksKit';
 import { UpdateProgress } from '../updates/UpdateProgress';
@@ -8,33 +9,38 @@ import { InstallerRuntime } from '../installer/InstallerRuntime';
 import { RenewalService } from '../installer/RenewalService';
 
 export default class UpdateWorker extends WorkSchedulerExtensionAbility {
-  private progress?: UpdateProgress;
-  private stopped: boolean = false;
+  private owner?: TaskOwner;
   onWorkStart(_work: workScheduler.WorkInfo): void {
     DeviceEnvironment.initialize();
-    this.stopped = false;
-    this.run().catch(() => {});
+    this.owner?.stop();
+    const owner = new TaskOwner();
+    this.owner = owner;
+    this.run(owner).catch(() => {}).finally(() => {
+      if (this.owner === owner) this.owner = undefined;
+    });
   }
-  onWorkStop(_work: workScheduler.WorkInfo): void { this.stopped = true; this.progress?.end(); }
-  private async run(): Promise<void> {
+  onWorkStop(_work: workScheduler.WorkInfo): void { this.owner?.stop(); }
+  private async run(owner: TaskOwner): Promise<void> {
     const db = new Updates(this.context);
     const ui = InstallerRuntime.owner();
     if (ui) {
-      if (!this.stopped && !RenewalService.paused()) await RenewalService.run(ui).catch(() => {});
-      if (this.stopped || InstallerRuntime.owner() !== ui) return;
-      await RenewalService.updates(() => UpdateFlow.scan(ui));
+      if (owner.stopped || RenewalService.paused()) return;
+      const updates = RenewalService.updates(() => UpdateFlow.scan(ui, false, false, '', owner)).catch(() => {});
+      await Promise.all([updates, RenewalService.run(ui, owner, updates).catch(() => {})]);
       return;
     }
     // A cold extension has no UIAbility signing context. Pre-fetch verified
     // assets and leave submission to the next authorized runtime.
     for (const row of db.list()) {
-      if (this.stopped || InstallerRuntime.owner()) return;
-      if (row.paused || (row.retry ? row.retry > Date.now() : row.checked + PERIOD > Date.now())) continue;
-      const progress = new UpdateProgress(row.bundle);
-      this.progress = progress;
+      if (owner.stopped || InstallerRuntime.owner()) return;
+      if (row.paused || db.deferred(row.bundle) || (row.retry ? row.retry > Date.now() : row.checked + PERIOD > Date.now())) continue;
+      const handle = TaskRegistry.begin('app:' + row.bundle, owner);
+      if (!handle) continue;
+      const progress = new UpdateProgress(row.bundle, handle.id);
       try {
-        const item = await UpdateFlow.github(db, row.repo, row.preview, row.pattern);
-        if (this.stopped || InstallerRuntime.owner() || db.find(row.bundle)?.revision !== row.revision) continue;
+        const transfer = new Updates(this.context, handle);
+        const item = await UpdateFlow.github(transfer, row.repo, row.preview, row.pattern);
+        if (owner.stopped || InstallerRuntime.owner() || db.find(row.bundle)?.revision !== row.revision) continue;
         row.tag = item.source.tag;
         row.notes = item.source.notes;
         row.latest = row.tag;
@@ -46,7 +52,7 @@ export default class UpdateWorker extends WorkSchedulerExtensionAbility {
         } else if (row.seen !== item.digest) {
           row.retry = Date.now();
           row.status = '等待安装器恢复';
-          if (await db.network()) await db.download(item.url, item.digest, item.size, progress);
+          if (await transfer.network()) await transfer.download(item.url, item.digest, item.size, progress);
           else row.status = DeviceEnvironment.waitNetwork();
         }
       } catch (error) {
@@ -54,9 +60,9 @@ export default class UpdateWorker extends WorkSchedulerExtensionAbility {
         row.retry = Date.now() + 60000;
       } finally {
         progress.end();
-        if (this.progress === progress) this.progress = undefined;
+        handle.finish();
       }
-      if (!this.stopped && !InstallerRuntime.owner() && db.find(row.bundle)?.revision === row.revision) db.save(row);
+      if (!handle.cancelled && !owner.stopped && !InstallerRuntime.owner() && db.find(row.bundle)?.revision === row.revision) db.save(row);
     }
   }
 }

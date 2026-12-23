@@ -1,8 +1,8 @@
 # HAP调测安装器
 
-用于 HarmonyOS 手机、平板和电脑的本机调测安装工具。基于 [QSStore](https://github.com/thx853068675-dev/QSStore) 独立维护，主体按 [AGPL-3.0-only](LICENSE) 开源。独立应用调用公开接口享有豁免。[SDK 和示例](sdk/) 采用 MIT，允许商业及闭源接入。历史版本许可不变。
+用于 HarmonyOS 手机、平板和电脑的本机调测安装工具。基于 [QSStore](https://github.com/thx853068675-dev/QSStore) 独立维护，主体按 [AGPL-3.0-only](LICENSE) 开源。独立应用享有[公开接口调用豁免](ADDITIONAL-PERMISSIONS.md)。[SDK 和示例](sdk/) 采用 MIT，允许商业及闭源接入。历史版本许可不变。
 
-0.1.31 优化华为中国站网络连接，登录、签名和续签时自动优先选择中国内地出口。
+0.1.32 新增单项取消和网络、设备查询超时，优化多应用并行处理，规范开源许可声明。
 
 发布包未签名，首次安装请先阅读[使用与恢复说明](USAGE.md)。
 

@@ -1,3 +1,4 @@
+import { Deadline } from './Deadline';
 import { InstallTaskState } from './InstallTaskState';
 import { InstallReconnect } from './InstallReconnect';
 import { InstallConfirmation } from './InstallConfirmation';
@@ -9,6 +10,7 @@ import { JobCancellation } from './JobCancellation';
 import { BackgroundInstallTask } from './BackgroundInstallTask';
 import { I18n } from '../data/I18n';
 import { InstallScheduling } from './InstallScheduling';
+import { TaskRegistry } from './TaskRegistry';
 import { InstallResourceQueue } from './InstallResourceQueue';
 
 /**
@@ -22,19 +24,8 @@ import { InstallResourceQueue } from './InstallResourceQueue';
  * 页面只负责调用，不再自己充当锁。
  */
 export class JobScheduler {
-  private static resources: InstallResourceQueue = new InstallResourceQueue();
+  private static resources: InstallResourceQueue = TaskRegistry.resources;
   private static resourceWaiting: Set<string> = new Set();
-  private static lanes: Map<string, Promise<void>> = new Map();
-  private static slots: number = 0;
-  private static waiters: Array<() => void> = [];
-  private static acquireSlot(): Promise<void> | undefined {
-    if (JobScheduler.slots < 3) { JobScheduler.slots++; return; }
-    return new Promise<void>((resolve) => JobScheduler.waiters.push(resolve));
-  }
-  private static releaseSlot(): void {
-    const next = JobScheduler.waiters.shift();
-    if (next) next(); else JobScheduler.slots--;
-  }
   private static reserved: Set<string> = new Set<string>();
   private static inFlight: Set<string> = new Set<string>();
   private static queueWakeup: (() => void) | undefined = undefined;
@@ -54,23 +45,28 @@ export class JobScheduler {
   private static cleanup: Map<string, () => Promise<void>> = new Map();
   private static cancelWaiters: Map<string, () => void> = new Map();
 
+  private static async markCancelled(store: JobStore, job: InstallJob): Promise<void> {
+    await store.cancel(job);
+  }
+
   static async cancel(context: common.UIAbilityContext, store: JobStore, job: InstallJob): Promise<void> {
     const running = JobScheduler.isRunning(job.id);
-    InstallReconnect.clear(job.id);
-    InstallConfirmation.clear(job.id);
-    const marking = store.cancel(job);
+    try { InstallReconnect.clear(job.id); } catch (_) {}
+    try { InstallConfirmation.clear(job.id); } catch (_) {}
+    const marking = JobScheduler.markCancelled(store, job);
     const clean = async (): Promise<void> => {
       await marking;
       await store.cleanupCancelled(context, job.id);
     };
     if (running) JobScheduler.cleanup.set(job.id, clean);
-    await marking;
-    JobScheduler.resources.cancel(job.id);
-    JobScheduler.cancelWaiters.get(job.id)?.();
-    await store.stopTransfer(context, job);
-    if (!running) {
-      await clean();
-      JobCancellation.clear(job.id);
+    try {
+      JobScheduler.resources.cancel(job.id);
+      JobScheduler.cancelWaiters.get(job.id)?.();
+      await marking;
+      await store.stopTransfer(context, job);
+      if (!running) await clean();
+    } finally {
+      if (!running) JobCancellation.clear(job.id);
     }
   }
 
@@ -121,45 +117,46 @@ export class JobScheduler {
       throw new Error(JobScheduler.stillFinishing(jobId) ?
         I18n.t('上一次执行仍在收尾，请稍候再试') : '该安装任务正在执行，未重复启动');
     }
-    const previous = JobScheduler.lanes.get(lane);
+    const task = TaskRegistry.job(jobId);
+    task?.check();
+    task?.started();
     JobScheduler.reserved.add(jobId);
-    let release: () => void = () => {};
-    const tail = new Promise<void>((resolve: () => void) => { release = resolve; });
-    JobScheduler.lanes.set(lane, tail);
-    if (previous) await previous;
-    const permit=legacySlot ? JobScheduler.acquireSlot() : undefined;
-    if (permit) await permit;
-    JobScheduler.reserved.delete(jobId);
-    JobScheduler.inFlight.add(jobId);
-    InstallTaskState.setRunning(jobId, true);
-    let timer: number = -1;
-    // 放在微任务内调用，同步抛错也会经过 finally，避免留下永久锁。
+    let timer = -1;
     const work = Promise.resolve().then(async () => {
-      JobCancellation.assertActive(jobId);
-      await BackgroundInstallTask.acquire(jobId);
-      JobCancellation.assertActive(jobId);
-      return body();
-    }).finally(async () => {
-      if (timer >= 0) clearTimeout(timer);
-      const clean = JobScheduler.cleanup.get(jobId);
-      if (clean !== undefined) {
-        try { await clean(); } catch (_) {}
+      let lanePermit: (() => void) | undefined;
+      let slot: (() => void) | undefined;
+      try {
+        JobCancellation.assertActive(jobId);
+        if (legacySlot) {
+          lanePermit = await JobScheduler.resources.acquire('lane:' + lane, jobId, true, 1);
+          JobCancellation.assertActive(jobId);
+          slot = await JobScheduler.resources.acquire('legacy', jobId, true, 3);
+        }
+        JobCancellation.assertActive(jobId);
+        JobScheduler.reserved.delete(jobId);
+        JobScheduler.inFlight.add(jobId);
+        InstallTaskState.setRunning(jobId, true);
+        await Deadline.wait(() => BackgroundInstallTask.acquire(jobId), 8000, '等待后台任务超时');
+        JobCancellation.assertActive(jobId);
+        return await body();
+      } finally {
+        if (timer >= 0) clearTimeout(timer);
+        const clean = JobScheduler.cleanup.get(jobId);
+        try { await clean?.(); } catch (_) {}
+        try { await Deadline.wait(() => BackgroundInstallTask.release(jobId), 8000, '结束后台任务超时'); } catch (_) {}
         JobScheduler.cleanup.delete(jobId);
-      }
-      JobScheduler.inFlight.delete(jobId);
-      JobScheduler.timedOut.delete(jobId);
-      JobScheduler.cancelWaiters.delete(jobId);
-      JobScheduler.resourceWaiting.delete(jobId);
-      InstallTaskState.setWaiting?.(jobId, '');
-      JobCancellation.clear(jobId);
-      InstallTaskState.setRunning(jobId, false);
-      // 超时或取消只结束界面等待，保活一直保留到真实执行和残留清理退出。
-      try { await BackgroundInstallTask.release(jobId); }
-      finally {
-        if (legacySlot) JobScheduler.releaseSlot();
-        release();
-        if (JobScheduler.lanes.get(lane) === tail) JobScheduler.lanes.delete(lane);
-        JobScheduler.requestQueue();
+        JobScheduler.reserved.delete(jobId);
+        JobScheduler.inFlight.delete(jobId);
+        JobScheduler.timedOut.delete(jobId);
+        JobScheduler.cancelWaiters.delete(jobId);
+        JobScheduler.resourceWaiting.delete(jobId);
+        try { JobCancellation.clear(jobId); } catch (_) {}
+        try { InstallTaskState.setWaiting?.(jobId, ''); } catch (_) {}
+        try { InstallTaskState.setRunning(jobId, false); } catch (_) {}
+        slot?.();
+        lanePermit?.();
+        task?.drained();
+        try { JobScheduler.requestQueue(); } catch (_) {}
       }
     });
     const timeout = new Promise<T>((_resolve, reject) => {
@@ -177,7 +174,9 @@ export class JobScheduler {
           return;
         }
         JobScheduler.timedOut.add(jobId);
-        InstallTaskState.setRunning(jobId, true, true);
+        task?.cancel();
+        JobScheduler.resources.cancel(jobId);
+        try { InstallTaskState.setRunning(jobId, true, true); } catch (_) {}
         reject(new Error(I18n.t('等待设备响应超时，本次执行仍在收尾，请勿重复安装')));
       };
       timer = setTimeout(tick, Math.min(1000, remaining));
@@ -208,8 +207,10 @@ export class JobScheduler {
 
   /** Job ownership survives every phase; downloads consume no device or signing permit. */
   static runPipeline<T>(job: InstallJob, body: () => Promise<T>): Promise<T> {
+    const bundle = job.bundleName || job.catalogBundleName;
+    const scope = bundle ? InstallScheduling.device(job) + ':' + bundle : InstallScheduling.lane(job);
     return JobScheduler.runExclusive(job.id, () => JobScheduler.resource(job,
-      'flow:' + InstallScheduling.lane(job), 1, () => JobScheduler.resource(job,
+      'flow:' + scope, 1, () => JobScheduler.resource(job,
         'flows:' + InstallScheduling.source(job), 3, body, I18n.t('等待执行资源')),
       I18n.t('等待前一任务')), JobScheduler.DOWNLOAD_TIMEOUT_MS + JobScheduler.INSTALL_TIMEOUT_MS,
     'pipeline:' + job.id, false);
@@ -217,6 +218,8 @@ export class JobScheduler {
 
   static async resource<T>(job: InstallJob, key: string, capacity: number,
     body: () => Promise<T>, label: string): Promise<T> {
+    if (JobScheduler.timedOut.has(job.id)) throw new Error('任务超时，请重试');
+    TaskRegistry.job(job.id)?.check();
     JobCancellation.assertActive(job.id);
     let release: (() => void) | undefined;
     try {
@@ -226,12 +229,13 @@ export class JobScheduler {
       });
       JobScheduler.resourceWaiting.delete(job.id);
       InstallTaskState.setWaiting?.(job.id, '');
+      TaskRegistry.job(job.id)?.check();
       JobCancellation.assertActive(job.id);
       return await body();
     } finally {
       JobScheduler.resourceWaiting.delete(job.id);
-      InstallTaskState.setWaiting?.(job.id, '');
       release?.();
+      try { InstallTaskState.setWaiting?.(job.id, ''); } catch (_) {}
     }
   }
 }

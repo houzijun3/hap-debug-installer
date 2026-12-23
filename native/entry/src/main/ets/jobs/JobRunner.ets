@@ -1,3 +1,5 @@
+import { TaskRegistry } from './TaskRegistry';
+import { Deadline } from '../jobs/Deadline';
 import { FailureKind, InstallJob, InstallStage, RecoveryEvidence } from './InstallJob';
 import { ClassifiedFailure } from '../data/ServiceFailure';
 import { JobScheduler } from './JobScheduler';
@@ -194,6 +196,9 @@ export class JobRunner {
         await this.advance(job, InstallStage.WAITING_DEVICE);
         return;
       }
+      if (valid && !valid()) throw new JobFailure(FailureKind.TRANSIENT, '准备状态已变化，请重新检查');
+      if (JobScheduler.stillFinishing(job.id)) throw new JobFailure(FailureKind.TRANSIENT, '安装准备超时，请重试');
+      TaskRegistry.job(job.id)?.commit();
       await this.advance(job, InstallStage.INSTALLING);
     }
     if (job.stage === InstallStage.INSTALLING) {
@@ -270,7 +275,8 @@ export class JobRunner {
       let current = -1;
       let queryFailure: JobFailure | undefined;
       try {
-        current = await this.runtime.installedVersion(job.bundleName);
+        current = await Deadline.wait(() => this.runtime.installedVersion(job.bundleName),
+          deadline - Date.now(), '安装结果核对超时');
       } catch (error) {
         queryFailure = error instanceof JobFailure ? error :
           new JobFailure(FailureKind.TRANSIENT, I18n.t('安装结果暂时无法核实：') + String(error));
@@ -280,8 +286,8 @@ export class JobRunner {
           ++queryFailures > 2 || Date.now() >= deadline) throw queryFailure;
       }
       if (current === job.versionCode) {
-        const confirmed = job.renewalRequestedAt > 0 ? await this.runtime.confirmRenewal(job) :
-          (job.appId > 0 && job.reinstallRequired ? await this.runtime.confirmReplacement?.(job) ?? false : true);
+        const confirmed = await Deadline.wait(async () => job.renewalRequestedAt > 0 ? await this.runtime.confirmRenewal(job) :
+          (job.appId > 0 && job.reinstallRequired ? await this.runtime.confirmReplacement?.(job) ?? false : true), deadline - Date.now(), '安装结果核对超时');
         if (confirmed) return true;
       }
       if (Date.now() >= deadline) {

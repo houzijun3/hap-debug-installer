@@ -1,4 +1,5 @@
 import { IdentityAuthority } from './IdentityAuthority';
+import { IdentityRole } from './IdentityRole';
 import { IdentitySyncService } from './IdentitySyncService';
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
@@ -34,6 +35,13 @@ export enum EnrollmentOutcome {
 export class EnrollmentResult {
   outcome: EnrollmentOutcome = EnrollmentOutcome.RESTORED;
   identity: LocalSigningIdentity = new LocalSigningIdentity();
+}
+
+export class RotationCertificate {
+  id: string = '';
+  name: string = '';
+  expiry: number = 0;
+  fingerprint: string = '';
 }
 
 type RotationGuard = (certId: string, fingerprint: string) => Promise<boolean>;
@@ -110,6 +118,7 @@ export class SigningIdentityRecovery {
     SigningIdentityRecovery.writeFile(dir + '/cert-' + target.certId + '.cer', certificate);
     // Commit intent before either rename. A restart can safely finish both.
     await store.put('shared:' + scope, true);
+    await store.put('shared-source:' + scope, 'import');
     await store.put('generation:' + scope, generation);
     await store.put('shared-cert:' + scope, target.certId);
     await store.put('import-scope', scope);
@@ -554,7 +563,7 @@ export class SigningIdentityRecovery {
     const leaves = JSON.parse(await store.get('rotated:' + scope, '[]') as string) as string[];
     const journal = await store.get('rotation:' + scope, '') as string;
     if (journal) {
-      const old = (await SigningIdentityRecovery.owned(context, scope))[journal.replace(/^released:/, '')];
+      const old = (await IdentityRole.claims(store, scope))[journal.replace(/^released:/, '')];
       if (old && !leaves.includes(old)) leaves.push(old);
     }
     return leaves;
@@ -563,17 +572,76 @@ export class SigningIdentityRecovery {
   static async role(context: common.UIAbilityContext, account: DeveloperAccount): Promise<string> {
     const scope = SigningIdentityRecovery.scope(account);
     const store = await preferences.getPreferences(context, INDEX_NAME);
-    if (await store.get('rotation:' + scope, '')) return '换证待核对';
     const identity = await SigningIdentityRecovery.load(context, account, true);
-    if (!identity) return '尚未绑定';
-    const receipts = await SigningIdentityRecovery.owned(context, scope);
-    return receipts[identity.certId] === certificateFingerprint(identity.certificatePath) &&
-      !await store.get('shared:' + scope, false) ? '主设备' : '共享设备';
+    return IdentityRole.describe(store, scope, identity?.certId ?? '',
+      identity ? certificateFingerprint(identity.certificatePath) : '');
   }
 
   static async shared(context: common.UIAbilityContext, account: DeveloperAccount): Promise<boolean> {
     const store = await preferences.getPreferences(context, INDEX_NAME);
-    return await store.get('shared:' + SigningIdentityRecovery.scope(account), false) === true;
+    return IdentityRole.shared(store, SigningIdentityRecovery.scope(account));
+  }
+
+  static async rotationCertificates(context: common.UIAbilityContext,
+    account: DeveloperAccount): Promise<RotationCertificate[]> {
+    const current = await SigningIdentityRecovery.load(context, account, true);
+    if (!current) throw new Error('请先恢复签名身份');
+    const store = await preferences.getPreferences(context, INDEX_NAME);
+    const scope = SigningIdentityRecovery.scope(account);
+    if (await IdentityRole.shared(store, scope) || await store.get('remote-bound:' + scope, '') ||
+      await store.get('remote-pending:' + scope, '') || await store.get('coord:' + scope, '') ||
+      await IdentityRole.needsRegistration(store, scope)) {
+      throw new Error('请通过主设备管理核对身份');
+    }
+    const agc = new AgcClient(account);
+    const rows = await agc.certificates();
+    const results: RotationCertificate[] = [];
+    const probe = SigningIdentityRecovery.materialDir(context) + '/selection.cer.part';
+    try {
+      for (const row of rows.filter(item => Number(item['certType']) === 1)) {
+        if (!/^\d{1,64}$/.test(String(row['id']))) continue;
+        const bytes = await SigningIdentityRecovery.downloadNewCertificate(agc, row);
+        SigningIdentityRecovery.writeFile(probe, bytes);
+        if (!keyMatchesCertificate(current.privateKeyPath, probe)) continue;
+        const item = new RotationCertificate();
+        item.id = String(row['id']);
+        item.name = String(row['certName'] ?? '').trim() || '调试证书 ' + item.id.slice(-6);
+        item.expiry = SigningIdentityRecovery.expirySeconds(row['expireTime']);
+        item.fingerprint = certificateFingerprint(probe);
+        results.push(item);
+      }
+    } finally { if (fileIo.accessSync(probe)) fileIo.unlinkSync(probe); }
+    if (!results.length) throw new Error('未找到与本机身份匹配的调试证书');
+    return results;
+  }
+
+  // Called under the same exclusive lock as identity transfer and certificate renewal.
+  static async bindRotation(context: common.UIAbilityContext, account: DeveloperAccount,
+    selected: RotationCertificate): Promise<void> {
+    if (!SigningIdentityRecovery.transferring) throw new Error('请通过主设备管理选择证书');
+    const matches = await SigningIdentityRecovery.rotationCertificates(context, account);
+    const candidate = matches.find(item => item.id === selected.id && item.fingerprint === selected.fingerprint);
+    if (!candidate) throw new Error('证书信息已变化，请重新选择');
+    const current = await SigningIdentityRecovery.load(context, account, true);
+    if (!current) throw new Error('请先恢复签名身份');
+    const agc = new AgcClient(account);
+    const rows = await agc.certificates();
+    const targets = rows.filter(row => String(row['id']) === candidate.id && Number(row['certType']) === 1);
+    if (targets.length !== 1) throw new Error('证书信息已变化，请重新选择');
+    const bytes = await SigningIdentityRecovery.downloadNewCertificate(agc, targets[0]);
+    const probe = SigningIdentityRecovery.materialDir(context) + '/binding.cer.part';
+    try {
+      SigningIdentityRecovery.writeFile(probe, bytes);
+      if (!keyMatchesCertificate(current.privateKeyPath, probe) || certificateFingerprint(probe) !== candidate.fingerprint) {
+        throw new Error('证书信息已变化，请重新选择');
+      }
+    } finally { if (fileIo.accessSync(probe)) fileIo.unlinkSync(probe); }
+    const identity = await SigningIdentityRecovery.switchTo(context, account, current, candidate.id, bytes,
+      candidate.name, SigningIdentityRecovery.expirySeconds(targets[0]['expireTime']));
+    if (certificateFingerprint(identity.certificatePath) !== candidate.fingerprint) throw new Error('证书信息已变化，请重新选择');
+    const store = await preferences.getPreferences(context, INDEX_NAME);
+    await IdentityRole.grant(store, SigningIdentityRecovery.scope(account), identity.certId, candidate.fingerprint, 'selection');
+    SigningIdentityRecovery.notifyChanged();
   }
 
   // The binding is the current local certificate plus a creation receipt.
@@ -584,7 +652,7 @@ export class SigningIdentityRecovery {
     const index = await preferences.getPreferences(context, INDEX_NAME);
     const journal = 'rotation:' + scope;
     const id = current.certId;
-    const fp = (await SigningIdentityRecovery.owned(context, scope))[id];
+    const fp = (await IdentityRole.claims(index, scope))[id];
     if (!account.userId || !account.teamId || scope !== SigningIdentityRecovery.scope(account) ||
       await index.get(journal, '') || await index.get('shared:' + scope, false) ||
       !/^[A-F0-9]{64}$/.test(fp ?? '') || certificateFingerprint(current.certificatePath) !== fp) {
@@ -611,7 +679,7 @@ export class SigningIdentityRecovery {
       await index.get('deleting-cert', '') === 'pending:' + account.userId + ':' + id) {
       throw new Error('请先核对关联应用和待处理任务');
     }
-    if (await index.get('coord:' + scope, '')) await IdentityAuthority.reserve(index, scope, 'delete:' + id);
+    await IdentityAuthority.reserve(index, scope, 'delete:' + id);
     await index.put(journal, id);
     await index.flush();
     await SigningIdentityRecovery.beginCertificateDeletion(context, account, id);
@@ -795,7 +863,7 @@ export class SigningIdentityRecovery {
 
     const agc = new AgcClient(account);
     const rows = await agc.certificates();
-    const owned = await SigningIdentityRecovery.owned(context, scope);
+    const owned = await IdentityRole.claims(index, scope);
     const managed = rows.filter(row => Number(row['certType']) === 1 &&
       (owned[String(row['id'])] || /^(qingqi-debug|hdi-main)(-|$)/i.test(String(row['certName'] ?? ''))));
     if (!fileIo.accessSync(privateKeyPath) && (stored || shared || managed.length || adding || rotating)) {
@@ -897,14 +965,7 @@ export class SigningIdentityRecovery {
       }
       const id = String(match['id']);
       const outcome = confirmedId === id && !shared ? EnrollmentOutcome.CREATED : EnrollmentOutcome.RESTORED;
-      if (adding.startsWith('request:')) {
-        // A lost create response allows reuse, never automatic revocation.
-        await index.put('shared:' + scope, true);
-        await index.put('shared-cert:' + scope, id);
-      }
-      if (prior && prior.certId !== id && !adding && !rotating && !owned[id]) {
-        await index.put('shared:' + scope, true);
-      }
+      // Recovered material alone never establishes a shared-device role or management grant.
       if ((shared && sharedCert !== id) || (prior && prior.certId !== id && !adding && !rotating)) {
         await index.put('shared-cert:' + scope, id);
         await index.put('generation:' + scope, Number(await index.get('generation:' + scope, 0)) + 1);
@@ -954,7 +1015,7 @@ export class SigningIdentityRecovery {
       debugInventory(before) !== debugInventory(rows.filter(row => !replacing || String(row['id']) !== bound?.certId))) {
       throw new Error('云端证书已变化，请重新核对');
     }
-    if (await index.get('coord:' + scope, '')) await IdentityAuthority.reserve(index, scope, 'create:' + certName);
+    await IdentityAuthority.reserve(index, scope, 'create:' + certName);
     await index.put(pendingAdd, 'request:' + certName);
     await index.flush();
     let created: Record<string, Object>;
@@ -1128,6 +1189,10 @@ export class SigningIdentityRecovery {
       const owned = await SigningIdentityRecovery.owned(context, scope);
       owned[certId] = activeFingerprint;
       await store.put('created:' + scope, JSON.stringify(owned));
+      if (await store.get('management:' + scope, '')) {
+        await IdentityRole.grant(store, scope, certId, activeFingerprint,
+          await store.get('coord:' + scope, '') ? 'remote' : 'selection');
+      }
       await store.delete('rotation:' + scope);
       await store.delete('issuing:' + scope);
       await store.put('generation:' + scope, Number(await store.get('generation:' + scope, 0)) + 1);

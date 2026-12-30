@@ -486,18 +486,25 @@ struct Installer {
     if (this.closing || !this.request || !this.installed || this.stage !== 'success') return;
     this.closing = true; this.submitting = true;
     const job = this.installed;
+    const request = this.request;
+    const generation = this.generation;
+    request.finishSession = InstallerRuntime.session();
+    request.finishRevision = InstallRequests.revision();
     try {
       if (!this.savedResult) await this.saveResult(job);
+      if (this.disposed || this.generation !== generation || this.request !== request) return;
       if (!this.savedResult) throw new Error('安装记录尚未保存');
       if (open) {
         this.detail = '';
         await new HdcDeviceBridge(this.context()).openApp(job.bundleName, job.moduleName, job.mainAbility);
+        if (this.disposed || this.generation !== generation || this.request !== request) return;
         this.savedResult.opened = true;
       }
       await this.returnResult(this.savedResult);
     } catch (error) {
       this.detail = !this.savedResult ? '保存安装记录失败，请重试' : open && !this.savedResult.opened ?
         '未能打开应用，请检查本机调试后重试，或从桌面启动' : '安装已完成，返回失败';
+      if (!this.disposed && this.generation === generation) this.request = request;
       this.closing = false;
     } finally { this.submitting = false; }
   }
@@ -527,17 +534,17 @@ struct Installer {
     this.request = undefined;
     if (this.local) {
       const context = this.context();
+      if (result.status === 'installed') {
+        if (!await InstallerRuntime.complete(context, request.finishSession, request.finishRevision) && !this.disposed) {
+          this.closing = false;
+          this.getUIContext().getRouter().back();
+        }
+        return;
+      }
       await BackgroundInstallTask.acquire('local-return').catch(() => {});
       this.getUIContext().getRouter().back();
-      if (!DeviceEnvironment.desktop() && result.status === 'installed' && !result.opened) {
-        await context.moveAbilityToBackground().catch(() => {});
-      }
       try { await InstallerSetup.resume(context); }
       finally { await BackgroundInstallTask.release('local-return'); }
-      // A user who has already reopened the app must keep their new task.
-      if (!DeviceEnvironment.desktop() && result.status === 'installed' && !InstallerRuntime.visible(context) && !InstallRequests.localPending()) {
-        await context.terminateSelf().catch(() => {});
-      }
       return;
     }
     await InstallRequests.finish(request.id, result);

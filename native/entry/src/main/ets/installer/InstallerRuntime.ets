@@ -10,11 +10,26 @@ import { ForegroundIdle } from '../jobs/ForegroundIdle';
 import { DeviceInstallTarget } from '../jobs/DeviceInstallTarget';
 import { DeviceNetwork } from '../jobs/DeviceNetwork';
 import { PrivacyConsent } from '../data/PrivacyConsent';
+import { InstallRequests } from './InstallRequests';
 
 export class InstallerRuntime {
   private static network: number = 0;
   private static owners: Map<string, common.UIAbilityContext> = new Map();
   private static foregroundOwners: Set<string> = new Set();
+  private static interaction: number = 0;
+  private static completedSession: number = -1;
+  static touch(): void { InstallerRuntime.interaction++; InstallerRuntime.completedSession = -1; }
+  static session(): number { return InstallerRuntime.interaction; }
+  static rememberCompletion(session: number, revision: number): void {
+    if (session === InstallerRuntime.interaction && revision === InstallRequests.revision()) {
+      InstallerRuntime.completedSession = session;
+    }
+  }
+  static completionPending(): boolean { return InstallerRuntime.completedSession === InstallerRuntime.interaction; }
+  static unchanged(session: number, revision: number): boolean {
+    return InstallerRuntime.interaction === session && InstallRequests.revision() === revision &&
+      !InstallRequests.pending() && !InstallRequests.localPending();
+  }
   static owner(): common.UIAbilityContext | undefined {
     return InstallerRuntime.owners.get('EntryAbility') ?? InstallerRuntime.owners.get('InstallAbility');
   }
@@ -35,14 +50,24 @@ export class InstallerRuntime {
     DeviceNetwork.start().catch(() => {});
   }
   static foreground(context: common.UIAbilityContext): void {
+    if (context.abilityInfo.name === 'EntryAbility' && !InstallerRuntime.visible(context)) InstallerRuntime.touch();
     InstallerRuntime.configure(context);
     InstallerRuntime.foregroundOwners.add(context.abilityInfo.name);
     ForegroundIdle.onForeground(); BackgroundInstallTask.onForeground(); WirelessDebugLifecycle.onForeground();
   }
-  static async closeIdleEntry(): Promise<void> {
-    if (DeviceEnvironment.desktop()) return;
+  static async complete(context: common.UIAbilityContext, session: number, revision: number,
+    result?: common.AbilityResult): Promise<boolean> {
+    InstallerRuntime.rememberCompletion(session, revision);
+    if (!InstallerRuntime.unchanged(session, revision)) return false;
     const entry = InstallerRuntime.owners.get('EntryAbility');
-    if (entry && !InstallerRuntime.visible(entry)) await entry.terminateSelf().catch(() => {});
+    if (entry && entry !== context) {
+      await entry.terminateSelf();
+      if (!InstallerRuntime.unchanged(session, revision)) return false;
+    }
+    if (result) await context.terminateSelfWithResult(result);
+    else await context.terminateSelf();
+    InstallerRuntime.completedSession = -1;
+    return true;
   }
   static visible(context: common.UIAbilityContext): boolean {
     return InstallerRuntime.foregroundOwners.has(context.abilityInfo.name);
@@ -55,6 +80,7 @@ export class InstallerRuntime {
   static dispose(context: common.UIAbilityContext): void {
     InstallerRuntime.background(context); InstallerRuntime.owners.delete(context.abilityInfo.name);
     if (!InstallerRuntime.owners.size) {
+      InstallerRuntime.completedSession = -1;
       IdentitySyncService.dispose();
       DeviceNetwork.unsubscribe(InstallerRuntime.network);
       InstallerRuntime.network = 0;

@@ -30,6 +30,20 @@ export default class InstallAbility extends UIAbility {
     const result: common.AbilityResult = { resultCode: response.status === 'installed' ? 0 : response.status === 'cancelled' ? 1 : 2,
       want: { parameters: { requestId: request.requestId, status: response.status,
         bundleName: response.bundleName, retained: response.retained, subscribed: response.subscribed, version: response.version, message: response.message } } };
+    if ((response.status === 'installed' && request.operation !== 'subscribe' && !request.query) ||
+      InstallerRuntime.completionPending()) {
+      const session = request.finishSession >= 0 ? request.finishSession : InstallerRuntime.session();
+      const revision = request.finishRevision >= 0 ? request.finishRevision : InstallRequests.revision();
+      try {
+        if (InstallRequests.pending()) {
+          InstallerRuntime.rememberCompletion(session, revision);
+          if (request.callerCode) await this.context.backToCallerAbilityWithResult(result, request.callerCode);
+        } else {
+          await InstallerRuntime.complete(this.context, session, revision, request.callerCode ? result : undefined);
+        }
+      } finally { this.completion = false; }
+      return;
+    }
     // FileOpen can deliver another Want while the previous failure is still visible.
     // Leave this window in front for the queued request and skip the background round trip.
     if (InstallRequests.pending() && !request.callerCode) { this.completion = false; return; }
@@ -60,9 +74,6 @@ export default class InstallAbility extends UIAbility {
     try { await InstallerSetup.resume(this.context); }
     finally {
       await BackgroundInstallTask.release('installer-return');
-      if (response.status === 'installed' && !InstallRequests.pending() && !RenewalService.paused() && !RenewalService.busy()) {
-        await InstallerRuntime.closeIdleEntry();
-      }
       if (!InstallRequests.pending()) {
         if (finishWithResult) {
           await this.context.terminateSelfWithResult(result).catch(() => this.context.terminateSelf().catch(() => {}));

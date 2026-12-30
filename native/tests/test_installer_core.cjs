@@ -26,8 +26,11 @@ test('opening the installed app preserves foreground and returns the caller resu
   const calls = [];
   const { default: Ability } = loadEts('entryability/InstallAbility', {
     '@kit.AbilityKit': { UIAbility: class {} },
-    '../installer/InstallRequests': { InstallRequests: { pending: () => false } },
-    '../installer/InstallerRuntime': { InstallerRuntime: { closeIdleEntry: async () => {} } },
+    '../installer/InstallRequests': { InstallRequests: { pending: () => false, revision: () => 1 } },
+    '../installer/InstallerRuntime': { InstallerRuntime: { session: () => 1, completionPending: () => false, complete: async (context, s, r, result) => {
+      calls.push('entry');
+      if (result) await context.terminateSelfWithResult(result); else await context.terminateSelf();
+    } } },
     '../installer/InstallerSetup': { InstallerSetup: { resume: async () => calls.push('resume') } },
     '../installer/RenewalService': { RenewalService: { paused: () => false, busy: () => false } },
     '../jobs/BackgroundInstallTask': { BackgroundInstallTask: { acquire: async () => {}, release: async () => {} } }
@@ -41,11 +44,11 @@ test('opening the installed app preserves foreground and returns the caller resu
   };
   const request = { callerCode: '17', requestId: 'original' };
   await ability.complete(request, { status: 'installed', opened: true });
-  assert.deepEqual(calls.splice(0), ['resume', 'result:original']);
+  assert.deepEqual(calls.splice(0), ['entry', 'result:original']);
   await ability.complete(request, { status: 'installed', opened: false });
-  assert.deepEqual(calls.splice(0), ['caller:17', 'resume', 'close']);
+  assert.deepEqual(calls.splice(0), ['entry', 'result:original']);
   await ability.complete({ callerCode: '' }, { status: 'installed', opened: true });
-  assert.deepEqual(calls, ['resume', 'close']);
+  assert.deepEqual(calls, ['entry', 'close']);
 });
 function historyFixture() {
  const f={files:new Map(),prefs:new Map(),pruned:[],copied:[],badCopy:false,full:false};const context={filesDir:'/sandbox'};

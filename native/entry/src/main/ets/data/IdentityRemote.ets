@@ -31,7 +31,8 @@ export class IdentityRemote {
     login: string, password: string): Promise<boolean> {
     const old = await IdentityRemote.settings(store, scope);
     const alias = 'dav-' + await opaqueId(scope);
-    const protectedOwner = !!await store.get('coord:' + scope, '');
+    const protectedOwner = !!await store.get('coord:' + scope, '') ||
+      !!await store.get('remote-pending:' + scope, '') || !!await store.get('remote-bound:' + scope, '');
     const changed = old.server !== config.server || old.directory !== config.directory || (!!old.username && old.username !== config.username);
     if (protectedOwner && (changed || !config.enabled)) throw new Error('请先在主设备管理中关闭协调');
     if (!config.enabled) {
@@ -59,6 +60,7 @@ export class IdentityRemote {
     // Invalidate the old endpoint before replacing its credentials.
     if (changed) {
       await store.delete('dav:' + scope);
+      await store.delete('coord-disabled:' + scope);
       await store.flush();
     }
     await IdentityVault.put(alias + '-user', config.username);
@@ -71,6 +73,9 @@ export class IdentityRemote {
     saved.writable = writable;
     saved.enabled = true;
     await store.put('dav:' + scope, JSON.stringify(saved));
+    if (writable && await store.get('identity', '') && !await store.get('coord-disabled:' + scope, false)) {
+      await store.put('remote-pending:' + scope, 'binding');
+    }
     await store.flush();
     return writable;
   }
@@ -106,6 +111,18 @@ export class IdentityRemote {
     return IdentityRemote.decodeIndex(locator.encrypted, this.password, this.prefix);
   }
 
+  async claim(id: string): Promise<void> {
+    const target = await this.locate();
+    if (target && target !== id) throw new Error('远程身份不同，请手动恢复');
+    if (target) return;
+    const location = await IdentityEnvelope.encrypt('index:' + this.prefix + ':' + id, this.password);
+    try { await this.file('', 'index').write(location, ''); }
+    catch (error) {
+      if (await this.locate() !== id) throw error as Error;
+    }
+    if (await this.locate() !== id) throw new Error('远程身份不同，请手动恢复');
+  }
+
   async restore(): Promise<string> {
     const id = await this.locate();
     if (!id) throw new Error('未找到当前账号的备份');
@@ -135,12 +152,9 @@ export class IdentityRemote {
     }
     if (!primary || (!upload && target)) return generation;
     if (!this.settings.writable) throw new Error('仅支持恢复');
+    await this.claim(id);
     if (upload) {
       await backup.write(await IdentityEnvelope.seal(local, this.password), saved.revision);
-    }
-    if (!target) {
-      const location = await IdentityEnvelope.encrypt('index:' + this.prefix + ':' + id, this.password);
-      await this.file('', 'index').write(location, '');
     }
     return generation;
   }

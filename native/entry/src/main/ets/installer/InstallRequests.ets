@@ -4,6 +4,8 @@ import { Want } from '@kit.AbilityKit';
 
 export type InstallOutcome = 'installed' | 'cancelled' | 'failed';
 export class InstallRequest {
+  finishSession: number = -1;
+  finishRevision: number = -1;
   id: number = 0;
   requestId: string = '';
   callerCode: string = '';
@@ -35,6 +37,7 @@ export class InstallRequests {
   static stageLocalFailure(message: string): void {
     if (InstallRequests.localPending()) throw new Error('已有本地安装请求');
     InstallRequests.failure = message;
+    InstallRequests.interaction++;
   }
   static takeLocalFailure(): string {
     const message = InstallRequests.failure;
@@ -44,6 +47,7 @@ export class InstallRequests {
   static stageLocal(preview: InstallJob): void {
     if (InstallRequests.localPending()) throw new Error('已有本地安装请求');
     InstallRequests.local = preview;
+    InstallRequests.interaction++;
   }
   static takeLocal(): InstallJob | undefined {
     const preview = InstallRequests.local;
@@ -52,6 +56,8 @@ export class InstallRequests {
   }
   private static queue: InstallRequest[] = [];
   private static nextId: number = 0;
+  private static interaction: number = 0;
+  static revision(): number { return InstallRequests.interaction; }
   private static completeHandler: ((request: InstallRequest, response: InstallResponse) => Promise<void>) | undefined;
   static configure(handler: (request: InstallRequest, response: InstallResponse) => Promise<void>): void {
     InstallRequests.completeHandler = handler;
@@ -79,6 +85,7 @@ export class InstallRequests {
     if (typeof code === 'string') request.callerCode = code;
     else if (typeof code === 'number' && Number.isInteger(code)) request.callerCode = String(code);
     InstallRequests.queue.push(request);
+    InstallRequests.interaction++;
     InstallRequests.publish();
   }
   static current(): InstallRequest | undefined { return InstallRequests.queue[0]; }
@@ -95,7 +102,13 @@ export class InstallRequests {
     if (!current || current.id !== id) throw new Error('安装会话已变化');
     InstallRequests.queue.shift();
     InstallRequests.publish();
-    if (InstallRequests.completeHandler) await InstallRequests.completeHandler(current, response);
+    try {
+      if (InstallRequests.completeHandler) await InstallRequests.completeHandler(current, response);
+    } catch (error) {
+      InstallRequests.queue.unshift(current);
+      InstallRequests.publish();
+      throw error as Error;
+    }
   }
   static dispose(): number[] {
     const ids = InstallRequests.queue.map((request: InstallRequest) => request.id);

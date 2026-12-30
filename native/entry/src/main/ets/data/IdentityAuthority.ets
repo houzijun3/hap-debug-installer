@@ -2,6 +2,7 @@ import { preferences } from '@kit.ArkData';
 import { IdentityRemote } from './IdentityRemote';
 import { IdentityEnvelope, IdentityPayload } from './IdentityEnvelope';
 import { IdentityVault } from './IdentityVault';
+import { IdentityRole } from './IdentityRole';
 import { opaqueId, randomId } from './WebDavIdentityBackup';
 
 class Control {
@@ -75,6 +76,9 @@ export class IdentityAuthority {
   private async read(): Promise<Control> {
     const remote = await IdentityRemote.open(this.store, this.scope);
     this.remote = remote;
+    const target = await remote.locate();
+    if ((target && target !== this.id) || (!target && (await this.store.get('coord:' + this.scope, '') ||
+      await this.store.get('remote-bound:' + this.scope, '')))) throw new Error('远程管理记录已变化，请核对原服务器');
     const file = remote.file(this.id, 'authority');
     let object = await file.read();
     const enrollment = await this.store.get('coord-init:' + this.scope, '') as string;
@@ -92,7 +96,9 @@ export class IdentityAuthority {
     state.binding = await this.binding();
     const floor = Number(await this.store.get('epoch:' + this.scope, 0));
     if (!object.encrypted) {
-      if (await this.store.get('coord:' + this.scope, '')) throw new Error('管理记录缺失，请核对原服务器');
+      if (await this.store.get('coord:' + this.scope, '') || await this.store.get('remote-bound:' + this.scope, '')) {
+        throw new Error('管理记录缺失，请核对原服务器');
+      }
       state.epoch = floor;
       state.enabled = false;
       return state;
@@ -132,6 +138,7 @@ export class IdentityAuthority {
 
   private async demote(): Promise<void> {
     await this.store.put('shared:' + this.scope, true);
+    await this.store.put('shared-source:' + this.scope, 'transfer');
     await this.store.delete('coord:' + this.scope);
     await this.store.flush();
   }
@@ -139,19 +146,18 @@ export class IdentityAuthority {
   private async accept(certId: string, receipt: string, local: IdentityPayload, epoch: number,
     coordinated: boolean): Promise<void> {
     if (certId !== local.certId || receipt !== local.fingerprint || !receipt) throw new Error('请先同步最新证书');
-    const claims = JSON.parse(await this.store.get('created:' + this.scope, '{}') as string) as Record<string, string>;
-    claims[certId] = receipt;
-    await this.store.put('created:' + this.scope, JSON.stringify(claims));
+    await IdentityRole.grant(this.store, this.scope, certId, receipt, coordinated ? 'remote' : 'transfer');
     await this.store.put('epoch:' + this.scope, String(epoch));
     if (coordinated) await this.store.put('coord:' + this.scope, this.id);
     await this.store.put('shared:' + this.scope, false);
     await this.store.delete('request:' + this.scope);
     await this.store.delete('grant:' + this.scope);
+    await this.store.delete('remote-pending:' + this.scope);
     await this.store.flush();
   }
 
   private async assertPrimary(local: IdentityPayload): Promise<void> {
-    const claims = JSON.parse(await this.store.get('created:' + this.scope, '{}') as string) as Record<string, string>;
+    const claims = await IdentityRole.claims(this.store, this.scope);
     if (await this.store.get('shared:' + this.scope, false) || claims[local.certId] !== local.fingerprint) {
       throw new Error('共享证书由主设备管理');
     }
@@ -175,8 +181,19 @@ export class IdentityAuthority {
   }
 
   private static async reserveOnce(store: preferences.Preferences, scope: string, step: string): Promise<void> {
-    if (await store.get('shared:' + scope, false)) throw new Error('共享证书由主设备管理');
+    if (await IdentityRole.shared(store, scope)) throw new Error('共享证书由主设备管理');
+    if (await store.get('shared:' + scope, false)) throw new Error('请先选择自动轮换证书');
     const id = await store.get('coord:' + scope, '') as string;
+    if (await store.get('remote-pending:' + scope, '')) throw new Error('请先核对主设备管理权');
+    if (!id && await store.get('remote-bound:' + scope, '')) throw new Error('请先同步核对管理权');
+    if (await IdentityRole.needsRegistration(store, scope)) {
+      if (await store.get('identity', '') || !step.startsWith('create:')) {
+        await store.put('remote-pending:' + scope, 'binding');
+        await store.flush();
+        throw new Error('请先同步核对管理权');
+      }
+      if (await (await IdentityRemote.open(store, scope)).locate()) throw new Error('请先恢复 WebDAV 签名身份');
+    }
     if (!id) return;
     const control = new IdentityAuthority(store, scope, id);
     const value = await control.read();
@@ -194,7 +211,13 @@ export class IdentityAuthority {
   }
 
   async reconcile(local: IdentityPayload): Promise<void> {
-    const coordinated = await this.store.get('coord:' + this.scope, '') as string;
+    let coordinated = await this.store.get('coord:' + this.scope, '') as string;
+    const settings = await IdentityRemote.settings(this.store, this.scope);
+    if (!coordinated && settings.enabled && settings.writable &&
+      !await this.store.get('coord-disabled:' + this.scope, false)) {
+      await this.bootstrap(local);
+      coordinated = await this.store.get('coord:' + this.scope, '') as string;
+    }
     const requesting = await this.store.get('request:' + this.scope, '') as string;
     if (!coordinated && (!requesting || await this.store.get('request-kind:' + this.scope, '') !== 'online')) return;
     if (coordinated && coordinated !== this.id) throw new Error('需要核对签名身份');
@@ -225,6 +248,44 @@ export class IdentityAuthority {
       await this.remember('txn:', '');
     }
     await this.accept(value.certificate, value.receipt, local, value.epoch, true);
+  }
+
+  async bootstrap(local: IdentityPayload): Promise<void> {
+    await this.remember('remote-pending:', this.id);
+    const remote = await IdentityRemote.open(this.store, this.scope);
+    if ((await this.store.get('remote-bound:' + this.scope, '') || await this.store.get('coord:' + this.scope, '')) &&
+      await remote.locate() !== this.id) throw new Error('远程管理记录已变化，请核对原服务器');
+    await remote.claim(this.id);
+    let value = await this.read();
+    if (!value.enabled) {
+      // An explicit transfer/import can never acquire ownership by selecting a local leaf.
+      if (value.owner || await IdentityRole.shared(this.store, this.scope)) throw new Error('请通过主设备转移管理权');
+      await this.idle(value);
+      value.enabled = true;
+      value.owner = await IdentityVault.device(this.id);
+      value.step = 'enable';
+      value.certificate = local.certId;
+      value.receipt = local.fingerprint;
+      try { await this.write(value); }
+      catch (error) {
+        // Another device may have won the conditional create. Always read the winner.
+        value = await this.read();
+        if (!value.enabled) throw error as Error;
+      }
+      value = await this.read();
+    }
+    await this.remember('remote-bound:', this.id);
+    if (value.owner === await IdentityVault.device(this.id)) {
+      if (value.step.startsWith('transfer:') && value.recipient !== await this.store.get('request:' + this.scope, '') &&
+        !await this.store.get('coord:' + this.scope, '')) throw new Error('请核对接管请求');
+      if (value.transaction) throw new Error('等待主设备换证');
+      await this.accept(value.certificate, value.receipt, local, value.epoch, true);
+    } else {
+      await this.demote();
+      await this.remember('epoch:', String(value.epoch));
+      await this.remember('remote-pending:', '');
+      if (value.transaction) throw new Error('等待主设备换证');
+    }
   }
 
   async manage(action: string, local: IdentityPayload, code: string, nextCode: string): Promise<void> {
@@ -258,8 +319,16 @@ export class IdentityAuthority {
       await this.remember('coord:', this.id);
     }
     await this.write(value);
-    if (value.enabled) await this.accept(value.certificate, value.receipt, local, value.epoch, true);
-    else await this.remember('coord:', '');
+    if (value.enabled) {
+      await this.remember('remote-bound:', this.id);
+      await this.store.delete('coord-disabled:' + this.scope);
+      await this.accept(value.certificate, value.receipt, local, value.epoch, true);
+    } else {
+      await this.store.put('coord-disabled:' + this.scope, true);
+      await this.store.delete('remote-bound:' + this.scope);
+      await this.store.delete('remote-pending:' + this.scope);
+      await this.remember('coord:', '');
+    }
   }
 
   async request(password: string, online: boolean): Promise<string> {
@@ -314,6 +383,7 @@ export class IdentityAuthority {
     req.certificate = local.certId;
     // Store an unsigned intent and demote before producing any usable grant.
     await this.store.put('shared:' + this.scope, true);
+    await this.store.put('shared-source:' + this.scope, 'transfer');
     await this.store.put('epoch:' + this.scope, String(req.epoch));
     await this.store.put('grant:' + this.scope, JSON.stringify(req));
     await this.store.flush();

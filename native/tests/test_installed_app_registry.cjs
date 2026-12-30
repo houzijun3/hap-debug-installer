@@ -344,7 +344,7 @@ test('the installer opens the confirmed app via HDC and allows retry without ins
   assert.notEqual(start, -1);
   const method = source.slice(start, source.indexOf('\n  }', start) + 4);
   const calls = [];
-  const sandbox = { HdcDeviceBridge: class {
+  const sandbox = { InstallerRuntime:{session:()=>1},InstallRequests:{revision:()=>1},HdcDeviceBridge: class {
     async openApp(...args) {
       calls.push(args);
       if (calls.length === 1) throw Error('offline');

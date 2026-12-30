@@ -63,6 +63,10 @@ export class CertificateManager {
     const authority = await preferences.getPreferences(context, 'signing-identity');
     const scope = JSON.stringify([account.site, account.userId, account.teamId]);
     const coordinated = await authority.get('coord:' + scope, '');
+    if (await authority.get('remote-pending:' + scope, '')) throw new Error('请先核对主设备管理权');
+    if (!coordinated && await authority.get('remote-bound:' + scope, '') && !shared) {
+      throw new Error('请先同步核对管理权');
+    }
     if (coordinated && identityBefore?.certId === certificateId) throw new Error('当前证书由主设备统一管理');
     const expiry = SigningIdentityRecovery.expirySeconds(row['expireTime']);
     const wasCurrent = identityBefore?.certId === certificateId &&

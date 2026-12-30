@@ -46,6 +46,7 @@ function fixture() {
     const keys=crypto.generateKeyPairSync('ec',{namedCurve:'prime256v1'});
     const pub=keys.publicKey.export({format:'der',type:'spki'}).toString('base64');
     const state=new Map([['shared:'+scope,!primary],['dav:'+scope,JSON.stringify(config)]]);
+    if(!primary)state.set('shared-source:'+scope,'import');
     if(primary)state.set('created:'+scope,JSON.stringify({[local.certId]:local.fingerprint}));
     const store={get:async(k,d)=>state.get(k)??d,put:async(k,v)=>state.set(k,v),delete:async k=>state.delete(k),flush:async()=>{}};
     const secrets=new Map([['-user','user'],['-login','login'],['-backup',password]]);
@@ -233,4 +234,95 @@ test('weak server disables automatic writes and secrets stay outside preferences
   for(const secret of ['login',password]) assert.ok(!stored.includes(secret));
   await assert.rejects((await a.remote()).sync(id,local,true),/仅支持恢复/);
   assert.equal(server.files.size,0);
+});
+
+test('legacy roles require evidence, explicit local authorization never fabricates creation receipts',async()=>{
+  const {device}=fixture(), a=device(true);
+  const {IdentityRole:R}=loadEts('data/IdentityRole');
+  a.state.delete('dav:'+scope);
+  a.state.delete('created:'+scope);
+  assert.equal(await R.describe(a.store,scope,local.certId,local.fingerprint),'身份待核对');
+  await R.grant(a.store,scope,local.certId,local.fingerprint,'selection');
+  assert.equal(await R.describe(a.store,scope,local.certId,local.fingerprint),'主设备');
+  assert.equal(a.state.get('created:'+scope),undefined);
+  assert.equal(await R.describe(a.store,scope,'other',local.fingerprint),'身份待核对');
+  a.state.set('shared:'+scope,true);
+  a.state.set('shared-source:'+scope,'import');
+  assert.equal(await R.describe(a.store,scope,local.certId,local.fingerprint),'共享设备');
+  a.state.set('remote-pending:'+scope,id);
+  assert.equal(await R.describe(a.store,scope,local.certId,local.fingerprint),'管理权待核对');
+  await assert.rejects(a.A.reserve(a.store,scope,'delete:22'),/共享|管理权/);
+});
+
+test('first WebDAV binding elects one owner without requiring a recovery code',async()=>{
+  const {device}=fixture(), a=device(true), b=device(true);
+  a.state.delete('created:'+scope); b.state.delete('created:'+scope);
+  await Promise.all([a.authority.bootstrap(local),b.authority.bootstrap(local)]);
+  const owner=[a,b].find(d=>!d.state.get('shared:'+scope));
+  const other=[a,b].find(d=>d.state.get('shared:'+scope));
+  assert.ok(owner && other);
+  assert.equal(owner.state.get('coord:'+scope),id);
+  assert.equal(other.state.get('remote-bound:'+scope),id);
+  for(const d of [a,b]) assert.equal(d.state.get('created:'+scope),undefined);
+  await assert.rejects(other.A.reserve(other.store,scope,'create:new'),/共享/);
+  await owner.A.reserve(owner.store,scope,'create:new');
+  await owner.authority.reconcile(local);
+  await owner.authority.manage('renew',local,'',code);
+});
+
+test('first binding pins the account index and cannot elect a different key or imported owner',async()=>{
+  const {device}=fixture(), a=device(true), b=device(true), shared=device();
+  await a.authority.bootstrap(local);
+  await assert.rejects(new b.A(b.store,scope,'D'.repeat(64)).bootstrap(local),/不同/);
+  await assert.rejects(b.A.reserve(b.store,scope,'delete:22'),/管理权/);
+  await shared.authority.bootstrap(local);
+  assert.equal(shared.state.get('shared:'+scope),true);
+  const separate=fixture(), imported=separate.device();
+  await assert.rejects(imported.authority.bootstrap(local),/转移/);
+  await assert.rejects(imported.A.reserve(imported.store,scope,'create:new'),/共享/);
+});
+
+test('missing registered control, offline retries and endpoint changes retain the mutation guard',async()=>{
+  const {device,server,config}=fixture(), a=device(true);
+  server.drop=true;
+  await assert.rejects(a.authority.bootstrap(local),/网络/);
+  await assert.rejects(a.A.reserve(a.store,scope,'delete:22'),/管理权/);
+  await assert.rejects(a.configure({...config,server:'https://other.invalid'}),/关闭协调/);
+  server.drop=false;
+  await a.authority.reconcile(local);
+  for(const key of server.files.keys()) if(key.endsWith('.authority')) server.files.delete(key);
+  await assert.rejects(a.authority.reconcile(local),/管理记录缺失/);
+  await assert.rejects(a.A.reserve(a.store,scope,'delete:22'),/管理记录缺失/);
+});
+
+test('a lost first-owner PUT response is recovered without issuing a second owner record',async()=>{
+  const {device,server}=fixture(), a=device(true);
+  await (await a.remote()).claim(id);
+  server.lose=true;
+  await a.authority.bootstrap(local);
+  assert.equal(a.state.get('shared:'+scope),false);
+  assert.equal(server.requests.filter(r=>r.path.endsWith('.authority') && r.opts.method==='PUT').length,1);
+});
+
+test('legacy inferred shared flags require verification, imported and transferred evidence stays shared',async()=>{
+  const {device}=fixture(),a=device(true);
+  a.state.delete('dav:'+scope);a.state.delete('created:'+scope);
+  a.state.set('shared:'+scope,true);
+  const {IdentityRole:R}=loadEts('data/IdentityRole');
+  assert.equal(await R.shared(a.store,scope),false);
+  assert.equal(await R.describe(a.store,scope,local.certId,local.fingerprint),'身份待核对');
+  a.state.set('import-scope',scope);
+  assert.equal(await R.shared(a.store,scope),true);
+  a.state.delete('import-scope');a.state.set('epoch:'+scope,1);
+  assert.equal(await R.shared(a.store,scope),true);
+});
+
+test('a registered owner cannot recreate a missing account locator',async()=>{
+  const {device,server}=fixture(),a=device(true);
+  await a.authority.bootstrap(local);
+  for(const key of server.files.keys()) if(key.endsWith('.index'))server.files.delete(key);
+  const puts=server.requests.filter(r=>r.opts.method==='PUT').length;
+  await assert.rejects(a.authority.bootstrap(local),/记录已变化/);
+  await assert.rejects(a.A.reserve(a.store,scope,'delete:22'),/管理权/);
+  assert.equal(server.requests.filter(r=>r.opts.method==='PUT').length,puts);
 });

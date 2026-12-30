@@ -4,6 +4,8 @@ import { IdentityManagement, ManagementState } from '../data/IdentityManagement'
 import { IdentitySyncService } from '../data/IdentitySyncService';
 import { randomId } from '../data/WebDavIdentityBackup';
 import { InstallerSetup } from '../installer/InstallerSetup';
+import { RotationCertificate } from '../data/SigningIdentity';
+import { localDate } from '../data/LocalDate';
 
 @Component
 export struct IdentitySettings {
@@ -22,6 +24,7 @@ export struct IdentitySettings {
   @State private davEnabled: boolean = false;
   @State private automatic: boolean = true;
   @State private failed: boolean = false;
+  @State private candidates: RotationCertificate[] = [];
   private colors(): Palette { return Palette.forMode(this.dark); }
   private ctx(): common.UIAbilityContext { return this.getUIContext().getHostContext() as common.UIAbilityContext; }
   aboutToAppear(): void { this.load(); }
@@ -38,22 +41,28 @@ export struct IdentitySettings {
 
   private async confirm(action: string, token: string, recovery: string): Promise<boolean> {
     const title = action === 'disable' ? '关闭管理权协调？' : action === 'transfer' ? '转移管理权？' :
-      action === 'receive' ? '接收管理权？' : action === 'recover' ? '接管主设备？' : '请单独保存恢复码';
+      action === 'receive' ? '接收管理权？' : action === 'recover' ? '接管主设备？' :
+        action === 'bind' ? '设置自动轮换证书？' : '请单独保存恢复码';
     const body = token ? '核对新设备的接管码：' + token + '。确认后本机将转为共享设备。' :
       recovery ? '新恢复码：\n' + recovery + '\n\n请抄录并单独保管。确认后原恢复码失效。' :
-        action === 'disable' ? '关闭后，主设备丢失时将无法自动接管。' : '本机将负责管理和轮换调试证书。';
+        action === 'disable' ? '关闭后，主设备丢失时将无法自动接管。' :
+          action === 'bind' ? '续签时仅替换所选证书。' : '本机将负责管理和轮换调试证书。';
     const result = await this.getUIContext().getPromptAction().showDialog({ title, message: body,
       buttons: [{ text: '取消', color: this.colors().textSecondary },
         { text: recovery ? '已保存，继续' : '确认', color: this.colors().accent }] });
     return result.index === 1;
   }
 
-  private async act(action: string): Promise<void> {
+  private async act(action: string, selected?: RotationCertificate): Promise<void> {
     if (this.busy) return;
     this.busy = true;
     this.message = '';
     this.failed = false;
     try {
+      if (action === 'choose') {
+        this.candidates = await IdentityManagement.certificates(this.ctx());
+        return;
+      }
       if (action === 'configure' && this.davEnabled && this.password !== this.repeat) throw new Error('两次输入的密码不一致');
       if (action === 'configure' && !this.davEnabled && !await this.confirmOff()) return;
       if (['receive', 'fileRequest', 'resume'].includes(action) || (action === 'transfer' && !this.model.coordinated)) {
@@ -65,7 +74,8 @@ export struct IdentitySettings {
       }
       const recovery = ['enable', 'renew', 'recover'].includes(action) ? await randomId() : '';
       this.message = await IdentityManagement.execute(this.getUIContext(), this.model, action, this.login,
-        this.password, this.code, recovery, (token: string) => this.confirm(action, token, recovery));
+        this.password, this.code, recovery, (token: string) => this.confirm(action, token, recovery), selected);
+      this.candidates = [];
       this.clear();
       await this.load();
       if (action === 'restore') {
@@ -144,7 +154,7 @@ export struct IdentitySettings {
     }.width('100%').padding(20).borderRadius(22).backgroundColor(this.colors().surface)
     if (this.model.role === '主设备') {
       if (this.model.coordinated) {
-        this.button('更新恢复码', 'renew')
+        this.button('设置或更新恢复码', 'renew')
         this.button('关闭管理权协调', 'disable')
       } else if (this.model.config.writable) {
         this.button('启用协调并设置恢复码', 'enable')
@@ -162,6 +172,20 @@ export struct IdentitySettings {
         this.caption('主设备丢失时，请先连接已登记的 WebDAV。未登记时可继续使用有效证书，换证需找回主设备。')
       }
     }
+    if (this.model.role === '身份待核对') {
+      this.button('选择自动轮换证书', 'choose')
+      ForEach(this.candidates, (item: RotationCertificate) => {
+        Button({ type: ButtonType.Normal }) {
+          Column({ space: 6 }) {
+            Text(item.name).fontSize(16).fontColor(this.colors().text).width('100%')
+            Text(item.expiry ? '有效期至 ' + localDate(item.expiry * 1000) : '有效期待核对')
+              .fontSize(13).fontColor(this.colors().textSecondary).width('100%')
+          }.padding(16).width('100%').alignItems(HorizontalAlign.Start)
+        }.width('100%').backgroundColor(this.colors().surface).borderRadius(18)
+          .onClick(() => { this.act('bind', item); })
+      }, (item: RotationCertificate) => item.id)
+    }
+    if (this.model.role === '管理权待核对') { this.button('重新核对管理权', 'sync') }
     if (!this.model.coordinated && ['主设备', '共享设备'].includes(this.model.role)) {
       this.caption('文件交接 · 两台设备使用相同的交接密码')
       TextInput({ text: this.password, placeholder: '交接密码，至少 12 位' }).type(InputType.Password)

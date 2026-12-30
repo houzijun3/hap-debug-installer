@@ -10,9 +10,11 @@ import { InstallerSetup } from '../installer/InstallerSetup';
 
 export default class EntryAbility extends UIAbility {
   onCreate(_want: Want, _param: AbilityConstant.LaunchParam): void {
+    InstallerRuntime.touch();
     DeviceEnvironment.initialize();
     if (FirstRun.complete(this.context)) InstallerRuntime.configure(this.context);
   }
+  onNewWant(_want: Want, _param: AbilityConstant.LaunchParam): void { InstallerRuntime.touch(); }
   onWindowStageCreate(stage: window.WindowStage): void {
     InstallerWindow.load(stage, this.context, false).catch(() => console.error('Window load failed'));
   }

@@ -8,7 +8,7 @@ import { IdentityAuthority } from './IdentityAuthority';
 import { IdentityTransfer } from './IdentityTransfer';
 import { IdentityRemote } from './IdentityRemote';
 import { LocalIdentityBackup } from './IdentityEnvelope';
-import { SigningIdentityRecovery } from './SigningIdentity';
+import { RotationCertificate, SigningIdentityRecovery } from './SigningIdentity';
 import { RenewalService } from '../installer/RenewalService';
 import { InstallerSetup } from '../installer/InstallerSetup';
 import { JobScheduler } from '../jobs/JobScheduler';
@@ -25,6 +25,15 @@ export class ManagementState {
 }
 
 export class IdentityManagement {
+  static async certificates(context: common.UIAbilityContext): Promise<RotationCertificate[]> {
+    const account = await AccountService.current(context);
+    if (!account) throw new Error('请先登录');
+    let candidates: RotationCertificate[] = [];
+    await SigningIdentityRecovery.exclusive(context, account, async () => {
+      candidates = await SigningIdentityRecovery.rotationCertificates(context, account);
+    });
+    return candidates;
+  }
   static async state(context: common.UIAbilityContext): Promise<ManagementState> {
     const state = new ManagementState();
     const account = await AccountService.current(context);
@@ -60,7 +69,7 @@ export class IdentityManagement {
   }
 
   static async execute(ui: UIContext, state: ManagementState, action: string, login: string, password: string,
-    code: string, nextCode: string, confirm: (token: string) => Promise<boolean>): Promise<string> {
+    code: string, nextCode: string, confirm: (token: string) => Promise<boolean>, selected?: RotationCertificate): Promise<string> {
     const context = ui.getHostContext() as common.UIAbilityContext;
     const account = await AccountService.current(context);
     if (!account || identityScope(account) !== state.scope) throw new Error('账号已变化');
@@ -84,14 +93,29 @@ export class IdentityManagement {
       await InstallerSetup.waitForPreparation();
       await IdentitySyncService.wait();
       if (JobScheduler.runningJobIds().length) throw new Error('请先完成安装任务');
-      if (action !== 'configure' && action !== 'resume') {
+      if (action !== 'configure' && action !== 'resume' && action !== 'bind') {
         const verified = await SigningIdentityRecovery.restore(context, account, true);
         if (!verified) throw new Error('请先同步最新证书');
       }
       await SigningIdentityRecovery.exclusive(context, account, async () => {
         if (action === 'configure') {
           const ok = await IdentityRemote.configure(store, state.scope, state.config, login, password);
+          if (ok && !await store.get('coord-disabled:' + state.scope, false)) {
+            const identity = await SigningIdentityRecovery.load(context, account, true);
+            if (identity) {
+              const local = await IdentityTransfer.snapshot(context, account);
+              await new IdentityAuthority(store, state.scope, publicKeyFingerprint(identity.certificatePath)).bootstrap(local);
+            }
+          }
           result = !state.config.enabled ? '已关闭 WebDAV' : ok ? '连接正常，设置已保存' : '仅支持恢复';
+          return;
+        }
+        if (action === 'bind') {
+          if (!selected || !await confirm('')) throw new Error('已取消');
+          const current = await AccountService.current(context);
+          if (!current || identityScope(current) !== state.scope) throw new Error('账号已变化');
+          await SigningIdentityRecovery.bindRotation(context, account, selected);
+          result = '已设置自动轮换证书';
           return;
         }
         const identity = await SigningIdentityRecovery.load(context, account, true);

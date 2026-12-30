@@ -113,14 +113,17 @@ test('vertical installer keeps both actions below the scrolling review in short 
   }
 });
 
-test('desktop FileOpen returns the receipt and closes only the installer window', async () => {
+test('desktop FileOpen closes the workspace and returns the receipt after the queue drains', async () => {
   const calls=[];
   let pending=false;
   const {default:Ability}=loadEts('entryability/InstallAbility',{
     '@kit.AbilityKit':{UIAbility:class{}},
     '../jobs/DeviceEnvironment':environment('2in1'),
-    '../installer/InstallRequests':{InstallRequests:{pending:()=>pending}},
-    '../installer/InstallerRuntime':{InstallerRuntime:{closeIdleEntry:()=>calls.push('entry')}}
+    '../installer/InstallRequests':{InstallRequests:{pending:()=>pending,revision:()=>1}},
+    '../installer/InstallerRuntime':{InstallerRuntime:{session:()=>1,completionPending:()=>false,complete:async(context,s,r,result)=>{
+      calls.push('entry');
+      if(result) await context.terminateSelfWithResult(result); else await context.terminateSelf();
+    }}}
   });
   const win=new Ability();
   win.context={terminateSelf:async()=>calls.push('close'), moveAbilityToBackground:async()=>calls.push('hide'),
@@ -129,7 +132,7 @@ test('desktop FileOpen returns the receipt and closes only the installer window'
   await win.complete({callerCode:'5',requestId:'second'},{status:'installed'});
   pending=true;
   await win.complete({callerCode:''},{status:'failed'});
-  assert.deepEqual(calls,['close','second']);
+  assert.deepEqual(calls,['entry','close','entry','second']);
 });
 
 test('desktop authorization errors keep protocol details out of the UI',()=>{

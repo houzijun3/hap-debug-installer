@@ -73,7 +73,8 @@ function fixture() {
     './AgcClient':{AgcClient},'../jobs/InstallJob':jobs,'./ServiceFailure':failures,'./CertificateQuota':quota,
     './DeviceIdentity':{DeviceIdentity:{certNameFor:async()=>'test',csrFor:async()=>'csr'}},
     '@kit.ArkData':{preferences:{getPreferences:async()=>prefs}},'@kit.CoreFileKit':{fileIo:io},
-    'libhap_core.so':{keyMatchesCertificate:()=>true,certificateFingerprint:path=>f.fp(f.files.get(path))}
+    'libhap_core.so':{keyMatchesCertificate:(key,path)=>f.files.get(path)!==f.unpaired,
+      certificateFingerprint:path=>f.fp(f.files.get(path))}
   },{AppStorage:{get(){},setOrCreate(){}}});
   R.writeFile=(p,b)=>f.files.set(p,b);
   f.issue=(guard=async()=>true)=>R.ensureForRenewal(f.context,f.account,now+8*day,guard);
@@ -99,13 +100,14 @@ test('unproven ownership, team switch, protected app or shared role never delete
     if(mode==='legacy') f.owned([]);
     if(mode==='team') f.account.teamId='other';
     if(mode==='changed') f.wrong=true;
-    if(mode==='shared') f.prefs.set('shared:'+f.scope,true);
+    if(mode==='shared') {f.prefs.set('shared:'+f.scope,true);f.prefs.set('import-scope',f.scope);}
     await assert.rejects(f.issue(async()=>mode!=='protected'));
     assert.deepEqual(f.actions,[]);
   }
 });
 test('shared device recovers the main device successor and never issues its own',async()=>{
   const f=fixture();f.bind();f.prefs.set('shared:'+f.scope,true);
+  f.prefs.set('import-scope',f.scope);
   f.rows=[];await assert.rejects(f.issue(),/主设备/);
   f.rows.push({id:'6',certType:1,expireTime:now+100*day,certObjectId:'6',certName:'hdi-main-2'});
   assert.equal((await f.issue()).certId,'6');assert.deepEqual(f.actions,[]);
@@ -113,6 +115,7 @@ test('shared device recovers the main device successor and never issues its own'
 });
 test('shared synchronization follows multiple renamed successors and stops on ambiguity',async()=>{
   const f=fixture();f.bind();f.prefs.set('shared:'+f.scope,true);
+  f.prefs.set('import-scope',f.scope);
   const row=id=>({id,certType:1,expireTime:now+90*day,certObjectId:id,certName:'custom-'+id});
   for(const id of ['6','7']) {
     f.rows=[row(id)];
@@ -163,8 +166,48 @@ test('lost create response never issues twice and cannot confer deletion authori
   await assert.rejects(f.issue(),/timeout/);await assert.rejects(f.issue(),/待核对/);
   f.rows.push({id:'6',certType:1,expireTime:now+100*day,certObjectId:'6',certName:'hdi-main-2'});
   assert.equal((await f.issue()).certId,'6');
-  assert.equal(await f.R.role(f.context,f.account),'共享设备');
+  assert.equal(await f.R.role(f.context,f.account),'身份待核对');
+  assert.equal(f.prefs.has('management:'+f.scope),false);
   assert.deepEqual(f.actions,['delete:2','add']);
+});
+
+test('legacy certificate selection grants one rotation target without creating a receipt or using another slot',async()=>{
+  const f=fixture();f.bind();f.owned([]);f.space=true;f.unpaired='1';
+  assert.equal(await f.R.role(f.context,f.account),'身份待核对');
+  const candidates=await f.R.rotationCertificates(f.context,f.account);
+  assert.ok(!candidates.some(c=>c.id==='1'||c.id==='4'));
+  const selected=candidates.find(c=>c.id==='2');assert.ok(selected);
+  await f.R.exclusive(f.context,f.account,()=>f.R.bindRotation(f.context,f.account,selected));
+  assert.equal(await f.R.role(f.context,f.account),'主设备');
+  assert.deepEqual(JSON.parse(f.prefs.get('created:'+f.scope)),{});
+  assert.deepEqual(f.actions,[]);
+  await f.issue();
+  assert.deepEqual(f.actions,['delete:2','add']);
+  assert.equal(JSON.parse(f.prefs.get('management:'+f.scope)).certificate,'5');
+  assert.deepEqual(Array.from(await f.R.rotatedLeaves(f.context,f.account)),[f.fp('2')]);
+});
+
+test('shared roles, remote ownership and changed cloud material reject local rotation selection',async()=>{
+  for(const mode of ['shared','remote-bound','remote-pending','coord','changed']) {
+    const f=fixture();f.bind();f.owned([]);
+    const selected=(await f.R.rotationCertificates(f.context,f.account)).find(c=>c.id==='2');
+    if(mode==='shared') {f.prefs.set('shared:'+f.scope,true);f.prefs.set('import-scope',f.scope);}
+    else if(mode==='changed') f.wrong=true;
+    else f.prefs.set(mode+':'+f.scope,'identity');
+    await assert.rejects(f.R.exclusive(f.context,f.account,()=>f.R.bindRotation(f.context,f.account,selected)));
+    assert.equal(f.prefs.has('management:'+f.scope),false);assert.deepEqual(f.actions,[]);
+  }
+});
+
+test('selected rotation can resume after a failed replacement without touching historical certificates',async()=>{
+  const f=fixture();f.bind();f.owned([]);f.full=true;
+  const selected=(await f.R.rotationCertificates(f.context,f.account)).find(c=>c.id==='2');
+  await f.R.exclusive(f.context,f.account,()=>f.R.bindRotation(f.context,f.account,selected));
+  await assert.rejects(f.issue(),/上限/);
+  f.full=false;f.space=true;await f.R.retryCertificate(f.context,f.account);
+  await f.issue();
+  assert.deepEqual(f.deleted,['2']);assert.equal(f.rows.some(r=>r.id==='1'),true);
+  assert.equal(f.rows.some(r=>r.id==='3'),true);
 });
 
 test('icon archive fallback is shared, each row owns pixels, and renewal reuses the cached thumbnail',async()=>{

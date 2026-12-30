@@ -18,6 +18,7 @@ function fixture() {
   const requests = loadEts('installer/InstallRequests', {}, globals);
   const calls = [];
   const runtime = {
+    touch() {},
     visible: () => false,
     configure: () => calls.push('configure'),
     foreground: () => calls.push('foreground')

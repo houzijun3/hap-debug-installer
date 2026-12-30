@@ -15,6 +15,7 @@ export const hasSigningBlock: (path: string) => boolean;
 /** App icon bytes from a local HAP; empty when the package has no readable icon. */
 export const readHapIcon: (path: string, iconName: string) => Uint8Array;
 export const keyMatchesCertificate: (privateKeyPath: string, certificatePath: string) => boolean;
+export const publicKeyFingerprint: (certificatePath: string) => string;
 export const certificateFingerprint: (certificatePath: string) => string;
 /** Build a P-256 PKCS#10 CSR from the same PKCS#8 PEM used for HAP signing. */
 export const generateCsr: (privateKeyPem: string) => string;

@@ -29,6 +29,9 @@ extern "C" int qingqi_key_matches_certificate(const char* private_key,
 extern "C" int qingqi_certificate_fingerprint(const char* certificate,
                                                 unsigned char* output, size_t output_capacity,
                                                 char* error_buffer, size_t error_capacity);
+extern "C" int qingqi_public_key_fingerprint(const char* certificate,
+                                                unsigned char* output, size_t output_capacity,
+                                                char* error_buffer, size_t error_capacity);
 extern "C" int qingqi_generate_csr(const char* private_key_pem,
                                     unsigned char* output, size_t output_capacity,
                                     size_t* output_length, char* error_buffer,
@@ -284,7 +287,7 @@ napi_value KeyMatchesCertificate(napi_env env, napi_callback_info info) {
   return MatchMaterialPair(env, info, false);
 }
 
-napi_value CertificateFingerprint(napi_env env, napi_callback_info info) {
+napi_value ReadFingerprint(napi_env env, napi_callback_info info, bool public_key) {
   size_t argc = 1;
   napi_value arg = nullptr;
   if (napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr) != napi_ok || argc != 1) {
@@ -304,7 +307,8 @@ napi_value CertificateFingerprint(napi_env env, napi_callback_info info) {
   }
   std::array<unsigned char, 65> output{};
   std::array<char, 256> error{};
-  if (qingqi_certificate_fingerprint(path.data(), output.data(), output.size(),
+  auto fingerprint = public_key ? qingqi_public_key_fingerprint : qingqi_certificate_fingerprint;
+  if (fingerprint(path.data(), output.data(), output.size(),
                                     error.data(), error.size()) != 0) {
     napi_throw_error(env, "SIGNING_MATERIAL", error.data());
     return nullptr;
@@ -312,6 +316,14 @@ napi_value CertificateFingerprint(napi_env env, napi_callback_info info) {
   napi_value result = nullptr;
   napi_create_string_utf8(env, reinterpret_cast<const char*>(output.data()), 64, &result);
   return result;
+}
+
+napi_value CertificateFingerprint(napi_env env, napi_callback_info info) {
+  return ReadFingerprint(env, info, false);
+}
+
+napi_value PublicKeyFingerprint(napi_env env, napi_callback_info info) {
+  return ReadFingerprint(env, info, true);
 }
 
 napi_value ProfileMatchesCertificate(napi_env env, napi_callback_info info) {
@@ -1069,6 +1081,7 @@ napi_value Init(napi_env env, napi_value exports) {
     {"readHapIcon", nullptr, ReadIcon, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"keyMatchesCertificate", nullptr, KeyMatchesCertificate, nullptr, nullptr, nullptr,
      napi_default, nullptr},
+    {"publicKeyFingerprint", nullptr, PublicKeyFingerprint, nullptr, nullptr, nullptr, napi_default, nullptr},
     {"certificateFingerprint", nullptr, CertificateFingerprint, nullptr, nullptr, nullptr,
      napi_default, nullptr},
     {"readSignedProfile", nullptr, ReadSignedProfile, nullptr, nullptr, nullptr, napi_default,

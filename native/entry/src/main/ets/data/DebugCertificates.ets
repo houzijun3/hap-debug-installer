@@ -42,7 +42,7 @@ export async function debugCertificates(context: common.UIAbilityContext): Promi
     item.deadline = expiry ? '有效期至 ' + localDate(expiry * 1000) : '有效期待核对';
     item.canDelete = !(item.used && validDebugCount <= 1);
     item.deleteReason = item.canDelete ? '' : '当前证书正在使用，且没有可切换的替代证书';
-    if (shared && (identity?.certId === item.id || item.name.startsWith('hdi-main-'))) {
+    if (shared && (!identity || identity.certId === item.id)) {
       item.canDelete = false;
       item.deleteReason = '共享证书由主设备管理';
     }

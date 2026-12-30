@@ -1,3 +1,4 @@
+import { IdentitySyncService } from '../data/IdentitySyncService';
 import { TaskOwner, TaskRegistry } from '../jobs/TaskRegistry';
 import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { WorkSchedulerExtensionAbility, workScheduler } from '@kit.BackgroundTasksKit';
@@ -24,6 +25,8 @@ export default class UpdateWorker extends WorkSchedulerExtensionAbility {
     const db = new Updates(this.context);
     const ui = InstallerRuntime.owner();
     if (ui) {
+      if (owner.stopped || RenewalService.paused()) return;
+      await IdentitySyncService.run(ui, true).catch(() => {});
       if (owner.stopped || RenewalService.paused()) return;
       const updates = RenewalService.updates(() => UpdateFlow.scan(ui, false, false, '', owner)).catch(() => {});
       await Promise.all([updates, RenewalService.run(ui, owner, updates).catch(() => {})]);

@@ -1,3 +1,4 @@
+import { IdentityAuthority } from './IdentityAuthority';
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { AccountService } from './AccountService';
@@ -54,10 +55,15 @@ export class CertificateManager {
       throw new Error('该证书不在当前账号下，或不是调试证书');
     }
     const identityBefore = await SigningIdentityRecovery.load(context, account, true);
-    if (await SigningIdentityRecovery.shared(context, account) &&
-      (identityBefore?.certId === certificateId || String(row['certName'] ?? '').startsWith('hdi-main-'))) {
+    const shared = await SigningIdentityRecovery.shared(context, account);
+    if (shared && (identityBefore?.certId === certificateId ||
+      await SigningIdentityRecovery.protectsShared(context, account, row, identityBefore))) {
       throw new Error('共享证书由主设备管理');
     }
+    const authority = await preferences.getPreferences(context, 'signing-identity');
+    const scope = JSON.stringify([account.site, account.userId, account.teamId]);
+    const coordinated = await authority.get('coord:' + scope, '');
+    if (coordinated && identityBefore?.certId === certificateId) throw new Error('当前证书由主设备统一管理');
     const expiry = SigningIdentityRecovery.expirySeconds(row['expireTime']);
     const wasCurrent = identityBefore?.certId === certificateId &&
       (expiry <= 0 || expiry > Date.now() / 1000);
@@ -72,12 +78,13 @@ export class CertificateManager {
     const latest = await agc.certificates();
     const verified = latest.find((item: Record<string, Object>) =>
       String(item['id'] ?? '') === certificateId && Number(item['certType'] ?? 0) === 1);
-    if (!verified) throw new Error('该证书不在当前账号下，或不是调试证书');
+    if (!verified || verified['certObjectId'] !== row['certObjectId']) throw new Error('该证书不在当前账号下，或不是调试证书');
     const store = await CertificateManager.store(context);
     const pendingKey = CertificateManager.key(account, certificateId);
     if (await store.get(pendingKey, '') === 'pending') {
       throw new Error('证书删除结果暂时无法确认，请刷新核对后继续安装');
     }
+    if (coordinated) await IdentityAuthority.reserve(authority, scope, 'manual:' + certificateId);
     await store.put(pendingKey, 'pending');
     await store.flush();
     await SigningIdentityRecovery.beginCertificateDeletion(context, account, certificateId);

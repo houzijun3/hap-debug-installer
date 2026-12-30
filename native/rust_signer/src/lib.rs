@@ -185,13 +185,43 @@ pub extern "C" fn qingqi_certificate_fingerprint(
     error_buffer: *mut c_char,
     error_capacity: usize,
 ) -> i32 {
+    fingerprint(certificate, output, output_capacity, error_buffer, error_capacity, false)
+}
+
+#[no_mangle]
+pub extern "C" fn qingqi_public_key_fingerprint(
+    certificate: *const c_char,
+    output: *mut u8,
+    output_capacity: usize,
+    error_buffer: *mut c_char,
+    error_capacity: usize,
+) -> i32 {
+    fingerprint(certificate, output, output_capacity, error_buffer, error_capacity, true)
+}
+
+fn fingerprint(
+    certificate: *const c_char,
+    output: *mut u8,
+    output_capacity: usize,
+    error_buffer: *mut c_char,
+    error_capacity: usize,
+    public_key: bool,
+) -> i32 {
     let result = panic::catch_unwind(|| -> Result<String, String> {
         let cert_path = path(certificate)?;
         let bytes = fs::read(cert_path).map_err(|error| format!("cannot read certificate: {error}"))?;
         let chain = SigningKey::cert_chain_from_bytes(&bytes)
             .map_err(|_| "invalid certificate".to_string())?;
         let leaf = chain.first().ok_or("certificate is empty")?;
-        Ok(format!("{:x}", Sha256::digest(leaf)).to_uppercase())
+        let digest = if public_key {
+            let cert = Certificate::from_der(leaf).map_err(|_| "invalid certificate DER")?;
+            let spki = cert.tbs_certificate.subject_public_key_info.to_der()
+                .map_err(|_| "invalid certificate public key")?;
+            Sha256::digest(spki)
+        } else {
+            Sha256::digest(leaf)
+        };
+        Ok(format!("{digest:x}").to_uppercase())
     });
     match result {
         Ok(Ok(fingerprint)) if !output.is_null() && output_capacity >= 65 => {
@@ -1681,6 +1711,14 @@ mod tests {
             fingerprint.as_mut_ptr(), fingerprint.len(), error.as_mut_ptr(), error.len()), 0);
         assert_eq!(std::str::from_utf8(&fingerprint[..64]).unwrap(),
             format!("{:x}", Sha256::digest(&leaf)).to_uppercase());
+
+        assert_eq!(super::qingqi_public_key_fingerprint(cert_arg.as_ptr(),
+            fingerprint.as_mut_ptr(), fingerprint.len(), error.as_mut_ptr(), error.len()), 0);
+        use x509_cert::der::{Decode, Encode};
+        let cert = super::Certificate::from_der(&leaf).unwrap();
+        let spki = cert.tbs_certificate.subject_public_key_info.to_der().unwrap();
+        assert_eq!(std::str::from_utf8(&fingerprint[..64]).unwrap(),
+            format!("{:x}", Sha256::digest(spki)).to_uppercase());
 
         let (p384_key, p384_chain) = synthetic_chain(true);
         fs::write(&cert_path, &p384_chain).unwrap();

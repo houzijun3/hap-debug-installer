@@ -1,3 +1,4 @@
+import { IdentitySyncService } from '../data/IdentitySyncService';
 import { Deadline } from './Deadline';
 import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { InstallationHistory } from '../installer/InstallationHistory';
@@ -307,6 +308,8 @@ export class NativeJobRuntime implements JobRuntime {
         throw new JobFailure(FailureKind.DEVICE, I18n.t('请连接无线调试，核对待续签应用后继续：') + String(error));
       }
       this.assertRenewalTarget(job, installed);
+      await IdentitySyncService.run(this.context, true).catch(() => {});
+      JobCancellation.assertActive(job.id);
       // Resolve the deadline before deciding whether issuance is necessary.
       await this.ensureAccountProfile(job);
       return;

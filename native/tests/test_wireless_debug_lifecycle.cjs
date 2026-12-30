@@ -216,7 +216,7 @@ test('main and installation windows share one host, including a background updat
     '@kit.BasicServicesKit': { deviceInfo: { productModel: 'test', marketName: 'test' } },
     '../jobs/DeviceInstallTarget': { DeviceInstallTarget: { displayFact: value => value } },
     '../jobs/WirelessDebugLifecycle': module,
-    '../jobs/DeviceNetwork': { DeviceNetwork: { start: async () => {}, dispose() {} } },
+    '../jobs/DeviceNetwork': { DeviceNetwork: { start: async () => {}, subscribe: () => 1, unsubscribe() {}, dispose() {} } },
     '../jobs/ForegroundIdle': { ForegroundIdle: idle },
     '../jobs/InstallCoordinator': { InstallCoordinator: service },
     '../jobs/BackgroundInstallTask': { BackgroundInstallTask: service },

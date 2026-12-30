@@ -1,3 +1,6 @@
+import { IdentitySettings } from '../components/IdentitySettings';
+import { IdentityManagement } from '../data/IdentityManagement';
+import { IdentitySyncService } from '../data/IdentitySyncService';
 import { IdentityForm } from '../components/IdentityForm';
 import { TaskHandle, TaskRegistry } from '../jobs/TaskRegistry';
 import accessibility from '@ohos.accessibility';
@@ -62,6 +65,9 @@ struct ScanGlyph {
 @Component
 struct Index {
   @Provide('quietMotion') quiet: boolean = false;
+  @StorageProp('identitySyncStatus') private syncStatus: string = '尚未同步';
+  @StorageProp('identitySyncTime') private syncTime: number = 0;
+  @State private davLabel: string = '未配置';
   @State private deviceRole: string = '尚未绑定';
   @State private cover: number = 0;
   private updateCover(): void {
@@ -223,6 +229,7 @@ struct Index {
     }
     if (this.page() === '应用详情') this.selected = '';
     this.stack = this.stack.slice(0, -1);
+    if (this.page() === '签名身份') this.readAccount();
     this.syncProgress();
     this.updateCover();
     if (this.page()) this.replaceContent(true);
@@ -435,7 +442,13 @@ struct Index {
     try {
       const account = await AccountService.current(this.context());
       const role = account ? await SigningIdentityRecovery.role(this.context(), account).catch(() => '待核对') : '尚未绑定';
+      const details = account && this.page() === '签名身份' ?
+        await IdentityManagement.state(this.context()).catch(() => undefined) : undefined;
       if (this.visible && this.accountRead === revision) {
+        if (details) {
+          this.davLabel = !details.config.enabled ? '未配置' : details.config.writable ? '已配置' : '仅支持恢复';
+          AppStorage.setOrCreate<number>('identitySyncTime', details.last);
+        }
         this.accountLoaded = true;
         this.deviceRole = role;
         this.leadDays = RenewalPolicy.days(account?.developerVerified);
@@ -444,6 +457,24 @@ struct Index {
       }
     } catch (_) { if (this.accountRead === revision) this.toast('暂时无法读取账号'); }
   }
+  private lastSync(): string {
+    if (!this.syncTime) return '暂无';
+    const date = new Date(this.syncTime);
+    const day = localDate(this.syncTime);
+    return (day === localDate(Date.now()) ? '今天' : day) + ' ' +
+      String(date.getHours()).padStart(2, '0') + ':' + String(date.getMinutes()).padStart(2, '0');
+  }
+
+  private syncIdentity(): void {
+    this.action('identity', async () => {
+      try {
+        await IdentitySyncService.run(this.context(), true, false, true);
+        await this.readAccount();
+        await RenewalService.run(this.context());
+      } catch (error) { this.toast(IdentitySyncService.describe(error as Object)); }
+    });
+  }
+
   private onLinkPhaseChanged(): void {
     if (this.visible && !this.quiet && this.linkPhase === 'connected') {
       this.pulse = 0;
@@ -1374,24 +1405,63 @@ struct Index {
         if (this.page().endsWith('加密签名身份')) this.back();
         this.reload();
       } })
-    } else if (this.page() === '签名身份' || this.page() === '自身续签') {
+    } else if (this.page() === 'WebDAV 设置') {
+      IdentitySettings({ dark: this.dark(), openManagement: () => this.open('主设备管理'),
+        done: () => { this.back(); this.reload(); } })
+    } else if (this.page() === '主设备管理') {
+      IdentitySettings({ dark: this.dark(), management: true })
+    } else if (this.page() === '签名身份') {
+      Column() {
+        Column({ space: 8 }) {
+          SymbolGlyph($r('sys.symbol.lock_fill')).fontSize(36).fontColor([this.palette().accent])
+          Text('签名身份').fontSize(20).fontWeight(FontWeight.Medium).fontColor(this.palette().text)
+          Text(this.identityStatus.startsWith('证书有效至') ? '已就绪' : this.identityStatus)
+            .fontColor(this.palette().brand).fontSize(15).textAlign(TextAlign.Center)
+        }.width('100%').padding(20)
+        this.line()
+        this.info('当前设备', this.deviceRole)
+        if (this.identityStatus.startsWith('证书有效至')) {
+          this.line()
+          this.info('证书有效期', () => this.identityStatus.slice(5).trim())
+        }
+      }.group()
+      if (!this.accountLabel || this.reauth) {
+        this.primary('登录开发者账号', () => this.login())
+      } else {
+        this.section('身份同步')
+        Column() {
+          this.info('同步状态', () => this.syncStatus)
+          this.line()
+          this.info('上次同步', () => this.lastSync())
+          this.line()
+          this.menu('立即同步', '', () => this.syncIdentity())
+        }.group()
+        this.section('备份与恢复')
+        Column() {
+          this.menu('导出加密签名身份', '', () => this.open('导出加密签名身份'))
+          this.line()
+          this.menu('导入签名身份', '', () => this.open('导入加密签名身份'))
+          this.line()
+          this.menu('WebDAV 设置', this.davLabel, () => this.open('WebDAV 设置'))
+        }.group()
+        this.section('管理')
+        Column() {
+          this.menu('主设备管理', '', () => this.open('主设备管理'))
+          this.line()
+          this.menu('调试证书', '', () => this.open('调试证书'))
+        }.group()
+        if (this.deviceRole === '尚未绑定' || this.deviceRole === '换证待核对') {
+          this.command('重新检查', () => this.retrySetup())
+        }
+      }
+    } else if (this.page() === '自身续签') {
       Column() {
         this.info('华为账号', this.accountLabel || '未登录')
         this.line()
-        if (this.page() === '签名身份') {
-          this.info('当前设备', this.deviceRole)
+        this.info('状态', this.selfStatus)
+        if (isCertificateLimit(this.selfStatus)) {
           this.line()
-        }
-        this.info('状态', this.page() === '签名身份' ? this.identityStatus : this.selfStatus)
-        if (this.page() === '签名身份' || isCertificateLimit(this.selfStatus)) {
-          this.line()
-          if (this.page() === '签名身份' && this.accountLabel) {
-            this.menu('导出加密签名身份', '', () => this.open('导出加密签名身份'))
-            this.line()
-            this.menu('导入加密签名身份', '', () => this.open('导入加密签名身份'))
-            this.line()
-          }
-          this.menu(this.page() === '签名身份' ? '调试证书' : '查看证书', '', () => this.open('调试证书'))
+          this.menu('查看证书', '', () => this.open('调试证书'))
         }
         if (this.page() === '自身续签' && this.records.some((r: InstallationRecord) => r.bundleName === SELF_BUNDLE)) {
           this.line()

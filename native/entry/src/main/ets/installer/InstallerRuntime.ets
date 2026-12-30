@@ -1,3 +1,4 @@
+import { IdentitySyncService } from '../data/IdentitySyncService';
 import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { common } from '@kit.AbilityKit';
 import { deviceInfo } from '@kit.BasicServicesKit';
@@ -11,6 +12,7 @@ import { DeviceNetwork } from '../jobs/DeviceNetwork';
 import { PrivacyConsent } from '../data/PrivacyConsent';
 
 export class InstallerRuntime {
+  private static network: number = 0;
   private static owners: Map<string, common.UIAbilityContext> = new Map();
   private static foregroundOwners: Set<string> = new Set();
   static owner(): common.UIAbilityContext | undefined {
@@ -24,6 +26,12 @@ export class InstallerRuntime {
     PrivacyConsent.configure(context); AccountService.configure(context);
     BackgroundInstallTask.configure(context); InstallCoordinator.configure(context);
     WirelessDebugLifecycle.configure(context);
+    if (!InstallerRuntime.network) {
+      InstallerRuntime.network = DeviceNetwork.subscribe(() => {
+        const owner = InstallerRuntime.owner();
+        if (owner && DeviceNetwork.available) IdentitySyncService.run(owner).catch(() => {});
+      });
+    }
     DeviceNetwork.start().catch(() => {});
   }
   static foreground(context: common.UIAbilityContext): void {
@@ -47,6 +55,9 @@ export class InstallerRuntime {
   static dispose(context: common.UIAbilityContext): void {
     InstallerRuntime.background(context); InstallerRuntime.owners.delete(context.abilityInfo.name);
     if (!InstallerRuntime.owners.size) {
+      IdentitySyncService.dispose();
+      DeviceNetwork.unsubscribe(InstallerRuntime.network);
+      InstallerRuntime.network = 0;
       WirelessDebugLifecycle.dispose(); DeviceNetwork.dispose();
       BackgroundInstallTask.dispose(); InstallCoordinator.dispose();
     } else {

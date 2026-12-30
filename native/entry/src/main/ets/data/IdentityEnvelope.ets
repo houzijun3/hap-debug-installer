@@ -39,12 +39,16 @@ export class IdentityEnvelope {
   }
 
   static async seal(value: IdentityPayload, password: string): Promise<string> {
+    return IdentityEnvelope.encrypt(JSON.stringify(value), password);
+  }
+
+  static async encrypt(data: string, password: string): Promise<string> {
     if (password.length < 12 || password.length > 128 || !password.trim()) throw new Error('请设置 12 至 128 位迁移密码');
     const random = cryptoFramework.createRandom();
     const salt = (await random.generateRandom(16)).data;
     const iv = (await random.generateRandom(12)).data;
     const cipher = await IdentityEnvelope.cipher(password, salt, iv);
-    const plain = new util.TextEncoder().encodeInto(JSON.stringify(value));
+    const plain = new util.TextEncoder().encodeInto(data);
     try {
       const encrypted = (await cipher.doFinal({ data: plain })).data;
       return [MAGIC, codec.encodeToStringSync(salt), codec.encodeToStringSync(iv),
@@ -52,13 +56,12 @@ export class IdentityEnvelope {
     } finally { plain.fill(0); }
   }
 
-  static async open(text: string, password: string, scope: string): Promise<IdentityPayload> {
+  static async decrypt(text: string, password: string): Promise<string> {
     if (text.length > LIMIT || password.length < 12 || password.length > 128) throw new Error('签名身份文件或密码无效');
     const fields = text.split('.');
     if (fields.length !== 4 || fields[0] !== MAGIC) {
       throw new Error('不支持的签名身份文件');
     }
-    let payload: IdentityPayload;
     try {
       const salt = codec.decodeSync(fields[1]);
       const iv = codec.decodeSync(fields[2]);
@@ -69,9 +72,13 @@ export class IdentityEnvelope {
       const cipher = await IdentityEnvelope.cipher(password, salt, iv, data.slice(-16));
       const plain = (await cipher.doFinal({ data: data.slice(0, -16) })).data;
       try {
-        payload = JSON.parse(new util.TextDecoder('utf-8', { fatal: true }).decodeToString(plain)) as IdentityPayload;
+        return new util.TextDecoder('utf-8', { fatal: true }).decodeToString(plain);
       } finally { plain.fill(0); }
     } catch (_) { throw new Error('迁移密码错误或文件已损坏'); }
+  }
+
+  static async open(text: string, password: string, scope: string): Promise<IdentityPayload> {
+    const payload = JSON.parse(await IdentityEnvelope.decrypt(text, password)) as IdentityPayload;
     if (payload.scope !== scope) throw new Error('请使用相同的华为账号和团队');
     if (typeof payload.key !== 'string' || typeof payload.certId !== 'string' ||
       typeof payload.fingerprint !== 'string' || typeof payload.certificate !== 'string' ||

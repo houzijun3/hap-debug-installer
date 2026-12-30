@@ -111,6 +111,21 @@ test('shared device recovers the main device successor and never issues its own'
   assert.equal((await f.issue()).certId,'6');assert.deepEqual(f.actions,[]);
   assert.equal(await f.R.role(f.context,f.account),'共享设备');
 });
+test('shared synchronization follows multiple renamed successors and stops on ambiguity',async()=>{
+  const f=fixture();f.bind();f.prefs.set('shared:'+f.scope,true);
+  const row=id=>({id,certType:1,expireTime:now+90*day,certObjectId:id,certName:'custom-'+id});
+  for(const id of ['6','7']) {
+    f.rows=[row(id)];
+    const pair=await f.R.ensureForInstall(f.context,f.account);
+    assert.equal(pair.certId,id);
+  }
+  assert.equal(f.prefs.get('generation:'+f.scope),2);
+  assert.deepEqual(Array.from(await f.R.rotatedLeaves(f.context,f.account)),[f.fp('2'),f.fp('6')]);
+  f.rows=[row('8'),row('9')];
+  await assert.rejects(f.R.ensureForInstall(f.context,f.account),/多个/);
+  assert.equal((await f.R.load(f.context,f.account)).certId,'7');
+  assert.deepEqual(f.actions,[]);
+});
 test('first login on another device sees installer marker before generating a key',async()=>{
   const f=fixture(); f.files.clear(); f.owned([]);
   f.rows[0].certName='hdi-main-initial';
@@ -224,4 +239,22 @@ test('a different pending mutation prevents replacing the original private key',
   const before=[...f.files];
   await assert.rejects(f.R.exclusive(f.context,f.account,async()=>{throw Error('should not run');}),/核对/);
   assert.deepEqual([...f.files],before);
+});
+
+test('install and renewal wait for a failed remote commit without leaking the migration lock',async()=>{
+  const f=fixture();f.bind();
+  let resume,entered;
+  const ready=new Promise(r=>{entered=r;});
+  const block=new Promise(r=>{resume=r;});
+  const sync=f.R.commitSync(f.context,f.account,async()=>{entered();await block;throw Error('offline');});
+  await ready;
+  let finished=0;
+  const jobs=[f.R.ensureForInstall(f.context,f.account),f.R.ensureForRenewal(f.context,f.account,now+day)]
+    .map(p=>p.then(v=>{finished++;return v.certId;}));
+  await new Promise(r=>setImmediate(r));
+  assert.equal(finished,0);
+  resume();
+  await assert.rejects(sync,/offline/);
+  assert.deepEqual(await Promise.all(jobs),['2','2']);
+  assert.deepEqual(f.actions,[]);
 });

@@ -1,3 +1,5 @@
+import { IdentityAuthority } from './IdentityAuthority';
+import { IdentitySyncService } from './IdentitySyncService';
 import { common } from '@kit.AbilityKit';
 import { preferences } from '@kit.ArkData';
 import { fileIo } from '@kit.CoreFileKit';
@@ -37,6 +39,7 @@ export class EnrollmentResult {
 type RotationGuard = (certId: string, fingerprint: string) => Promise<boolean>;
 
 export class EnrollmentOptions {
+  checkOnly: boolean = false;
   guard?: RotationGuard;
   /** 重置时核对 AGC，不能把已被远端删除的本机证书当成可复用身份。 */
   refreshCertificate: boolean = false;
@@ -49,6 +52,19 @@ export class EnrollmentOptions {
 // Login only restores material; an installation or manual enrollment can prepare a certificate.
 export class SigningIdentityRecovery {
   private static transferring: boolean = false;
+  private static syncCommit?: Promise<void>;
+
+  // Synchronizing a verified snapshot is brief and does not involve a
+  // picker. New install/renewal requests may wait for it, unlike a user
+  // initiated key replacement where the selected signing key could change.
+  static async commitSync(context: common.UIAbilityContext, account: DeveloperAccount,
+    operation: () => Promise<void>): Promise<void> {
+    if (SigningIdentityRecovery.syncCommit) throw new Error('正在同步');
+    const pending = SigningIdentityRecovery.exclusive(context, account, operation);
+    SigningIdentityRecovery.syncCommit = pending;
+    try { await pending; }
+    finally { SigningIdentityRecovery.syncCommit = undefined; }
+  }
 
   static async exclusive(context: common.UIAbilityContext, account: DeveloperAccount,
     operation: () => Promise<void>): Promise<void> {
@@ -76,6 +92,12 @@ export class SigningIdentityRecovery {
     if (current && !different && current.certId === target.certId) return;
     if (!different && existing > generation && current?.certId !== target.certId) throw new Error('请选择较新的签名身份备份');
     if (!current && await store.get('identity', '')) throw new Error('请先核对原签名账号和材料');
+    if (different && await store.get('coord:' + scope, '')) throw new Error('请先转移主设备管理权');
+    if (different) {
+      await store.delete('request:' + scope);
+      await store.delete('grant:' + scope);
+      await store.delete('epoch:' + scope);
+    }
     const key = dir + '/identity.pem.new';
     const leaf = dir + '/identity.cer.import';
     target.accountId = account.userId;
@@ -421,6 +443,13 @@ export class SigningIdentityRecovery {
     return undefined;
   }
 
+  static async protectsShared(context: common.UIAbilityContext, account: DeveloperAccount,
+    row: Record<string, Object>, current?: LocalSigningIdentity): Promise<boolean> {
+    if (!current || current.certId === String(row['id'])) return true;
+    const bytes = await SigningIdentityRecovery.downloadNewCertificate(new AgcClient(account), row);
+    return SigningIdentityRecovery.pairsWithKey(current.privateKeyPath, bytes, SigningIdentityRecovery.materialDir(context));
+  }
+
   /** 删除前核对可用的替代证书。 */
   static async prepareCertificateDeletion(context: common.UIAbilityContext,
     account: DeveloperAccount, certId: string): Promise<LocalSigningIdentity | undefined> {
@@ -567,18 +596,22 @@ export class SigningIdentityRecovery {
     if (debugInventory(rows) !== inventory || candidates.length !== 1 || Number(candidate['certType']) !== 1 ||
       SigningIdentityRecovery.expirySeconds(candidate['expireTime']) !== current.certExpiry ||
       !current.certExpiry || !candidate['certObjectId']) throw new Error('证书信息已变化，请重新核对');
+    const archive = SigningIdentityRecovery.materialDir(context) + '/previous-' + id + '.cer';
     const probe = SigningIdentityRecovery.materialDir(context) + '/rotation.cer.part';
     try {
-      SigningIdentityRecovery.writeFile(probe, await SigningIdentityRecovery.downloadNewCertificate(agc, candidate));
+      const bytes = await SigningIdentityRecovery.downloadNewCertificate(agc, candidate);
+      SigningIdentityRecovery.writeFile(probe, bytes);
       if (!keyMatchesCertificate(current.privateKeyPath, probe) || certificateFingerprint(probe) !== fp) {
         throw new Error('证书身份不一致，已暂停换证');
       }
+      SigningIdentityRecovery.writeFile(archive, bytes);
     } finally { if (fileIo.accessSync(probe)) fileIo.unlinkSync(probe); }
     if (!await guard(id, fp) || scope !== SigningIdentityRecovery.scope(account) ||
       (await SigningIdentityRecovery.load(context, account, true))?.certId !== id ||
       await index.get('deleting-cert', '') === 'pending:' + account.userId + ':' + id) {
       throw new Error('请先核对关联应用和待处理任务');
     }
+    if (await index.get('coord:' + scope, '')) await IdentityAuthority.reserve(index, scope, 'delete:' + id);
     await index.put(journal, id);
     await index.flush();
     await SigningIdentityRecovery.beginCertificateDeletion(context, account, id);
@@ -644,9 +677,10 @@ export class SigningIdentityRecovery {
   /** Restore locally paired material before issuing a certificate with the same key. */
   static async enroll(context: common.UIAbilityContext, account: DeveloperAccount,
     options: EnrollmentOptions = new EnrollmentOptions()): Promise<EnrollmentResult> {
+    if (SigningIdentityRecovery.syncCommit) await SigningIdentityRecovery.syncCommit.catch(() => {});
     if (SigningIdentityRecovery.transferring) throw new Error('正在迁移签名身份');
     const scope = JSON.stringify([context.filesDir, account.userId, account.teamId,
-      options.renewBeforeSeconds, options.refreshCertificate, options.rejectedCertId, !!options.guard]);
+      account.site, options.checkOnly, options.renewBeforeSeconds, options.refreshCertificate, options.rejectedCertId, !!options.guard]);
     const pending = SigningIdentityRecovery.enrollment;
     if (pending !== undefined) {
       if (SigningIdentityRecovery.enrollmentScope === scope) return await pending;
@@ -654,7 +688,15 @@ export class SigningIdentityRecovery {
       try { await pending; } catch (_) {}
       return SigningIdentityRecovery.enroll(context, account, options);
     }
-    const preparing = SigningIdentityRecovery.enrollLocked(context, account, options);
+    const preparing = SigningIdentityRecovery.enrollLocked(context, account, options).then(async result => {
+      if (result.outcome === EnrollmentOutcome.CREATED) {
+        const store = await preferences.getPreferences(context, INDEX_NAME);
+        if (await store.get('dav:' + SigningIdentityRecovery.scope(account), '')) {
+          await IdentitySyncService.afterRotation(context, account);
+        }
+      }
+      return result;
+    });
     SigningIdentityRecovery.enrollment = preparing;
     SigningIdentityRecovery.enrollmentScope = scope;
     try {
@@ -715,6 +757,7 @@ export class SigningIdentityRecovery {
       }
     }
     const prior = await SigningIdentityRecovery.load(context, account, true);
+    if (options.checkOnly && !prior) throw new Error('请先准备签名身份');
     const journal = 'rotation:' + scope;
     const pendingAdd = 'issuing:' + scope;
     const adding = await index.get(pendingAdd, '') as string;
@@ -735,6 +778,9 @@ export class SigningIdentityRecovery {
     if (scope !== SigningIdentityRecovery.scope(account)) throw new Error('签名账号已变化');
     if (reusable && options.renewBeforeSeconds > 0 && reusable.certExpiry <= 0) {
       throw new ServiceFailure(FailureKind.TRANSIENT, '暂时无法核实签名证书有效期');
+    }
+    if (shared && reusable && options.renewBeforeSeconds > 0 && reusable.certExpiry <= options.renewBeforeSeconds) {
+      throw new Error('等待主设备换证');
     }
     if (reusable && !adding && !rotating && (options.renewBeforeSeconds <= 0 ||
       reusable.certExpiry > options.renewBeforeSeconds)) {
@@ -817,10 +863,9 @@ export class SigningIdentityRecovery {
     const replacing = !!bound && options.renewBeforeSeconds > 0 && bound.certExpiry <= options.renewBeforeSeconds;
 
     for (const row of valid) {
-      if (replacing || (rotating && !adding)) break;
+      if ((replacing && !shared) || (rotating && !adding)) break;
       if (adding.startsWith('request:') && String(row['certName'] ?? '') !== adding.slice(8)) continue;
       if (confirmedId && String(row['id']) !== confirmedId) continue;
-      if (shared && sharedCert !== String(row['id']) && !String(row['certName'] ?? '').startsWith('hdi-main-')) continue;
       const expiry = SigningIdentityRecovery.expirySeconds(row['expireTime']);
       if ((adding || shared) && !expiry) { undownloaded++; continue; }
       if (options.renewBeforeSeconds > 0 && expiry <= options.renewBeforeSeconds) continue;
@@ -857,7 +902,10 @@ export class SigningIdentityRecovery {
         await index.put('shared:' + scope, true);
         await index.put('shared-cert:' + scope, id);
       }
-      if (shared && sharedCert !== id) {
+      if (prior && prior.certId !== id && !adding && !rotating && !owned[id]) {
+        await index.put('shared:' + scope, true);
+      }
+      if ((shared && sharedCert !== id) || (prior && prior.certId !== id && !adding && !rotating)) {
         await index.put('shared-cert:' + scope, id);
         await index.put('generation:' + scope, Number(await index.get('generation:' + scope, 0)) + 1);
       }
@@ -869,7 +917,7 @@ export class SigningIdentityRecovery {
       return result;
     }
     if (adding) throw new Error('上次申请结果待核对，已暂停重复申请');
-    if (shared) throw new Error('请在主设备上更新调试证书');
+    if (shared || options.checkOnly) throw new Error('等待主设备换证');
     if (prior && !bound && !rotating &&
       owned[prior.certId] !== certificateFingerprint(prior.certificatePath)) {
       throw new Error('原证书已变化，请从主设备导入签名身份');
@@ -906,6 +954,7 @@ export class SigningIdentityRecovery {
       debugInventory(before) !== debugInventory(rows.filter(row => !replacing || String(row['id']) !== bound?.certId))) {
       throw new Error('云端证书已变化，请重新核对');
     }
+    if (await index.get('coord:' + scope, '')) await IdentityAuthority.reserve(index, scope, 'create:' + certName);
     await index.put(pendingAdd, 'request:' + certName);
     await index.flush();
     let created: Record<string, Object>;
@@ -1045,7 +1094,7 @@ export class SigningIdentityRecovery {
     const dir = SigningIdentityRecovery.materialDir(context);
     const old = await SigningIdentityRecovery.load(context, account, true);
     const leaves = await SigningIdentityRecovery.rotatedLeaves(context, account);
-    if (old && old.certId !== certId && await SigningIdentityRecovery.shared(context, account)) {
+    if (old && old.certId !== certId) {
       const fp = certificateFingerprint(old.certificatePath);
       if (!leaves.includes(fp)) leaves.push(fp);
     }
@@ -1095,8 +1144,9 @@ export class SigningIdentityRecovery {
 
   static async restore(context: common.UIAbilityContext,
     account: DeveloperAccount, refresh: boolean = false): Promise<LocalSigningIdentity | undefined> {
+    if (SigningIdentityRecovery.syncCommit) await SigningIdentityRecovery.syncCommit.catch(() => {});
     if (SigningIdentityRecovery.transferring) throw new Error('正在迁移签名身份');
-    const scope = JSON.stringify([context.filesDir, account.userId, account.teamId]);
+    const scope = JSON.stringify([context.filesDir, account.site, account.userId, account.teamId]);
     const pending = SigningIdentityRecovery.restorations.get(scope);
     if (pending !== undefined) {
       const fresh = SigningIdentityRecovery.freshRestorations.has(scope);

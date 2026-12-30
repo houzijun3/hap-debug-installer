@@ -1,3 +1,4 @@
+import { IdentitySyncService } from '../data/IdentitySyncService';
 import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { localDate } from '../data/LocalDate';
 import { UpdateFlow } from '../updates/UpdateFlow';
@@ -51,6 +52,7 @@ export class InstallerSetup {
     } catch (_) { /* Foreground checks also run when the system defers work. */ }
     try { await InstallerSetup.prepare(context); }
     catch (_) { AppStorage.setOrCreate<string>('identityStatus', '暂时无法读取签名身份'); }
+    await IdentitySyncService.run(context, restored).catch(() => {});
     if (!RenewalService.paused()) {
       let updates = Promise.resolve();
       try {
@@ -69,6 +71,7 @@ export class InstallerSetup {
     try {
       await RenewalService.waitForCurrent();
       await InstallerSetup.preparing;
+      await IdentitySyncService.logout(context);
       await AccountSession.clear(context);
       InstallAccountRecovery.resolved();
       InstallerSetup.reset(false);
@@ -83,7 +86,7 @@ export class InstallerSetup {
   static login(context: common.UIAbilityContext): Promise<DeveloperAccount> {
     if (InstallerSetup.loginTask) return InstallerSetup.loginTask;
     RenewalService.hold('login');
-    InstallerSetup.loginTask = RenewalService.waitForCurrent().then(() => InstallerSetup.preparing).then(() => DevEcoLogin.login(context))
+    InstallerSetup.loginTask = RenewalService.waitForCurrent().then(() => InstallerSetup.preparing).then(() => IdentitySyncService.wait()).then(() => DevEcoLogin.login(context))
       .then((account: DeveloperAccount) => {
         InstallAccountRecovery.resolved();
         InstallerSetup.reset();

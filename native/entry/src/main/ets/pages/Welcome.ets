@@ -1,3 +1,4 @@
+import { IdentitySettings } from '../components/IdentitySettings';
 import { IdentityForm } from '../components/IdentityForm';
 import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { KeyCode } from '@kit.InputKit';
@@ -101,6 +102,7 @@ struct Welcome {
   private own: string = '';
   private generation: number = 0;
   private ctx(): common.UIAbilityContext { return this.getUIContext().getHostContext() as common.UIAbilityContext; }
+  @State private recoverySource: string = '';
   @State private importingIdentity: boolean = false;
   private dark(): boolean { return this.mode === 2 || (this.mode === 0 && this.systemDark); }
   private colors(): Palette { return Palette.forMode(this.dark()); }
@@ -404,7 +406,7 @@ struct Welcome {
           this.run('正在准备', async (token: number) => { await this.prepare(token); });
         })
         if (!this.certificate && !this.work) {
-          this.secondary('从主设备导入签名身份', () => { this.importingIdentity = true; this.message = ''; })
+          this.secondary('已有签名身份', () => { this.recoverySource = ''; this.importingIdentity = true; this.message = ''; })
         }
         if (this.message && this.certificate && !DeviceEnvironment.desktop()) {
           this.secondary('打开无线调试设置', () => {
@@ -503,10 +505,20 @@ struct Welcome {
       this.paragraph('完成开发者实名认证后，可延长调试有效期，减少续签次数。')
     } else if (this.step === GuideStep.Prepare) {
       if (this.importingIdentity) {
-        IdentityForm({ importing: true, dark: this.dark(), done: () => {
-          this.importingIdentity = false;
-          this.run('正在准备', async (token: number) => { await this.prepare(token); });
-        } })
+        if (this.recoverySource === 'dav') {
+          IdentitySettings({ guide: true, dark: this.dark(), done: () => {
+            this.importingIdentity = false;
+            this.run('正在准备', async (token: number) => { await this.prepare(token); });
+          } })
+        } else if (this.recoverySource === 'file') {
+          IdentityForm({ importing: true, dark: this.dark(), done: () => {
+            this.importingIdentity = false;
+            this.run('正在准备', async (token: number) => { await this.prepare(token); });
+          } })
+        } else {
+          this.action('从文件导入', () => { this.recoverySource = 'file'; })
+          this.secondary('从 WebDAV 恢复', () => { this.recoverySource = 'dav'; })
+        }
       } else {
         this.preparation()
       }
@@ -531,7 +543,7 @@ struct Welcome {
   @Builder private bodyContent() {
     if (this.step === GuideStep.Privacy) {
       this.privacy()
-    } else if (this.message || (this.step === GuideStep.Prepare && this.certificate && !this.linked && !this.work)) {
+    } else if (this.importingIdentity || this.message || (this.step === GuideStep.Prepare && this.certificate && !this.linked && !this.work)) {
       this.info()
     } else if (this.layout().horizontal) {
       Row({ space: 16 }) {

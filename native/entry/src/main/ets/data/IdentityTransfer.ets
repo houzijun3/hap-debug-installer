@@ -18,7 +18,7 @@ function scope(account: DeveloperAccount): string {
 }
 
 export class IdentityTransfer {
-  private static async snapshot(context: common.UIAbilityContext, account: DeveloperAccount): Promise<IdentityPayload> {
+  static async snapshot(context: common.UIAbilityContext, account: DeveloperAccount): Promise<IdentityPayload> {
     const local = await SigningIdentityRecovery.load(context, account, true);
     if (!local) throw new Error('请先核对原签名身份');
     const value = new IdentityPayload();
@@ -58,13 +58,15 @@ export class IdentityTransfer {
   }
 
   private static async restore(context: common.UIAbilityContext, account: DeveloperAccount,
-    password: string, ui: UIContext): Promise<void> {
-    const selected = await new picker.DocumentViewPicker(context).select({
-      fileSuffixFilters: ['签名身份|.hdiidentity'], maxSelectNumber: 1
-    });
-    if (!selected.length) throw new Error('已取消选择');
-    const object = await new LocalIdentityBackup(selected[0]).read();
-    const value = await IdentityEnvelope.open(object.encrypted, password, scope(account));
+    password: string, ui: UIContext, encrypted: string): Promise<void> {
+    if (!encrypted) {
+      const selected = await new picker.DocumentViewPicker(context).select({
+        fileSuffixFilters: ['签名身份|.hdiidentity'], maxSelectNumber: 1
+      });
+      if (!selected.length) throw new Error('已取消选择');
+      encrypted = (await new LocalIdentityBackup(selected[0]).read()).encrypted;
+    }
+    const value = await IdentityEnvelope.open(encrypted, password, scope(account));
     const dir = context.filesDir + '/signing-identity/';
     if (!fileIo.accessSync(dir)) fileIo.mkdirSync(dir, true);
     const pem = dir + 'import.pem.part';
@@ -78,9 +80,10 @@ export class IdentityTransfer {
       const client = new AgcClient(account);
       const rows = await client.certificates();
       const debug = rows.filter(row => Number(row['certType']) === 1);
-      const exact = debug.filter(row => String(row['id']) === value.certId);
+      const exact = debug.filter(row => String(row['id']) === value.certId &&
+        SigningIdentityRecovery.expirySeconds(row['expireTime']) > Date.now() / 1000);
       // A backup predating rotation can recover a successor, but only with proof of key pairing.
-      const candidates = exact.length ? exact : debug.filter(row => String(row['certName'] ?? '').startsWith('hdi-main-'));
+      const candidates = exact.length ? exact : debug;
       let found: LocalSigningIdentity | undefined;
       let chosen: ArrayBuffer | undefined;
       for (const row of candidates) {
@@ -123,7 +126,7 @@ export class IdentityTransfer {
     }
   }
 
-  static async run(context: common.UIAbilityContext, ui: UIContext, password: string, importing: boolean): Promise<void> {
+  static async run(context: common.UIAbilityContext, ui: UIContext, password: string, importing: boolean, encrypted: string = ''): Promise<void> {
     if (IdentityTransfer.busy) throw new Error('正在处理签名身份');
     IdentityTransfer.busy = true;
     RenewalService.hold('identity-transfer');
@@ -134,7 +137,7 @@ export class IdentityTransfer {
       if (!account) throw new Error('请先登录华为开发者账号');
       if (JobScheduler.runningJobIds().length) throw new Error('请先完成安装任务');
       await SigningIdentityRecovery.exclusive(context, account, async () => {
-        if (importing) await IdentityTransfer.restore(context, account, password, ui);
+        if (importing) await IdentityTransfer.restore(context, account, password, ui, encrypted);
         else await IdentityTransfer.save(context, account, password);
       });
       if (importing) InstallerSetup.reset();

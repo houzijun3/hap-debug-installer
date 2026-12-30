@@ -5,6 +5,9 @@ const ts = require(process.env.QINGQI_TYPESCRIPT || (process.env.DEVECO_STUDIO_H
 // Existing host regressions model the public sideload build, whose invite-only
 // consent flag is disabled. Invite tests pass explicit, stateful consent mocks.
 function publicConsentModule(name) {
+  if (name.endsWith('/IdentitySyncService')) return { IdentitySyncService: {
+    run: async () => {}, logout: async () => {}, wait: async () => {}, dispose() {}
+  }};
   if(name.endsWith('/Deadline'))return loadEts('jobs/Deadline');
   if(name.endsWith('/TaskRegistry'))return loadEts('jobs/TaskRegistry');
   if(name.endsWith('/InstallResourceQueue'))return loadEts('jobs/InstallResourceQueue');

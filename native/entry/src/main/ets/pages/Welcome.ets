@@ -101,6 +101,7 @@ struct Welcome {
   private account?: DeveloperAccount;
   private own: string = '';
   private generation: number = 0;
+  private preparationPending: boolean = false;
   private ctx(): common.UIAbilityContext { return this.getUIContext().getHostContext() as common.UIAbilityContext; }
   @State private recoverySource: string = '';
   @State private importingIdentity: boolean = false;
@@ -150,6 +151,7 @@ struct Welcome {
     if (!this.active) {
       this.generation++; this.work = ''; this.stop();
       this.account = undefined; this.name = ''; this.certificate = ''; this.linked = false;
+      this.preparationPending = this.step === GuideStep.Prepare;
       return;
     }
     if (this.leaving) { this.enter(); return; }
@@ -172,6 +174,7 @@ struct Welcome {
       this.tutorial();
     }
     if (checkpoint >= GuideStep.Login && !this.account) this.restore(checkpoint);
+    else this.startPreparation();
   }
   private stop(): void {
     this.lights.stop(); clearInterval(this.demoTimer); this.demoTimer = -1;
@@ -180,7 +183,7 @@ struct Welcome {
   }
   onPageHide(): void { this.shown = false; this.frame.stop(); this.stop(); }
   aboutToDisappear(): void {
-    this.generation++; this.onPageHide();
+    this.generation++; this.preparationPending = false; this.onPageHide();
     try { accessibility.offAnimationReduceStateChange(this.motion); } catch (_) {}
   }
   private resetMotion(): void {
@@ -216,6 +219,12 @@ struct Welcome {
   private show(step: GuideStep): void {
     const wasPanel = !this.hero();
     const direction = step === this.step ? 0 : step > this.step ? 1 : -1;
+    if (step !== this.step) {
+      if (this.step === GuideStep.Prepare) {
+        this.generation++; this.work = ''; this.importingIdentity = false; this.recoverySource = '';
+      }
+      this.preparationPending = step === GuideStep.Prepare;
+    }
     this.message = ''; this.step = step; this.readyAt = Date.now(); this.lights.hero = this.hero(); this.lights.draw();
     this.demoStep = 0; this.tutorial();
     if (step === GuideStep.Retain) {
@@ -224,6 +233,7 @@ struct Welcome {
     }
     if (wasPanel && this.shown && !this.hero()) this.scroll.scrollEdge(Edge.Top);
     if (direction || !this.introduced) this.introduce(direction);
+    this.startPreparation();
   }
   private go(next: GuideStep): void {
     if (!this.active || this.leaving) return;
@@ -245,7 +255,26 @@ struct Welcome {
         this.go(GuideStep.Login);
       }
       this.message = String(error).replace(/^(Error: )+/, '').substring(0, 185);
-    } finally { if (token === this.generation) this.work = ''; }
+    } finally {
+      if (token === this.generation) {
+        this.work = '';
+        this.startPreparation();
+      }
+    }
+  }
+  private startPreparation(): void {
+    if (!this.preparationPending || this.step !== GuideStep.Prepare || this.importingIdentity ||
+      !this.shown || !this.active || this.owner !== this.own || this.leaving || this.routing ||
+      this.work || this.message || !this.account) return;
+    this.preparationPending = false;
+    if (this.certificate && this.linked) return;
+    this.run('正在准备', async (token: number) => { await this.prepare(token); });
+  }
+  private identityImported(): void {
+    if (this.step !== GuideStep.Prepare || !this.importingIdentity || !this.active || this.owner !== this.own) return;
+    this.importingIdentity = false; this.certificate = ''; this.linked = false; this.message = '';
+    this.preparationPending = true;
+    this.startPreparation();
   }
   private remember(account: DeveloperAccount): void {
     this.account = account; this.name = account.label || '华为账号'; this.avatar = account.avatarUrl;
@@ -285,6 +314,8 @@ struct Welcome {
     });
   }
   private async prepare(token: number): Promise<void> {
+    if (token !== this.generation || this.step !== GuideStep.Prepare || !this.active || this.owner !== this.own) return;
+    this.preparationPending = false;
     const context = this.ctx();
     if (!this.account) { this.go(GuideStep.Login); return; }
     if (!this.certificate) {
@@ -400,13 +431,15 @@ struct Welcome {
       if (this.importingIdentity) {
         this.secondary('返回准备签名', () => { this.importingIdentity = false; })
       } else if (this.linked && this.certificate) {
-        this.action('继续', () => this.go(GuideStep.Retain))
+        this.action('下一步', () => this.go(GuideStep.Retain))
       } else {
-        this.action(this.certificate ? '重新连接' : this.message ? '重试' : '开始准备', () => {
+        this.action(this.certificate ? '重新连接' : '重试', () => {
           this.run('正在准备', async (token: number) => { await this.prepare(token); });
         })
         if (!this.certificate && !this.work) {
-          this.secondary('已有签名身份', () => { this.recoverySource = ''; this.importingIdentity = true; this.message = ''; })
+          this.secondary('已有签名身份', () => {
+            this.preparationPending = false; this.recoverySource = ''; this.importingIdentity = true; this.message = '';
+          })
         }
         if (this.message && this.certificate && !DeviceEnvironment.desktop()) {
           this.secondary('打开无线调试设置', () => {
@@ -507,13 +540,11 @@ struct Welcome {
       if (this.importingIdentity) {
         if (this.recoverySource === 'dav') {
           IdentitySettings({ guide: true, dark: this.dark(), done: () => {
-            this.importingIdentity = false;
-            this.run('正在准备', async (token: number) => { await this.prepare(token); });
+            this.identityImported();
           } })
         } else if (this.recoverySource === 'file') {
           IdentityForm({ importing: true, dark: this.dark(), done: () => {
-            this.importingIdentity = false;
-            this.run('正在准备', async (token: number) => { await this.prepare(token); });
+            this.identityImported();
           } })
         } else {
           this.action('从文件导入', () => { this.recoverySource = 'file'; })

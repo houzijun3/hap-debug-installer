@@ -208,6 +208,7 @@ export class RenewalService {
     if (!account && !HdcDeviceBridge.deviceLinked()) return;
     const store = await JobStore.open(context);
     const records = await InstallationHistory.list(context);
+    let leaves = account ? await SigningIdentityRecovery.rotatedLeaves(context, account) : [];
     records.sort((a: InstallationRecord, b: InstallationRecord) =>
       Number(a.bundleName === SelfRenewal.BUNDLE) - Number(b.bundleName === SelfRenewal.BUNDLE));
     // Renew unrelated apps while updates are running. Re-read overlapping records afterwards.
@@ -217,7 +218,9 @@ export class RenewalService {
       deferred.push(record);
       return false;
     });
-    for (const snapshot of ready.concat(deferred)) {
+    const queue = ready.concat(deferred);
+    for (let pos = 0; pos < queue.length; pos++) {
+      const snapshot = queue[pos];
       if (snapshot === deferred[0]) await updates;
       if (owner?.stopped) break;
       const lease = TaskRegistry.begin('app:' + snapshot.bundleName, owner);
@@ -255,6 +258,7 @@ export class RenewalService {
         proof.fingerprint = row.fingerprint; proof.currentFingerprint = current?.fingerprint ?? '';
         proof.expiresAt = row.expiresAt; proof.retryAfter = row.retryAfter;
         proof.developer = account.developerVerified === true;
+        proof.certificateReplaced = leaves.includes(row.fingerprint);
         // A saved pending submission can be reconciled even after the real install changed its baseline.
         const pending = row.pendingJobId ? await store.get(row.pendingJobId) : undefined;
         if (row.pendingJobId && !pending) {
@@ -297,6 +301,14 @@ export class RenewalService {
         try {
           await BackgroundInstallTask.acquire('renewal-batch');
           if (lease.active()) await RenewalService.renew(context, row, pending, lease);
+          const refreshed = await SigningIdentityRecovery.rotatedLeaves(context, account);
+          const added = refreshed.filter(fp => !leaves.includes(fp));
+          if (added.length) {
+            // Revisit only apps already passed before this rotation, ahead of self.
+            const revisit = queue.slice(0, pos).filter(item => item.autoRenew && added.includes(item.fingerprint));
+            queue.splice(pos + 1, 0, ...revisit);
+          }
+          leaves = refreshed;
         }
         finally {
           await BackgroundInstallTask.release('renewal-batch');

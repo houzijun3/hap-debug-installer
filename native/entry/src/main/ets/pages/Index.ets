@@ -1,3 +1,4 @@
+import { IdentityForm } from '../components/IdentityForm';
 import { TaskHandle, TaskRegistry } from '../jobs/TaskRegistry';
 import accessibility from '@ohos.accessibility';
 import { Motion } from '../theme/Motion';
@@ -61,6 +62,7 @@ struct ScanGlyph {
 @Component
 struct Index {
   @Provide('quietMotion') quiet: boolean = false;
+  @State private deviceRole: string = '尚未绑定';
   @State private cover: number = 0;
   private updateCover(): void {
     const covered = !!this.page() && !this.pane();
@@ -209,6 +211,7 @@ struct Index {
     this.updateCover();
     if (previous && previous !== '应用详情' && page !== '应用详情') this.replaceContent(false);
     if (page === '调试证书') this.readCertificates(true);
+    if (page === '签名身份') this.readAccount();
   }
   private back(): void {
     if (!this.stack.length) return;
@@ -431,8 +434,10 @@ struct Index {
     const revision = ++this.accountRead;
     try {
       const account = await AccountService.current(this.context());
+      const role = account ? await SigningIdentityRecovery.role(this.context(), account).catch(() => '待核对') : '尚未绑定';
       if (this.visible && this.accountRead === revision) {
         this.accountLoaded = true;
+        this.deviceRole = role;
         this.leadDays = RenewalPolicy.days(account?.developerVerified);
         this.accountLabel = account?.label || '';
         this.avatar = account?.avatarUrl || '';
@@ -1048,7 +1053,11 @@ struct Index {
       this.line()
       this.menu('更新通道', row.preview ? '包含预发布版' : '仅正式版', () => this.resolveUpdate(row, true))
       this.line()
-      this.info('最新版本', row.latest || row.tag || '待检查')
+      this.info('GitHub 最新发布', row.tag || '待检查')
+      this.line()
+      this.info('本机安装包版本', row.current || '待检查')
+      this.line()
+      this.info('最新安装包版本', row.latest || '待核验')
       this.line()
       this.info('上次检查', row.checked ? localDate(row.checked, true) : '尚未检查')
       this.line()
@@ -1359,13 +1368,29 @@ struct Index {
       if (this.certificateMessage !== '正在读取调试证书') {
         this.command('刷新证书列表', () => { this.readCertificates(); })
       }
+    } else if (this.page() === '导出加密签名身份' || this.page() === '导入加密签名身份') {
+      IdentityForm({ importing: this.page() === '导入加密签名身份', dark: this.dark(), done: () => {
+        if (this.page() === '导入加密签名身份') InstallerSetup.resume(this.context(), true);
+        if (this.page().endsWith('加密签名身份')) this.back();
+        this.reload();
+      } })
     } else if (this.page() === '签名身份' || this.page() === '自身续签') {
       Column() {
         this.info('华为账号', this.accountLabel || '未登录')
         this.line()
+        if (this.page() === '签名身份') {
+          this.info('当前设备', this.deviceRole)
+          this.line()
+        }
         this.info('状态', this.page() === '签名身份' ? this.identityStatus : this.selfStatus)
         if (this.page() === '签名身份' || isCertificateLimit(this.selfStatus)) {
           this.line()
+          if (this.page() === '签名身份' && this.accountLabel) {
+            this.menu('导出加密签名身份', '', () => this.open('导出加密签名身份'))
+            this.line()
+            this.menu('导入加密签名身份', '', () => this.open('导入加密签名身份'))
+            this.line()
+          }
           this.menu(this.page() === '签名身份' ? '调试证书' : '查看证书', '', () => this.open('调试证书'))
         }
         if (this.page() === '自身续签' && this.records.some((r: InstallationRecord) => r.bundleName === SELF_BUNDLE)) {

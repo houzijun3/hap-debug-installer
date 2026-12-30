@@ -107,7 +107,7 @@ function renewalFixture() {
  const store={get:async id=>f.pending.get(id),save:async job=>{f.pending.set(job.id,job);},forget:async id=>f.pending.delete(id),listAll:async()=>[...f.pending.values()]};
  const {RenewalService:R}=loadEts('installer/RenewalService',{
   '../data/CertificateQuota':loadEts('data/CertificateQuota'),
-  '../data/SigningIdentity':{SigningIdentityRecovery:{retryCertificate:async()=>{f.retry=true;},rememberLimit:async()=>{f.limit=true;}}},
+  '../data/SigningIdentity':{SigningIdentityRecovery:{rotatedLeaves:async()=>f.leaves||[],retryCertificate:async()=>{f.retry=true;},rememberLimit:async()=>{f.limit=true;}}},
   '../jobs/InstalledSigningExpiry':{InstalledSigningExpiry:{read:async()=>f.expiry || 0}},
   '@kit.CoreFileKit':{fileUri:{getUriFromPath:x=>x}},'./RenewalPolicy':{RenewalPolicy,RenewalProof},
   './InstallationHistory':{InstallationHistory:{setRenewalState:async(_c,r,id,message,retry,expiry=r.expiresAt)=>{
@@ -489,4 +489,13 @@ test('HAP minimum API is checked separately from target API, including HarmonyOS
   assert.doesNotThrow(check);
   deviceInfo.sdkApiVersion=24;
   assert.throws(check,/系统版本过低/);
+});
+
+test('mid-batch rotation revisits skipped receipts and signs self last',async()=>{
+  const f=renewalFixture(), early=f.make('com.example.early'), target=f.make('com.example.due');
+  early.expiresAt=Date.now()/1000+90*86400;
+  f.rows=[early,target,f.make(f.self)];
+  f.onInstall=async id=>{if(id===target.bundleName) f.leaves=[target.fingerprint];};
+  await f.R.run({});
+  assert.deepEqual(f.calls.filter(id=>!id.startsWith('saved:')),[target.bundleName,early.bundleName,f.self]);
 });

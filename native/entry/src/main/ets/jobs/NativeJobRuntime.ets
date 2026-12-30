@@ -308,7 +308,7 @@ export class NativeJobRuntime implements JobRuntime {
       }
       this.assertRenewalTarget(job, installed);
       // Resolve the deadline before deciding whether issuance is necessary.
-      await this.ensureAccountProfile(job, await SigningIdentityRecovery.restore(this.context, this.account));
+      await this.ensureAccountProfile(job);
       return;
     }
     if ((this.device.isLocalDevice !== false && LocalBundles.isSelfBundle(job.bundleName))) {
@@ -357,7 +357,7 @@ export class NativeJobRuntime implements JobRuntime {
     const scope = JSON.stringify([this.account.userId, this.account.teamId]);
     const rows = await InstallationHistory.list(this.context);
     const target = rows.find(row => row.bundleName === job.bundleName);
-    if (!target?.autoRenew || target.pendingJobId !== job.id || target.account !== scope ||
+    if (!target?.autoRenew || target.fingerprint !== fingerprint || target.pendingJobId !== job.id || target.account !== scope ||
       target.sha256 !== job.expectedSha256 || target.versionCode !== job.versionCode) return false;
     const self = LocalBundles.selfSigningFingerprint();
     if (!self || (self === fingerprint && !rows.some(row =>
@@ -430,7 +430,11 @@ export class NativeJobRuntime implements JobRuntime {
       }
     }
     const guard = (id: string, fp: string): Promise<boolean> => this.canRotate(job, id, fp);
-    const minimumExpiry = Math.max(Math.floor(Date.now() / 1000) + 3600, job.renewalPreviousExpiry || 0);
+    // A revoked leaf no longer grants its advertised remaining lifetime.
+    const replaced = job.renewalRequestedAt > 0 && fingerprint.length === 64 &&
+      (await SigningIdentityRecovery.rotatedLeaves(this.context, this.account)).includes(fingerprint);
+    const minimumExpiry = Math.max(Math.floor(Date.now() / 1000) + 3600,
+      replaced ? 0 : job.renewalPreviousExpiry || 0);
     if (fingerprint.length === 64) {
       try {
         const matched = await SigningIdentityRecovery.matchingInstalledCertificate(
@@ -739,6 +743,14 @@ export class NativeJobRuntime implements JobRuntime {
         throw new JobFailure(FailureKind.INVALID_PACKAGE, I18n.t('续签授权尚未核对或已失效，旧应用已保留'));
       }
       await this.assertCompatibleUpdate(job);
+      if (this.account && LocalBundles.isSelfBundle(job.bundleName)) {
+        const changed = await SigningIdentityRecovery.rotatedLeaves(this.context, this.account);
+        const scope = JSON.stringify([this.account.userId, this.account.teamId]);
+        if (changed.length && (await InstallationHistory.list(this.context)).some(row =>
+          row.bundleName !== job.bundleName && row.account === scope && row.autoRenew && changed.includes(row.fingerprint))) {
+          throw new JobFailure(FailureKind.TRANSIENT, '正在为关联应用续签，稍后继续自身续签');
+        }
+      }
       if (job.renewalInstallBaseline <= 0) job.renewalInstallBaseline = installed?.updateTime ?? 0;
       await this.store.save(job);
     }

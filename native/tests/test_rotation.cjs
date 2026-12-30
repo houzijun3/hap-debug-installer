@@ -42,24 +42,32 @@ function fixture() {
   f.owned=ids=>f.prefs.set('created:'+f.scope,JSON.stringify(Object.fromEntries(ids.map(id=>[id,f.fp(id)]))));
   f.owned(['2','3','4']);
   f.files.set('/sandbox/signing-identity/identity.pem','-----BEGIN PRIVATE KEY-----');
+  f.actions=[];
+  f.bind=()=>{
+    const dir='/sandbox/signing-identity/';
+    f.files.set(dir+'identity.cer','2');
+    f.prefs.set('identity',JSON.stringify({accountId:'u',teamId:'t',certId:'2',privateKeyPath:dir+'identity.pem',
+      certificatePath:dir+'identity.cer',certExpiry:now+4*day}));
+  };
   class AgcClient {
     async certificates(){return f.rows;}
     async certificateUrl(id){return id;}
     async download(id){return f.wrong?'9':id;}
     async deleteCertificates(ids){
-      f.deleted.push(...ids);
+      f.deleted.push(...ids);f.actions.push('delete:'+ids.join(','));
       if(f.deny)throw new failures.ServiceFailure(jobs.FailureKind.INTERNAL,'refused');
       if(!f.keep) f.rows=f.rows.filter(r=>!ids.includes(r.id));
       if(f.drop)throw Error('timeout');
     }
     async createCertificate(){
-      f.adds++;
+      f.adds++;f.actions.push('add');if(f.lost)throw Error('timeout');
       if(!f.space && (f.adds===1 || f.full))throw new failures.ServiceFailure(jobs.FailureKind.CERTIFICATE_LIMIT,quota.CERTIFICATE_FULL);
       const created=record('5',100);f.rows.push(created);return created;
     }
   }
   const io={accessSync:p=>f.files.has(p),readTextSync:p=>f.files.get(p),mkdirSync:p=>f.files.set(p,''),
     renameSync:(a,b)=>{f.files.set(b,f.files.get(a));f.files.delete(a);},unlinkSync:p=>f.files.delete(p)};
+  f.io=io;
   const prefs={get:async(k,d)=>f.prefs.get(k)??d,put:async(k,v)=>f.prefs.set(k,v),delete:async k=>f.prefs.delete(k),flush:async()=>{}};
   const {SigningIdentityRecovery:R}=loadEts('data/SigningIdentity',{
     './AgcClient':{AgcClient},'../jobs/InstallJob':jobs,'./ServiceFailure':failures,'./CertificateQuota':quota,
@@ -73,62 +81,75 @@ function fixture() {
   return f;
 }
 
-test('one confirmed quota rejection releases only earliest owned debug certificate; concurrent renewals share issuance',async()=>{
-  const f=fixture();
-  const [a,b]=await Promise.all([f.issue(),f.issue()]);
-  assert.deepEqual(f.deleted,['3']);assert.equal(f.adds,2);
-  assert.equal(a.certId,'5');assert.equal(b.certId,'5');
-  assert.equal(JSON.parse(f.prefs.get('created:'+f.scope))['5'],f.fp('5'));
-  assert.equal((await f.issue()).certId,'5');assert.equal(f.adds,2);
-});
-test('unproven creation, different team, wrong fingerprint or protected dependency cannot trigger deletion',async()=>{
-  for(const mode of ['legacy','team','changed','protected']){
-    const f=fixture();
-    if(mode==='legacy')f.owned([]);
-    if(mode==='team')f.account.teamId='other';
-    if(mode==='changed')f.wrong=true;
-    await assert.rejects(f.issue(async()=>mode!=='protected'),/上限/);
-    assert.deepEqual(f.deleted,[]);
+test('single slot: rotate only the bound certificate, even with free slots and earlier historical expiry',async()=>{
+  for (const free of [true,false]) {
+    const f=fixture(); f.bind(); f.space=true;
+    if(free) f.rows=f.rows.filter(r=>r.id!=='1');
+    const [a,b]=await Promise.all([f.issue(),f.issue()]);
+    assert.deepEqual(f.deleted,['2']); assert.equal(f.adds,1);
+    assert.deepEqual(f.actions,['delete:2','add']);
+    assert.equal(a.certId,'5');assert.equal(b.certId,'5');
+    assert.equal(JSON.parse(f.prefs.get('created:'+f.scope))['5'],f.fp('5'));
+    assert.equal((await f.issue()).certId,'5');assert.equal(f.adds,1);
   }
 });
-test('lost delete response uses fresh list and unresolved requests never trigger a second deletion', async()=>{
+test('unproven ownership, team switch, protected app or shared role never deletes a slot',async()=>{
+  for (const mode of ['legacy','team','changed','protected','shared']) {
+    const f=fixture();f.bind();
+    if(mode==='legacy') f.owned([]);
+    if(mode==='team') f.account.teamId='other';
+    if(mode==='changed') f.wrong=true;
+    if(mode==='shared') f.prefs.set('shared:'+f.scope,true);
+    await assert.rejects(f.issue(async()=>mode!=='protected'));
+    assert.deepEqual(f.actions,[]);
+  }
+});
+test('shared device recovers the main device successor and never issues its own',async()=>{
+  const f=fixture();f.bind();f.prefs.set('shared:'+f.scope,true);
+  f.rows=[];await assert.rejects(f.issue(),/主设备/);
+  f.rows.push({id:'6',certType:1,expireTime:now+100*day,certObjectId:'6',certName:'hdi-main-2'});
+  assert.equal((await f.issue()).certId,'6');assert.deepEqual(f.actions,[]);
+  assert.equal(await f.R.role(f.context,f.account),'共享设备');
+});
+test('first login on another device sees installer marker before generating a key',async()=>{
+  const f=fixture(); f.files.clear(); f.owned([]);
+  f.rows[0].certName='hdi-main-initial';
+  await assert.rejects(f.R.ensureForInstall(f.context,f.account),/主设备/);
+  assert.deepEqual(f.actions,[]);assert.ok(!f.files.has('/sandbox/signing-identity/identity.pem'));
+});
+test('only refresh the profile when current certificate has enough time',async()=>{
+  const f=fixture();f.bind();
+  assert.equal((await f.R.ensureForRenewal(f.context,f.account,now+day,async()=>true)).certId,'2');
+  assert.deepEqual(f.actions,[]);
+});
+test('lost delete response checks inventory without issuing a second delete',async()=>{
   for(const keep of [true,false]){
-    const f=fixture();f.drop=true;f.keep=keep;
+    const f=fixture();f.bind();f.drop=true;f.keep=keep;f.space=true;
     if(keep){
-      await assert.rejects(f.issue(),/上限/);
-      await assert.rejects(f.issue(),/上限/);
-      assert.equal(f.adds,1);
+      await assert.rejects(f.issue());await assert.rejects(f.issue());
+      assert.equal(f.adds,0);
     } else assert.equal((await f.issue()).certId,'5');
-    assert.deepEqual(f.deleted,['3']);
+    assert.deepEqual(f.deleted,['2']);
   }
 });
-test('a rejected cloud deletion leaves the original identity usable and clears pending markers',async()=>{
-  const f=fixture();f.deny=true;
-  const dir='/sandbox/signing-identity/';
-  f.files.set(dir+'identity.cer','3');
-  f.prefs.set('identity',JSON.stringify({accountId:'u',certId:'3',privateKeyPath:dir+'identity.pem',
-    certificatePath:dir+'identity.cer',certExpiry:now+2*day}));
+test('rejected deletion preserves original signing material',async()=>{
+  const f=fixture();f.bind();f.deny=true;
   await assert.rejects(f.issue(),/refused/);
-  assert.equal((await f.R.load(f.context,f.account)).certId,'3');
-  assert.equal(f.prefs.has('rotation:'+f.scope),false);
-  assert.equal(f.adds,1);
+  assert.equal((await f.R.load(f.context,f.account)).certId,'2');
+  assert.equal(f.prefs.has('rotation:'+f.scope),false);assert.equal(f.adds,0);
 });
-test('second quota rejection pauses rather than exhausting all slots',async()=>{
-  const f=fixture();f.full=true;
+test('a full slot after release never cascades to a second deletion',async()=>{
+  const f=fixture();f.bind();f.full=true;
   await assert.rejects(f.issue(),/上限/);await assert.rejects(f.issue(),/上限/);
-  assert.deepEqual(f.deleted,['3']);assert.equal(f.adds,2);
+  assert.deepEqual(f.deleted,['2']);assert.equal(f.adds,1);
 });
-test('normal issuance retires old identity locally, keeps key and does not claim ownership of restored material',async()=>{
-  const f=fixture();f.space=true;f.owned([]);
-  const dir='/sandbox/signing-identity/';
-  f.files.set(dir+'identity.cer','2');
-  f.prefs.set('identity',JSON.stringify({accountId:'u',certId:'2',privateKeyPath:dir+'identity.pem',
-    certificatePath:dir+'identity.cer',certExpiry:now+day}));
-  await f.issue();
-  assert.deepEqual(Array.from(await f.R.retired(f.context,f.account)),['2']);
-  assert.deepEqual(Object.keys(JSON.parse(f.prefs.get('created:'+f.scope))),['5']);
-  assert.deepEqual(f.deleted,[]);assert.equal(f.files.get(dir+'identity.pem'),'-----BEGIN PRIVATE KEY-----');
-  assert.equal(await f.R.matchingInstalledCertificate(f.context,f.account,f.fp('2')),undefined);
+test('lost create response never issues twice and cannot confer deletion authority',async()=>{
+  const f=fixture();f.bind();f.lost=true;
+  await assert.rejects(f.issue(),/timeout/);await assert.rejects(f.issue(),/待核对/);
+  f.rows.push({id:'6',certType:1,expireTime:now+100*day,certObjectId:'6',certName:'hdi-main-2'});
+  assert.equal((await f.issue()).certId,'6');
+  assert.equal(await f.R.role(f.context,f.account),'共享设备');
+  assert.deepEqual(f.actions,['delete:2','add']);
 });
 
 test('icon archive fallback is shared, each row owns pixels, and renewal reuses the cached thumbnail',async()=>{
@@ -159,4 +180,48 @@ test('icon archive fallback is shared, each row owns pixels, and renewal reuses 
   await H.capture(context,'com.example.app',9,'/new.hap',false);
   assert.equal(new Uint8Array((await H.load(context,'com.example.app','Main',9,async()=>'')).bytes)[0],42);
   assert.equal(system,2);
+});
+
+test('rotated receipts renew before the old deadline but still require exact device identity and retry window',async()=>{
+  const f=fixture(); f.bind(); f.space=true;
+  await f.issue();
+  const leaves=await f.R.rotatedLeaves(f.context,f.account);
+  assert.deepEqual([...leaves],[f.fp('2')]);
+  const proof=Object.assign(new RenewalProof(),{enabled:true,account:'u',currentAccount:'u',
+    version:2,installedVersion:2,installedAt:now*1000,currentInstalledAt:now*1000,
+    fingerprint:f.fp('2'),currentFingerprint:f.fp('2'),expiresAt:now+60*day});
+  assert.match(policy.reason(proof,now),/尚未/);
+  proof.certificateReplaced=leaves.includes(proof.fingerprint);
+  assert.equal(policy.reason(proof,now),'');
+  proof.retryAfter=now+3600; assert.match(policy.reason(proof,now),/等待/);
+  proof.currentFingerprint=f.fp('3');assert.match(policy.reason(proof,now),/身份/);
+});
+test('an ambiguous legacy binding cannot replace a vanished certificate on a different device',async()=>{
+  const f=fixture();f.bind();f.owned([]);f.rows=[];f.space=true;
+  await assert.rejects(f.issue(),/主设备/);
+  assert.deepEqual(f.actions,[]);
+});
+
+test('interrupted shared import commits the verified pair after restart without revocation authority',async()=>{
+  const f=fixture();f.bind();
+  const rename=f.io.renameSync;
+  f.io.renameSync=(a,b)=>{if(a.endsWith('.import'))throw Error('power loss');rename(a,b);};
+  const apply=()=>f.R.useShared(f.context,f.account,{certId:'7',certExpiry:now+90*day},
+    '-----BEGIN PRIVATE KEY-----shared','7',3,true);
+  await assert.rejects(f.R.exclusive(f.context,f.account,apply),/power loss/);
+  assert.ok(f.prefs.get('import-target'));
+  f.io.renameSync=rename;
+  const identity=await f.R.load(f.context,f.account);
+  assert.equal(identity.certId,'7');
+  assert.equal(f.files.get(identity.certificatePath),'7');
+  assert.equal(await f.R.role(f.context,f.account),'共享设备');
+  assert.equal(f.prefs.get('generation:'+f.scope),3);
+  assert.equal(f.prefs.has('import-target'),false);
+  assert.deepEqual(f.actions,[]);
+});
+test('a different pending mutation prevents replacing the original private key',async()=>{
+  const f=fixture();f.bind();f.prefs.set('issuing:'+f.scope,'request:hdi-main-2');
+  const before=[...f.files];
+  await assert.rejects(f.R.exclusive(f.context,f.account,async()=>{throw Error('should not run');}),/核对/);
+  assert.deepEqual([...f.files],before);
 });

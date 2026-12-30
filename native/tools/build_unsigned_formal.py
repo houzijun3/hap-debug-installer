@@ -39,6 +39,15 @@ def main():
             raise ValueError('Unexpected device types')
         if {a['name'] for a in module['abilities']} != {'EntryAbility', 'InstallAbility'}:
             raise ValueError('Unexpected abilities')
+        # A qualified resource overrides the shared startup icon in dark mode.
+        icons = {name for name in archive.namelist() if name.startswith('resources/') and
+                 Path(name).stem in {'app_icon', 'start_window_icon'}}
+        expected = {'resources/base/media/app_icon.svg', 'resources/base/media/start_window_icon.svg'}
+        if icons != expected or any(archive.read(name) != (ROOT / 'entry/src/main' / name).read_bytes()
+                                    for name in expected):
+            raise ValueError('Unexpected launcher or startup icon override')
+        if any(a.get('startWindowIcon') != '$media:start_window_icon' for a in module['abilities']):
+            raise ValueError('Unexpected startup icon reference')
         workers = module.get('extensionAbilities', [])
         if len(workers) != 1 or workers[0]['name'] != 'UpdateWorker' or workers[0]['exported']:
             raise ValueError('Unexpected update worker')

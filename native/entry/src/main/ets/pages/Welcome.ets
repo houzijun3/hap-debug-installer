@@ -1,3 +1,4 @@
+import { IdentityForm } from '../components/IdentityForm';
 import { DeviceEnvironment } from '../jobs/DeviceEnvironment';
 import { KeyCode } from '@kit.InputKit';
 import { localDate } from '../data/LocalDate';
@@ -100,6 +101,7 @@ struct Welcome {
   private own: string = '';
   private generation: number = 0;
   private ctx(): common.UIAbilityContext { return this.getUIContext().getHostContext() as common.UIAbilityContext; }
+  @State private importingIdentity: boolean = false;
   private dark(): boolean { return this.mode === 2 || (this.mode === 0 && this.systemDark); }
   private colors(): Palette { return Palette.forMode(this.dark()); }
   private hero(): boolean { return this.step === GuideStep.Welcome || this.step === GuideStep.Ready; }
@@ -393,12 +395,17 @@ struct Welcome {
       this.action('前往认证', () => this.openVerification())
       this.secondary('暂不升级', () => this.go(GuideStep.Prepare))
     } else if (this.step === GuideStep.Prepare) {
-      if (this.linked && this.certificate) {
+      if (this.importingIdentity) {
+        this.secondary('返回准备签名', () => { this.importingIdentity = false; })
+      } else if (this.linked && this.certificate) {
         this.action('继续', () => this.go(GuideStep.Retain))
       } else {
         this.action(this.certificate ? '重新连接' : this.message ? '重试' : '开始准备', () => {
           this.run('正在准备', async (token: number) => { await this.prepare(token); });
         })
+        if (!this.certificate && !this.work) {
+          this.secondary('从主设备导入签名身份', () => { this.importingIdentity = true; this.message = ''; })
+        }
         if (this.message && this.certificate && !DeviceEnvironment.desktop()) {
           this.secondary('打开无线调试设置', () => {
             new HdcDeviceBridge(this.ctx()).openWirelessSettings().catch(() => { this.message = '请在系统设置的开发者选项中开启无线调试。'; });
@@ -495,7 +502,14 @@ struct Welcome {
     } else if (this.step === GuideStep.Verify) {
       this.paragraph('完成开发者实名认证后，可延长调试有效期，减少续签次数。')
     } else if (this.step === GuideStep.Prepare) {
-      this.preparation()
+      if (this.importingIdentity) {
+        IdentityForm({ importing: true, dark: this.dark(), done: () => {
+          this.importingIdentity = false;
+          this.run('正在准备', async (token: number) => { await this.prepare(token); });
+        } })
+      } else {
+        this.preparation()
+      }
     } else if (this.step === GuideStep.Retain) {
       this.paragraph('开启后，将保留原始安装包，在调试授权到期前自动续期。可随时在「我的」中关闭。')
       Row({ space: 10 }) {

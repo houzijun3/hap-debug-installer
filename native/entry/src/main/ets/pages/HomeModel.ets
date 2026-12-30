@@ -56,7 +56,8 @@ export class HomeModel {
     if (row.queryRetryAt) return '需要处理';
     if (row.paused) return row.status ? '需要处理' : '已暂停';
     if (row.status === '有可用更新') return '可用更新';
-    if (row.checked && (row.status === '已是最新版本' || row.status === '更新成功')) return '已是最新';
+    if (row.checked && (row.status === '已是最新版本' || row.status === '更新成功' ||
+      row.status === '本机安装包版本更高' || row.status.startsWith('原生安装包已是最新'))) return '已是最新';
     return '需要处理';
   }
 

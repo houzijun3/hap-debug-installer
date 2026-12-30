@@ -39,6 +39,7 @@ export class Updates {
   list(): Source[] {
     const rows = JSON.parse(this.get('sources') || '[]') as Source[];
     for (const row of rows) {
+      Policy.migrate(row);
       // 0.1.11 could overwrite the pause reason with the last failed observation.
       if (row.queryRetryAt === undefined &&
         (row.status === '无法核对目标设备上的应用，已保留原应用' || row.status === '目标设备已断开' ||

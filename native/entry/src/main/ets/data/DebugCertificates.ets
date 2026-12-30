@@ -19,6 +19,7 @@ export async function debugCertificates(context: common.UIAbilityContext): Promi
   if (!account) throw new Error('请先登录华为开发者账号');
   const rows = await new AgcClient(account).certificates();
   const identity = await SigningIdentityRecovery.load(context, account);
+  const shared = await SigningIdentityRecovery.shared(context, account);
   const retired = await SigningIdentityRecovery.retired(context, account);
   const current = await AccountService.current(context);
   if (!current || current.userId !== account.userId || current.teamId !== account.teamId) {
@@ -41,6 +42,10 @@ export async function debugCertificates(context: common.UIAbilityContext): Promi
     item.deadline = expiry ? '有效期至 ' + localDate(expiry * 1000) : '有效期待核对';
     item.canDelete = !(item.used && validDebugCount <= 1);
     item.deleteReason = item.canDelete ? '' : '当前证书正在使用，且没有可切换的替代证书';
+    if (shared && (identity?.certId === item.id || item.name.startsWith('hdi-main-'))) {
+      item.canDelete = false;
+      item.deleteReason = '共享证书由主设备管理';
+    }
     items.push(item);
   }
   return items.sort((a: DebugCertificate, b: DebugCertificate) => Number(b.used) - Number(a.used));

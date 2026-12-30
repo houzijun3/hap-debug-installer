@@ -51,7 +51,7 @@ export class UpdateFlow {
     result.notes = (release.body || '作者未提供更新说明').slice(0, 12000);
     source.notes = result.notes.slice(0, 2000);
     const options = Policy.haps(release);
-    let selected = filename ? options.find((a: Asset) => a.name === filename) : Policy.match(options, pattern);
+    let selected = filename ? options.find((a: Asset) => a.name === filename) : Policy.match(options, pattern, source.tag);
     if (!selected && !filename && ui) {
       let offset = 0;
       while (!selected) {
@@ -68,7 +68,7 @@ export class UpdateFlow {
       }
     }
     if (!selected) throw new Error('请手动选择 HAP 文件');
-    source.pattern = Policy.pattern(selected.name);
+    source.pattern = Policy.pattern(selected.name, source.tag);
     result.digest = await db.digest(source.repo, release, selected);
     result.size = selected.size;
     result.url = selected.browser_download_url;
@@ -115,6 +115,7 @@ export class UpdateFlow {
       await InstallDeviceCompatibility.confirmPackage(job, info.deviceTypes, info.displayName);
       const source = item.source;
       source.bundle = job.bundleName;
+      source.latestCode = job.versionCode;
       source.latest = job.versionName || String(job.versionCode);
       source.title = info.displayName || job.bundleName;
       source.permissions = await PackageArchive.permissions(job.cachePath);
@@ -191,7 +192,7 @@ export class UpdateFlow {
     } else if (installed || item.version >= (item.job?.versionCode || 0)) {
       row.paused = false;
       row.seen = item.digest;
-      row.status = '已是最新版本';
+      row.status = Policy.packageStatus(row);
     } else {
       row.checked = 0;
       row.status = '有可用更新';
@@ -277,6 +278,8 @@ export class UpdateFlow {
       handle.check();
       row.current = state.versionName || String(state.versionCode);
       row.installedCode = state.versionCode;
+      row.latest = row.current;
+      row.latestCode = job.versionCode;
       row.seen = job.expectedSha256;
       row.status = '更新成功';
       row.retry = 0;
@@ -353,7 +356,11 @@ export class UpdateFlow {
       handle.check();
       row.tag = item.source.tag;
       row.notes = item.source.notes;
-      if (!item.digest || row.seen !== item.digest) row.latest = row.tag;
+      if (!item.digest || row.seen !== item.digest) {
+        row.seen = '';
+        row.latestCode = 0;
+        row.latest = '';
+      }
       if (item.source.identity !== row.identity || !row.fingerprint || state.fingerprint !== row.fingerprint) {
         row.paused = true;
         row.status = '身份变化，请重新确认';
@@ -361,12 +368,14 @@ export class UpdateFlow {
         row.paused = true;
         row.status = '无可信摘要，请手动确认';
       } else if (row.seen === item.digest) {
-        row.status = '已是最新版本';
+        row.status = Policy.packageStatus(row);
       } else {
         if (!await db.network()) throw new Error(DeviceEnvironment.waitNetwork());
         await UpdateFlow.inspect(context, item, row.bundle, progress, handle);
         handle.check();
         row.latest = item.source.latest;
+        row.latestCode = item.source.latestCode;
+        row.pattern = item.source.pattern;
         if (item.baseline !== undefined) row.permissions = item.baseline.slice();
         const reason = Policy.changes(row, item.source);
         if (UpdateFlow.reviewPermissions(item)) {
@@ -387,7 +396,7 @@ export class UpdateFlow {
           }
         } else {
           row.seen = item.digest;
-          row.status = '已是最新版本';
+          row.status = Policy.packageStatus(row);
         }
       }
     } catch (error) {

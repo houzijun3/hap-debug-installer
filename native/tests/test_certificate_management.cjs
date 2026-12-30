@@ -31,6 +31,8 @@ function fixture(options = {}) {
     refresh: async account => account
   };
   const recovery = {
+    exclusive:async (context,account,work)=>work(),
+    shared: async () => !!options.shared,
     load: async () => state.current.certId ? { certId: state.current.certId } : undefined,
     expirySeconds: value => Number(value || 0),
     prepareCertificateDeletion: async () => state.prepare === 'same' ? { certId: state.current.certId } : undefined,
@@ -83,4 +85,10 @@ test('clears the tombstone after an explicit AGC rejection', async () => {
   await assert.rejects(f.manager.remove({}, '1'), /refused/);
   assert.equal(f.state.cancel, true);
   assert.equal([...f.state.prefs.keys()].length, 0);
+});
+
+test('a shared device cannot revoke the shared certificate',async()=>{
+  const f=fixture({current:'1',shared:true,prepare:'other'});
+  await assert.rejects(f.manager.remove({},'1'),/主设备/);
+  assert.deepEqual(f.state.deletes,[]);
 });

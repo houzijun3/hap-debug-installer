@@ -1,4 +1,5 @@
 export class RenewalProof {
+  certificateReplaced: boolean = false;
   developer: boolean = false;
   enabled: boolean = false;
   account: string = '';
@@ -41,7 +42,7 @@ export class RenewalPolicy {
     if (proof.installedAt <= 0 || proof.installedAt !== proof.currentInstalledAt ||
       !proof.fingerprint || proof.fingerprint !== proof.currentFingerprint) return '安装身份或安装时间已变化';
     if (!Number.isFinite(proof.expiresAt) || proof.expiresAt <= 0) return '尚未核实有效期';
-    if (!RenewalPolicy.dueSoon(proof.expiresAt, proof.installedAt, RenewalPolicy.days(proof.developer), now)) return '尚未进入续签时间';
+    if (!proof.certificateReplaced && !RenewalPolicy.dueSoon(proof.expiresAt, proof.installedAt, RenewalPolicy.days(proof.developer), now)) return '尚未进入续签时间';
     if (proof.retryAfter > now) return '等待下次重试';
     return '';
   }

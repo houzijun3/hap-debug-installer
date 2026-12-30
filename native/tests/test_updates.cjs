@@ -139,7 +139,7 @@ for(const change of ['digest','missing','other','same','lower','permissions','id
     assert.equal(f.history,0);
     if(change==='withdrawn')assert.equal(f.read(),undefined);
     else if(change==='same'||change==='lower'){
-      assert.equal(f.read().status,'已是最新版本');
+      assert.equal(f.read().status,change==='lower'?'本机安装包版本更高':'已是最新版本');
       assert.equal(f.read().seen,f.task.expectedSha256);
     } else assert.equal(f.read().seen,'');
     if(['identity','permissions','account','signer','missing'].includes(change))assert.ok(f.read().paused);
@@ -449,4 +449,51 @@ test('lost receipt is reconciled after restart without a second submission', asy
   assert.equal(f.history, 1);
   assert.equal(f.submits, 1);
   assert.equal(f.store.get('submitted:' + f.row.bundle), '');
+});
+
+test('Orahako prerelease changes preserve the unsigned HAP variant and separate shell versions',()=>{
+  const tags=['0.15.0-canary.38','0.15.0-canary.39','0.15.0-rc.1','0.15.0-rc.3','0.15.0','0.16.0-alpha.1','0.16.0-beta.2'];
+  const old='app-harmony-#-canary.38-unsigned.hap';
+  for (const version of tags) {
+    const item=hap('app-harmony-'+version+'-unsigned.hap');
+    const signed=hap('app-harmony-'+version+'-signed.hap');
+    assert.equal(Policy.match([signed,item],old,'v'+version),item);
+    assert.equal(Policy.match([item,item],old,'v'+version),undefined);
+  }
+  const rows=tags.slice(0,4).map((tag,i)=>release(i+1,{tag_name:'v'+tag,prerelease:true,
+    assets:[hap('app-harmony-'+tag+'-unsigned.hap')]}));
+  rows.push(release(5,{assets:[]}));
+  assert.equal(Policy.newest(rows,true).tag_name,'v0.15.0-rc.3');
+  assert.equal(Policy.newest(rows,false),undefined);
+  for(const [tag,version,code] of [['canary.39','0.1.2',1000002],['rc.3','0.2.0',1000003]]){
+    const row=Object.assign(new Source(),{repo:'Youwenqwq/orahako',bundle:'me.uwen.orahako',
+      tag:'v0.15.0-'+tag,current:version,installedCode:code,latestCode:code,latest:version});
+    assert.match(Policy.packageStatus(row),/酸橙盒内/);
+  }
+});
+test('migration retries only legacy selection failures, not intentional or safety pauses',()=>{
+  for (const status of ['请手动选择 HAP 文件','','等待权限确认','身份变化，请重新确认']){
+    const row={pattern:'app-harmony-#-canary.38-unsigned.hap',seen:'previous',paused:true,status,checked:123,retry:456};
+    Policy.migrate(row);
+    assert.equal(row.pattern,'app-harmony-#-unsigned.hap');
+    assert.equal(row.seen,'');
+    assert.equal(row.paused,status!=='请手动选择 HAP 文件');
+    assert.equal(row.checked,row.paused?123:0);
+    row.seen='verified';Policy.migrate(row);assert.equal(row.seen,'verified');
+  }
+});
+test('replacement under the same tag has to pass digest inspection again',async()=>{
+  const f=fixture();f.task.versionCode=1;f.ready();await f.scan(true);
+  assert.equal(f.read().seen,'a'.repeat(64));
+  f.ready();f.api[1].result=JSON.stringify([release(2,{assets:[{...hap(),digest:'sha256:'+'b'.repeat(64)}]})]);
+  f.task.versionCode=2;await f.scan(true);
+  assert.match(f.read().status,/SHA-256 不匹配/);assert.equal(f.read().seen,'');assert.equal(f.submits,0);
+});
+
+test('tag normalization retains numeric architecture and device variants',()=>{
+  const variant=Policy.pattern('app-0.2.1-canary.3-x86_64-tablet-1.5.hap','v0.2.1-canary.3');
+  assert.equal(variant,'app-#-x86_64-tablet-1.5.hap');
+  const next=hap('app-0.2.1-rc.4-x86_64-tablet-1.5.hap');
+  assert.equal(Policy.match([next,hap('app-0.2.1-rc.4-x86_32-tablet-1.5.hap'),
+    hap('app-0.2.1-rc.4-x86_64-tablet-1.6.hap')],variant,'v0.2.1-rc.4'),next);
 });

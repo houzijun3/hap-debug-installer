@@ -177,8 +177,12 @@ export struct SubscriptionList {
         Column({ space: 4 }) {
           Text(cell.item.title || cell.item.bundle).fontSize(16).fontWeight(FontWeight.Medium).fontColor(this.colors().text)
             .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(cell.item.current + (cell.item.latest && cell.item.latest !== cell.item.current ? ' → ' + cell.item.latest : ''))
+          Text(cell.item.current + (cell.item.latest && cell.item.latestCode > cell.item.installedCode ? ' → ' + cell.item.latest : ''))
             .fontSize(13).fontColor(this.colors().textSecondary).maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+          if (cell.item.tag && cell.item.tag.replace(/^v/, '') !== cell.item.latest) {
+            Text('GitHub  ' + cell.item.tag).fontSize(13).fontColor(this.colors().textSecondary)
+              .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
           if (!this.progressFor(cell.item.bundle) && HomeModel.group(cell.item) === '需要处理') {
             Text(HomeModel.status(cell.item)).fontSize(13).fontColor(this.colors().star)
               .maxLines(2).textOverflow({ overflow: TextOverflow.Ellipsis })

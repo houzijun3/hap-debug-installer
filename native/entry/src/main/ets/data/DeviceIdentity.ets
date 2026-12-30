@@ -12,7 +12,7 @@ import { I18n } from './I18n';
  * HarmonyOS 6.1 的 cert.generateCsr 对新生成的密钥报错，
  * 所以由现有 Rust 签名模块基于同一把 PKCS#8 私钥构造 PKCS#10 请求。
  *
- * 私钥只在本机内存与本应用沙箱内产生，不上传、不离开设备。
+ * 私钥在本机生成，用户主动导出时仅写出加密迁移包。
  */
 export class DeviceKeyMaterial {
   /** 未加密的 PKCS#8 PEM：`-----BEGIN PRIVATE KEY-----`。 */
@@ -21,8 +21,6 @@ export class DeviceKeyMaterial {
   csrPem: string = '';
 }
 
-const CERT_NAME_PREFIX = 'qingqi-debug';
-
 function derToPem(label: string, der: Uint8Array): string {
   const base64 = new util.Base64Helper().encodeToStringSync(der);
   let body = '';
@@ -30,14 +28,6 @@ function derToPem(label: string, der: Uint8Array): string {
     body += base64.substring(i, i + 64) + '\n';
   }
   return '-----BEGIN ' + label + '-----\n' + body + '-----END ' + label + '-----\n';
-}
-
-function hex(bytes: Uint8Array): string {
-  let out = '';
-  for (let i = 0; i < bytes.length; i++) {
-    out += bytes[i].toString(16).padStart(2, '0');
-  }
-  return out;
 }
 
 function buildCsr(privateKeyPem: string): string {
@@ -67,17 +57,6 @@ export class DeviceIdentity {
       throw new Error(I18n.t('本机生成的证书请求过长'));
     }
     return material;
-  }
-
-  /**
-   * 证书名带私钥指纹：同一把密钥永远得到同一个名字，便于在 AGC 控制台辨认，
-   * 也让人工清理时知道哪张证书属于这台设备。
-   */
-  static async certNameFor(privateKeyPem: string): Promise<string> {
-    const md = cryptoFramework.createMd('SHA256');
-    await md.update({ data: new util.TextEncoder().encodeInto(privateKeyPem) });
-    const suffix = hex((await md.digest()).data).substring(0, 10);
-    return suffix.length === 10 ? CERT_NAME_PREFIX + '-' + suffix : CERT_NAME_PREFIX;
   }
 
   /// 已有私钥补建 CSR。入参是未加密的 PKCS#8 PEM。

@@ -40,11 +40,8 @@ export class CertificateManager {
     await store.flush();
   }
 
-  private static async removeLocked(context: common.UIAbilityContext, certificateId: string): Promise<void> {
+  private static async removeLocked(context: common.UIAbilityContext, certificateId: string, account: DeveloperAccount): Promise<void> {
     if (!/^\d{1,64}$/.test(certificateId)) throw new Error('证书编号无效');
-    let account = await AccountService.current(context);
-    if (!account) throw new Error('请先登录华为开发者账号');
-    account = await AccountService.refresh(account, true);
     const first = await AccountService.current(context);
     if (!first || first.userId !== account.userId || first.teamId !== account.teamId) {
       throw new Error('账号已变化，请刷新后重试');
@@ -57,6 +54,10 @@ export class CertificateManager {
       throw new Error('该证书不在当前账号下，或不是调试证书');
     }
     const identityBefore = await SigningIdentityRecovery.load(context, account, true);
+    if (await SigningIdentityRecovery.shared(context, account) &&
+      (identityBefore?.certId === certificateId || String(row['certName'] ?? '').startsWith('hdi-main-'))) {
+      throw new Error('共享证书由主设备管理');
+    }
     const expiry = SigningIdentityRecovery.expirySeconds(row['expireTime']);
     const wasCurrent = identityBefore?.certId === certificateId &&
       (expiry <= 0 || expiry > Date.now() / 1000);
@@ -101,8 +102,14 @@ export class CertificateManager {
   }
 
   static async remove(context: common.UIAbilityContext, certificateId: string): Promise<void> {
-    await CertificateManager.pending;
-    CertificateManager.pending = CertificateManager.removeLocked(context, certificateId)
+    if (CertificateManager.pending) throw new Error('请等待上次删除完成');
+    CertificateManager.pending = (async (): Promise<void> => {
+      const account = await AccountService.current(context);
+      if (!account) throw new Error('请先登录华为开发者账号');
+      const refreshed = await AccountService.refresh(account, true);
+      await SigningIdentityRecovery.exclusive(context, refreshed, () =>
+        CertificateManager.removeLocked(context, certificateId, refreshed));
+    })()
       .finally(() => { CertificateManager.pending = undefined; });
     await CertificateManager.pending;
   }

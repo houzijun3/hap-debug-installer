@@ -31,6 +31,8 @@ export class Source {
   current: string = '';
   installedCode: number = 0;
   latest: string = '';
+  latestCode: number = 0;
+  patternVersion: number = 2;
   tag: string = '';
   notes: string = '';
   checked: number = 0;
@@ -57,12 +59,54 @@ export class Policy {
       Number.isFinite(Date.parse(item.published_at)) && Policy.haps(item).length > 0)
       .sort((a: Release, b: Release) => Date.parse(b.published_at) - Date.parse(a.published_at))[0];
   }
-  static pattern(name: string): string {
-    return name.replace(/\d+(?:[._-]\d+)+/g, '#');
+  static pattern(name: string, tag: string = ''): string {
+    // Preserve architecture, form factor and signing suffixes. The old format
+    // replaced the numeric core only, leaving e.g. "#-canary.38-unsigned".
+    const version = tag.replace(/^v/i, '');
+    let normalized = name;
+    if (/^\d+\.\d+\.\d+(?:[-.](?:canary|alpha|beta|rc)[.-]?\d+)?$/i.test(version)) {
+      const start = name.indexOf(version);
+      if (start >= 0 && !/\d/.test(name.charAt(start - 1)) &&
+        !/\d/.test(name.charAt(start + version.length))) {
+        normalized = name.slice(0, start) + '#' + name.slice(start + version.length);
+      }
+    }
+    // Do not erase numeric parts of architecture names (x86_64, arm64-v8a)
+    // or device variants when a release embeds its tag in the file name.
+    if (!normalized.includes('#')) {
+      normalized = normalized.replace(/(^|[-_.])(v?)\d+(?:[._-]\d+)+(?=[._-]|$)/i, '$1$2#');
+    }
+    return normalized
+      .replace(/#[-._](?:canary|alpha|beta|rc)(?:[._-]?(?:\d+|#))?(?=[._-]|$)/ig, '#');
   }
-  static match(items: Asset[], pattern: string): Asset | undefined {
-    const matches = pattern ? items.filter((item: Asset) => Policy.pattern(item.name) === pattern) : items;
+  static migrate(row: Source): void {
+    if (row.patternVersion === 2) return;
+    row.patternVersion = 2;
+    row.pattern = Policy.pattern(row.pattern || '');
+    row.latestCode = 0;
+    row.seen = '';
+    if (row.latest === row.tag) row.latest = '';
+    if (row.paused && row.status === '请手动选择 HAP 文件') {
+      row.paused = false;
+      row.status = '';
+    }
+    if (!row.paused) {
+      row.checked = 0;
+      row.retry = 0;
+    }
+  }
+  static match(items: Asset[], pattern: string, tag: string = ''): Asset | undefined {
+    const matches = pattern ? items.filter((item: Asset) =>
+      Policy.pattern(item.name, tag) === Policy.pattern(pattern)) : items;
     return matches.length === 1 ? matches[0] : undefined;
+  }
+  static packageStatus(row: Source): string {
+    if (row.latestCode && row.latestCode < row.installedCode) return '本机安装包版本更高';
+    if (row.bundle === 'me.uwen.orahako' && row.repo.toLowerCase() === 'youwenqwq/orahako' &&
+      row.installedCode === row.latestCode && row.tag.replace(/^v/, '') !== row.current) {
+      return '原生安装包已是最新，可在酸橙盒内检查更新';
+    }
+    return '已是最新版本';
   }
   static sha(input: string): string {
     if (!input) return '';

@@ -17,6 +17,7 @@ function load(file, mocks = {}, globals = {}) {
   }).outputText;
   vm.runInNewContext(code, { exports, require: n => mocks[n] || (n === './JobStore' ? {JobStore:{setExecutionGuard(){}}} : n === './InstallTaskState' ?
     load('jobs/InstallTaskState.ets', { './InstallJob': load('jobs/InstallJob.ets') }) :
+    n === './CertificateQuota' ? load('data/CertificateQuota.ets') :
     n === './ServiceFailure' ? load('data/ServiceFailure.ets') :
     n === '../jobs/InstallJob' ? load('jobs/InstallJob.ets') :
     n === './JobCancellation' ? load('jobs/JobCancellation.ets') :
@@ -30,12 +31,12 @@ function preferences() {
     if (!stores.has(name)) stores.set(name, new Map());
     const data = stores.get(name);
     return { get: async (k, fallback) => data.has(k) ? data.get(k) : fallback,
-      put: async (k, v) => data.set(k, v), clear: async () => data.clear(), flush: async () => {} };
+      put: async (k, v) => data.set(k, v), delete: async k => data.delete(k), clear: async () => data.clear(), flush: async () => {} };
   } };
 }
 async function fixture({ expiry = 1, backup = true, key = true,
   allowGeneration = false } = {}) {
-  const context = { filesDir: '/sandbox' }, account = { userId: '42' };
+  const context = { filesDir: '/sandbox' }, account = { userId: '42', teamId:'team', site:'CN' };
   const dir = '/sandbox/signing-identity', keyPath = dir + '/identity.pem';
   const identity = { accountId: '42', certId: '100', privateKeyPath: keyPath,
     certificatePath: dir + '/identity.cer', certExpiry: expiry };
@@ -43,6 +44,8 @@ async function fixture({ expiry = 1, backup = true, key = true,
   if (key) files.set(keyPath, KEY);
   const prefs = preferences();
   await (await prefs.getPreferences(context, 'signing-identity')).put('identity', JSON.stringify(identity));
+  if (key) await (await prefs.getPreferences(context, 'signing-identity')).put(
+    'created:' + JSON.stringify(['CN','42','team']), JSON.stringify({'100':'A'.repeat(64)}));
   const state = { creates: 0, generated: 0, cloudReads: 0, acknowledged: [], published: [], certNames: [],
     rows: [{ id: '100', certType: 1, expireTime: expiry, certObjectId: 'cert100' }],
     backup: backup ? { certId: '100', privateKeyPem: KEY, revision: 1 } : undefined };
@@ -67,7 +70,7 @@ async function fixture({ expiry = 1, backup = true, key = true,
       state.backup = { certId, privateKeyPem: pem, revision: 1 }; return true; }
   }
   class AgcClient {
-    async certificates() { if(state.listError)throw state.listError;return state.rows; }
+    async certificates() { if(state.listGate) await state.listGate; if(state.listError)throw state.listError;return state.rows; }
     async certificateUrl(id) { return id; }
     async download(id) { if (state.downloadError) throw Error('offline'); return id; }
     async createCertificate(_csr, name) {
@@ -163,16 +166,15 @@ test('first enrollment generates a CSR without exporting the EC public key', asy
     /^-----BEGIN CERTIFICATE REQUEST-----/);
 });
 
-test('reset: expired certificate is renewed with retained private key even without backup', async () => {
+test('reset: expired certificate retains private key and waits for guarded rotation', async () => {
   const f = await fixture({ backup: false });
-  await f.R.reset(f.context, f.account);
-  assert.equal((await f.R.load(f.context, f.account)).certId, '102');
+  await assert.rejects(f.R.reset(f.context, f.account), /待核对/);
+  assert.equal(f.state.creates, 0);
   assert.equal(f.files.get(f.keyPath), KEY);
   assert.equal(f.state.cloudReads, 0, 'expired local material is preserved without reading another device backup');
 });
 test('empty AGC certificate list: reset creates one certificate and later enrollment reuses it', async () => {
-  const f = await fixture({ backup: false, key: false, allowGeneration: true });
-  f.state.rows = [];
+  const f = await firstInstallFixture();
   await f.R.reset(f.context, f.account);
   assert.equal(f.state.creates, 1);
   const result = await f.R.enroll(f.context, f.account);
@@ -211,11 +213,11 @@ test('reset: valid local identity refreshes through AGC without cloud backup', a
 test('declining optional cloud backup preserves ordinary signing and expired-certificate recovery', async () => {
   for (const expiry of [4102444800, 1]) {
     const f = await fixture({ expiry }); f.state.cloudAllowed = false; f.state.cloudError = true;
-    const prepared = await f.R.ensureForInstall(f.context, f.account);
-    assert.equal(prepared.certId, expiry > Date.now() / 1000 ? '100' : '102');
+    if (expiry > Date.now()/1000) assert.equal((await f.R.ensureForInstall(f.context, f.account)).certId,'100');
+    else await assert.rejects(f.R.ensureForInstall(f.context, f.account), /待核对/);
     assert.equal(f.files.get(f.keyPath), KEY); assert.equal(f.state.generated, 0);
     assert.equal(f.state.cloudReads, 0); assert.deepEqual(f.state.published, []);
-    assert.equal(await f.R.synchronizeBackup(f.context, f.account), false);
+    assert.equal(f.state.creates, 0);
   }
 });
 
@@ -254,35 +256,30 @@ test('expiry: reuses another certificate without generating a key or issuing', a
   assert.equal(result.identity.certId, '101');
   assert.equal(f.state.creates, 0); assert.equal(f.state.generated, 0);
 });
-test('expiry: enrollment renews with retained key when no replacement exists', async () => {
+test('expiry: enrollment without a rotation guard preserves the expired binding', async () => {
   const f = await fixture();
-  const result = await f.R.enroll(f.context, f.account);
-  assert.equal(result.identity.certId, '102'); assert.equal(f.state.creates, 1);
+  await assert.rejects(f.R.enroll(f.context, f.account), /待核对/);
+  assert.equal(f.state.creates, 0);
   assert.equal(f.files.get(f.keyPath), KEY);
 });
-test('manual renewal retains the key and issues only when no certificate can extend authorization', async () => {
+test('manual renewal retains the key and cannot consume a second slot', async () => {
   const f = await fixture({ expiry: 2000000000 });
-  f.state.rows[0].certName = 'test-cert';
-  const renewed = await f.R.ensureForRenewal(f.context, f.account, 2000000000);
-  assert.equal(renewed.certId, '102'); assert.equal(f.state.creates, 1);
-  assert.equal(f.state.generated, 0); assert.equal(f.files.get(f.keyPath), KEY);
-  assert.equal(f.state.certNames.length, 1); assert.notEqual(f.state.certNames[0], 'test-cert');
-  assert.ok(f.state.certNames[0].length <= 64); assert.match(f.state.certNames[0], /-r-/);
-  const reused = await f.R.ensureForRenewal(f.context, f.account, 2000000000);
-  assert.equal(reused.certId, '102'); assert.equal(f.state.creates, 1);
+  await assert.rejects(f.R.ensureForRenewal(f.context,f.account,2000000000), /自动续签/);
+  assert.equal(f.state.creates, 0);
+  assert.equal(f.files.get(f.keyPath), KEY);
 });
 test('manual renewal reuses a sufficiently long matching certificate without occupying another slot', async () => {
   const f = await fixture({ expiry: 4102444800 });
   assert.equal((await f.R.ensureForRenewal(f.context, f.account, 2000000000)).certId, '100');
   assert.equal(f.state.creates, 0); assert.equal(f.state.generated, 0);
 });
-test('an AGC certificate-quota rejection during renewal leaves existing certificate and key intact', async () => {
+test('a full team without rotation checks never reaches certificate creation', async () => {
   const f = await fixture({ expiry: 2000000000 });
   f.state.rows.push({ id: '998', certType: 1, expireTime: 2000000000, certObjectId: 'unrelated' },
     { id: '999', certType: 1, expireTime: 2000000000, certObjectId: 'unrelated' });
   f.state.createError = Error('AGC 调试证书槽位已满');
-  await assert.rejects(f.R.ensureForRenewal(f.context, f.account, 2000000000), /槽位已满/);
-  assert.equal(f.state.createRequests, 1);
+  await assert.rejects(f.R.ensureForRenewal(f.context, f.account, 2000000000), /自动续签/);
+  assert.equal(f.state.createRequests, undefined);
   assert.equal(f.state.creates, 0); assert.equal(f.state.generated, 0);
   assert.equal(f.files.get(f.keyPath), KEY);
   assert.equal((await f.R.load(f.context, f.account)).certId, '100');
@@ -290,6 +287,8 @@ test('an AGC certificate-quota rejection during renewal leaves existing certific
 
 async function firstInstallFixture(slotsUsed = 0) {
   const f = await fixture({ backup: false, key: false, allowGeneration: true });
+  await (await f.prefs.getPreferences(f.context, 'signing-identity')).clear();
+  f.files.delete(f.identity.certificatePath);
   f.state.rows = Array.from({ length: slotsUsed }, (_, i) => ({ id: String(200 + i),
     certType: 1, certObjectId: 'unrelated', expireTime: 4102444800 }));
   return f;
@@ -335,8 +334,8 @@ test('installation waits for manual preparation and reuses its completed identit
   assert.equal(manual.identity.certId, automatic.certId);
   assert.equal(f.state.creates, 1); assert.equal(f.state.generated, 1);
 });
-test('uncertain backup availability during automatic preparation never consumes a certificate slot', async () => {
-  const f = await firstInstallFixture(); f.state.cloudError = true;
+test('uncertain inventory during automatic preparation never consumes a certificate slot', async () => {
+  const f = await firstInstallFixture(); f.state.listError = Error('暂时无法核实');
   await assert.rejects(() => f.R.ensureForInstall(f.context, f.account), /暂时无法核实/);
   assert.equal(f.state.creates, 0); assert.equal(f.state.generated, 0);
 });
@@ -353,12 +352,11 @@ test('renewal before expiry skips the expiring certificate', async () => {
   const expiry = Math.floor(Date.now() / 1000) + 3600;
   const f = await fixture({ expiry }); const options = new f.EnrollmentOptions();
   options.renewBeforeSeconds = expiry + 1;
-  const result = await f.R.enroll(f.context, f.account, options);
-  assert.equal(result.identity.certId, '102');
-  assert.deepEqual(f.state.published, ['100']);
+  await assert.rejects(f.R.enroll(f.context, f.account, options), /自动续签/);
+  assert.equal(f.state.creates, 0);
 });
-test('temporary backup/download/probe errors never allocate a slot', async () => {
-  for (const field of ['cloudError', 'downloadError', 'probeError']) {
+test('temporary inventory/download/probe errors never allocate a slot', async () => {
+  for (const field of ['listError', 'downloadError', 'probeError']) {
     const f = await fixture();
     f.state.rows.push({ id: '101', certType: 1, expireTime: 4102444800, certObjectId: 'cert101' });
     f.state[field] = true;
@@ -377,7 +375,7 @@ test('activation: can replace expired local certificate while retaining private 
   const f = await fixture();
   f.state.rows.push({ id: '101', certType: 1, expireTime: 4102444800, certObjectId: 'cert101' });
   const result = await f.R.activate(f.context, f.account, '101');
-  assert.equal(result.certId, '101'); assert.deepEqual(f.state.published, ['100']);
+  assert.equal(result.certId, '101'); assert.deepEqual(f.state.published, []);
   assert.equal(f.files.get(f.keyPath), KEY);
 });
 test('delete flow: expired cached in-use identity can release a slot without deleting its key', async () => {
@@ -393,7 +391,7 @@ test('delete flow: last active certificate can be removed and renewed with the s
   const f = await fixture({ expiry: 4102444800 });
   const current = await f.R.prepareCertificateDeletion(f.context, f.account, '100');
   assert.equal(current.certId, '100');
-  assert.deepEqual(f.state.published, ['100']);
+  assert.deepEqual(f.state.published, []);
   await f.R.beginCertificateDeletion(f.context, f.account, '100');
   assert.equal(await f.R.load(f.context, f.account), undefined);
   f.state.rows = []; // AGC confirmed the deletion.
@@ -410,8 +408,11 @@ test('delete flow: stale AGC listings cannot revive a deleted certificate', asyn
   await f.R.prepareCertificateDeletion(f.context, f.account, '100');
   await f.R.beginCertificateDeletion(f.context, f.account, '100');
   await f.R.finishCertificateDeletion(f.context, f.account, '100');
-  // AGC 的读取接口仍短暂返回旧证书，删除墓碑必须继续挡住它。
+  // A stale list must not revive the deleted leaf or consume another slot.
   assert.equal(await f.R.restore(f.context, f.account), undefined);
+  await assert.rejects(f.R.enroll(f.context, f.account), /核对/);
+  assert.equal(f.state.creates,0);
+  f.state.rows=[];
   const renewed = await f.R.enroll(f.context, f.account);
   assert.equal(renewed.identity.certId, '102');
   assert.equal(f.state.creates, 1);
@@ -422,7 +423,7 @@ test('delete flow: interrupted deletion never allocates a second slot while old 
   await f.R.prepareCertificateDeletion(f.context, f.account, '100');
   await f.R.beginCertificateDeletion(f.context, f.account, '100');
   f.R.deletingCert = ''; // Simulate a process restart before AGC confirms deletion.
-  await assert.rejects(f.R.enroll(f.context, f.account), /删除尚未确认/);
+  await assert.rejects(f.R.enroll(f.context, f.account), /尚未确认/);
   assert.equal(f.state.creates, 0);
   f.state.rows = [];
   const renewed = await f.R.enroll(f.context, f.account);
@@ -438,20 +439,19 @@ test('delete flow: rejected AGC deletion restores the existing certificate', asy
   assert.equal((await f.R.load(f.context, f.account)).certId, '100');
   assert.equal(f.files.get(f.keyPath), KEY);
 });
-test('delete flow: switches and backs up replacement before permitting deletion', async () => {
+test('delete flow: switches to paired replacement without publishing private material', async () => {
   const f = await fixture({ expiry: 4102444800 });
   f.state.rows.push({ id: '101', certType: 1, expireTime: 4102444800, certObjectId: 'cert101' });
   const current = await f.R.prepareCertificateDeletion(f.context, f.account, '100');
   assert.equal(current.certId, '101');
-  assert.deepEqual(f.state.published, ['100', '101']);
+  assert.deepEqual(f.state.published, []);
 });
-test('delete flow: retry after failed backup cannot delete the old certificate', async () => {
-  const f = await fixture({ expiry: 4102444800 });
-  f.state.rows.push({ id: '101', certType: 1, expireTime: 4102444800, certObjectId: 'cert101' });
-  f.state.publishErrorAt = '101';
-  await assert.rejects(f.R.prepareCertificateDeletion(f.context, f.account, '100'), /backup unavailable/);
-  await assert.rejects(f.R.prepareCertificateDeletion(f.context, f.account, '100'), /backup unavailable/);
-  assert.deepEqual(f.state.published, ['100', '101', '101']);
+test('delete flow: failed replacement download keeps the original binding across retries', async () => {
+  const f = await fixture({ expiry:4102444800 });
+  f.state.rows.push({id:'101',certType:1,expireTime:4102444800,certObjectId:'cert101'});
+  f.state.downloadError=true;
+  for(let i=0;i<2;i++) assert.equal((await f.R.prepareCertificateDeletion(f.context,f.account,'100')).certId,'100');
+  assert.equal(f.files.get(f.keyPath),KEY);
 });
 test('scheduler: timeout never unlocks live work, even after every timer fires', async () => {
   const timers = [];
@@ -477,55 +477,28 @@ test('scheduler: synchronous failure releases the lock', async () => {
   await assert.rejects(S.runExclusive('sync', () => { throw Error('sync failure'); }));
   assert.equal(S.isRunning('sync'), false);
 });
-async function clientFixture() {
-  const prefs = preferences();
-  const { StoreClient: C } = load('data/StoreClient.ets', { '@kit.ArkData': { preferences: prefs }, '@kit.NetworkKit': { http: { RequestMethod: { POST: 'POST' } } } });
-  const c = Object.create(C.prototype); c.context = {};
-  return { c, account: { userId: '42' }, prefs };
-}
-test('backup: certificate-scoped upload never sends a stale global replacement condition', async () => {
-  const { c, account, prefs } = await clientFixture();
-  await c.rememberSigningIdentity(account, { certId: '100', revision: 1 });
-  const calls = [];
-  c.requestData = async (_url, _method, _account, body) => { calls.push(body); throw Error('conflict'); };
-  await assert.rejects(c.publishSigningIdentity('101', 'key', account));
-  const raw = await (await prefs.getPreferences({}, 'signing-backup-version')).get('42:100', '');
-  assert.equal(JSON.parse(raw).revision, 1);
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].backup_scope, 'certificate');
-  assert.equal(calls[0].replace_cert_id, undefined);
-  assert.equal(calls[0].replace_revision, undefined);
-});
-test('backup: failed acknowledgement is rejected instead of clearing warning', async () => {
-  const { c, account } = await clientFixture();
-  c.requestData = async () => ({ synced: false, cert_id: '999', revision: 4 });
-  await assert.rejects(c.publishSigningIdentity('101', 'key', account));
-});
-
-test('startup recovery and automatic enrollment share the same slow backup read', async () => {
-  const f = await fixture({ expiry: 4102444800 });
-  await (await f.prefs.getPreferences(f.context, 'signing-identity')).put('identity', '');
+// Backup conflict and acknowledgement cases now exercise the encrypted provider
+// in test_identity_transfer.cjs. The old store account client is no longer used.
+test('startup recovery and refresh share the same slow certificate read', async () => {
+  const f=await fixture({expiry:4102444800});
   let finish;
-  f.state.cloudGate = new Promise(resolve => { finish = resolve; });
-  const startup = f.R.restore(f.context, f.account);
-  const automatic = f.R.ensureForInstall(f.context, f.account);
+  f.state.listGate=new Promise(resolve=>{finish=resolve;});
+  const startup=f.R.restore(f.context,f.account,true);
+  const automatic=f.R.ensureForInstall(f.context,f.account);
   await new Promise(setImmediate);
-  assert.equal(f.state.cloudReads, 1, 'no duplicate recovery while the first read is pending');
+  assert.equal(f.R.restorations.size,1);
   finish();
-  const [recovered, installed] = await Promise.all([startup, automatic]);
-  assert.equal(recovered.certId, '100');
-  assert.equal(installed.certId, '100');
-  assert.equal(f.state.creates, 0);
+  const [a,b]=await Promise.all([startup,automatic]);
+  assert.equal(a.certId,'100'); assert.equal(b.certId,'100');
+  assert.equal(f.state.creates,0);
 });
-
 test('a failed shared recovery is released so the same process can retry', async () => {
-  const f = await fixture({ expiry: 4102444800 });
-  await (await f.prefs.getPreferences(f.context, 'signing-identity')).put('identity', '');
-  f.state.cloudError = true;
-  await assert.rejects(f.R.restore(f.context, f.account), /offline/);
-  f.state.cloudError = false;
-  assert.equal((await f.R.ensureForInstall(f.context, f.account)).certId, '100');
-  assert.equal(f.state.creates, 0);
+  const f=await fixture({expiry:4102444800});
+  f.state.listError=Error('offline');
+  await assert.rejects(f.R.restore(f.context,f.account,true), /offline/);
+  f.state.listError=undefined;
+  assert.equal((await f.R.restore(f.context,f.account,true)).certId,'100');
+  assert.equal(f.state.creates,0);
 });
 
 test('a remotely deleted cached certificate is automatically replaced with the original private key',async()=>{
